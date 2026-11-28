@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 
 	"github.com/oras-project/oras-go/v3/registry/remote/properties"
@@ -340,5 +341,40 @@ func TestLoadCertsDirFromPaths_MatchByBasename(t *testing.T) {
 	}
 	if cd.ClientKey != keyA {
 		t.Errorf("ClientKey = %s, want %s", cd.ClientKey, keyA)
+	}
+}
+
+func TestLoadCertsDirFromPaths_HostWithPort(t *testing.T) {
+	tmpDir := t.TempDir()
+	// Docker and containerd name the directory for host:port hostport on
+	// Windows, where a directory name cannot contain a colon.
+	dirName := "localhost:5000"
+	if runtime.GOOS == "windows" {
+		dirName = "localhost5000"
+	}
+	hostDir := filepath.Join(tmpDir, dirName)
+	if err := os.MkdirAll(hostDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	caCertPath := filepath.Join(hostDir, "ca.crt")
+	if err := os.WriteFile(caCertPath, []byte("ca-cert-data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cd, err := LoadCertsDirFromPaths("localhost:5000", []string{tmpDir})
+	if err != nil {
+		t.Fatalf("LoadCertsDirFromPaths() error: %v", err)
+	}
+	if cd == nil || len(cd.CACertPaths) != 1 || cd.CACertPaths[0] != caCertPath {
+		t.Fatalf("LoadCertsDirFromPaths() = %+v, want CACertPaths [%s]", cd, caCertPath)
+	}
+
+	// The host without the port has a directory of its own.
+	cd, err = LoadCertsDirFromPaths("localhost", []string{tmpDir})
+	if err != nil {
+		t.Fatalf("LoadCertsDirFromPaths() error: %v", err)
+	}
+	if cd != nil {
+		t.Errorf("LoadCertsDirFromPaths(localhost) = %+v, want nil", cd)
 	}
 }
