@@ -1344,7 +1344,7 @@ func (s *blobStore) pushSingleRequest(ctx context.Context, expected ocispec.Desc
 	url := buildRepositoryBlobUploadURL(s.repo.plainHTTP(), s.repo.reference())
 	// a *bytes.Reader body makes net/http set ContentLength and GetBody, so the
 	// request can be replayed after a 401 challenge or by a retrying transport.
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(buf))
+	req, err := http.NewRequestWithContext(withUploadBody(ctx), http.MethodPost, url, bytes.NewReader(buf))
 	if err != nil {
 		return false, err
 	}
@@ -1466,7 +1466,7 @@ func (s *blobStore) completePushAfterInitialPost(ctx context.Context, req *http.
 		// undo unwrap if the nopCloser is intended.
 		body = content
 	}
-	req, err = http.NewRequestWithContext(ctx, http.MethodPut, url, body)
+	req, err = http.NewRequestWithContext(withUploadBody(ctx), http.MethodPut, url, body)
 	if err != nil {
 		return err
 	}
@@ -1526,7 +1526,7 @@ func (s *blobStore) completePushAfterInitialPost(ctx context.Context, req *http.
 	// Clone before sending: the auth client adds its own headers to req.
 	var retry *http.Request
 	if uploadAuth != "" && req.GetBody != nil {
-		retry = req.Clone(ctx)
+		retry = req.Clone(req.Context())
 		retry.Header.Del("Authorization")
 	}
 	resp, err = s.repo.do(req)

@@ -1054,7 +1054,7 @@ func TestClientBuilder_SensitiveHeaders_copied(t *testing.T) {
 	builder.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	builder.SensitiveHeaders = []string{"X-Api-Key"}
 
-	rt, ok := builder.buildTransport(nil).(*retry.Transport)
+	rt, ok := builder.buildTransport(nil, "").(*retry.Transport)
 	if !ok {
 		t.Fatalf("buildTransport() did not return a *retry.Transport")
 	}

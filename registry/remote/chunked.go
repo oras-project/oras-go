@@ -198,7 +198,7 @@ func (s *blobStore) uploadChunks(ctx context.Context, up *chunkedUpload, content
 		}
 		_, _ = hasher.Write(buf[:n])
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodPatch, up.location.String(), bytes.NewReader(buf[:n]))
+		req, err := http.NewRequestWithContext(withUploadBody(ctx), http.MethodPatch, up.location.String(), bytes.NewReader(buf[:n]))
 		if err != nil {
 			s.cancelUpload(ctx, up.location)
 			return fmt.Errorf("chunked blob push: failed to build PATCH request: %w", err)
@@ -207,7 +207,7 @@ func (s *blobStore) uploadChunks(ctx context.Context, up *chunkedUpload, content
 		req.Header.Set("Content-Range", fmt.Sprintf("%d-%d", up.offset, up.offset+int64(n)-1))
 		req.ContentLength = int64(n)
 		resp, err := s.sendChunkRequest(up, req, func() (*http.Request, error) {
-			retry, rerr := http.NewRequestWithContext(ctx, http.MethodPatch, up.location.String(), bytes.NewReader(buf[:n]))
+			retry, rerr := http.NewRequestWithContext(withUploadBody(ctx), http.MethodPatch, up.location.String(), bytes.NewReader(buf[:n]))
 			if rerr != nil {
 				return nil, rerr
 			}
