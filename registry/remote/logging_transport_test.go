@@ -217,6 +217,156 @@ func (*trackingReadCloser) Close() error {
 	return nil
 }
 
+func TestLoggingTransport_RoundTrip_RedirectRedactsLocationAndSkipsBody(t *testing.T) {
+	const redirectBody = `<a href="https://bucket.s3.amazonaws.com/blob?X-Amz-Signature=body-secret">Redirect body payload</a>`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "https://bucket.s3.amazonaws.com/blob?X-Amz-Credential=cred&X-Amz-Signature=secret-sig#frag")
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+		_, _ = w.Write([]byte(redirectBody))
+	}))
+	defer srv.Close()
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	lt := NewLoggingTransport(http.DefaultTransport, logger)
+	req, _ := http.NewRequest(http.MethodGet, srv.URL, nil)
+	req.Header.Set("Referer", "https://user:refpass@example.com/origin?token=ref-secret")
+	resp, err := lt.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip() error = %v", err)
+	}
+	defer resp.Body.Close()
+
+	// Redirect body must still be readable by the caller.
+	gotBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("ReadAll() error = %v", err)
+	}
+	if string(gotBody) != redirectBody {
+		t.Errorf("body = %q, want %q", gotBody, redirectBody)
+	}
+
+	out := logs.String()
+	for _, forbidden := range []string{"secret-sig", "X-Amz-Signature", "X-Amz-Credential", "#frag", "body-secret", "Redirect body payload", "refpass", "ref-secret"} {
+		if strings.Contains(out, forbidden) {
+			t.Errorf("logs should not contain %q:\n%s", forbidden, out)
+		}
+	}
+	if !strings.Contains(out, "https://bucket.s3.amazonaws.com/blob") {
+		t.Errorf("logs should contain redacted Location URL:\n%s", out)
+	}
+	if !strings.Contains(out, "https://user:xxxxx@example.com/origin") {
+		t.Errorf("logs should contain redacted Referer URL:\n%s", out)
+	}
+	if !strings.Contains(out, "Response body not printed for redirect") {
+		t.Errorf("logs should note redirect body was not printed:\n%s", out)
+	}
+}
+
+func TestFormatHeaders_URLHeaders(t *testing.T) {
+	tests := []struct {
+		name      string
+		header    http.Header
+		extra     []string
+		want      string
+		forbidden []string
+	}{
+		{
+			name:      "Location strips query and fragment",
+			header:    http.Header{"Location": {"https://bucket.s3.amazonaws.com/v2/blob?X-Amz-Signature=secret#section"}},
+			want:      `"Location": "https://bucket.s3.amazonaws.com/v2/blob"`,
+			forbidden: []string{"secret", "X-Amz-Signature", "?", "#section"},
+		},
+		{
+			name:      "Location redacts userinfo password",
+			header:    http.Header{"Location": {"https://user:pass@host.example/v2/repo/blobs/sha256:abc?token=secret"}},
+			want:      `"Location": "https://user:xxxxx@host.example/v2/repo/blobs/sha256:abc"`,
+			forbidden: []string{"pass", "secret", "?"},
+		},
+		{
+			name:      "relative Location keeps path and drops query",
+			header:    http.Header{"Location": {"/v2/foo/blobs/uploads/uuid-1234?_state=secret&digest=sha256:abc"}},
+			want:      `"Location": "/v2/foo/blobs/uploads/uuid-1234"`,
+			forbidden: []string{"secret", "_state", "?"},
+		},
+		{
+			name:      "unparseable Location becomes stars",
+			header:    http.Header{"Location": {"://not-a-valid-url?secret=val"}},
+			want:      `"Location": "*****"`,
+			forbidden: []string{"not-a-valid-url", "secret"},
+		},
+		{
+			name:      "Content-Location redacts query and password",
+			header:    http.Header{"Content-Location": {"https://user:pass@example.com/resource?sig=secret"}},
+			want:      `"Content-Location": "https://user:xxxxx@example.com/resource"`,
+			forbidden: []string{"pass", "secret", "?"},
+		},
+		{
+			name:      "Referer redacts query and password",
+			header:    http.Header{"Referer": {"https://user:pass@example.com/page?code=secret"}},
+			want:      `"Referer": "https://user:xxxxx@example.com/page"`,
+			forbidden: []string{"pass", "secret", "?"},
+		},
+		{
+			name:      "sensitive list overrides URL redaction",
+			header:    http.Header{"Location": {"https://example.com/private/path?sig=secret"}},
+			extra:     []string{"location"},
+			want:      `"Location": "*****"`,
+			forbidden: []string{"example.com", "private", "secret"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := formatHeaders(tt.header, tt.extra)
+			if !strings.Contains(out, tt.want) {
+				t.Errorf("formatHeaders() = %q, want substring %q", out, tt.want)
+			}
+			for _, f := range tt.forbidden {
+				if strings.Contains(out, f) {
+					t.Errorf("formatHeaders() = %q, should not contain %q", out, f)
+				}
+			}
+		})
+	}
+}
+
+func TestFormatResponseBody_RedirectSkipped(t *testing.T) {
+	for _, code := range []int{
+		http.StatusMultipleChoices,
+		http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect,
+	} {
+		payload := "https://bucket.s3.amazonaws.com/blob?X-Amz-Signature=secret"
+		body := &trackingReadCloser{Reader: strings.NewReader(payload)}
+		resp := &http.Response{
+			StatusCode: code,
+			Header:     http.Header{"Content-Type": {"text/plain"}},
+			Body:       body,
+		}
+		out := formatResponseBody(resp)
+		if !strings.Contains(out, "Response body not printed for redirect") {
+			t.Errorf("status %d: got %q, want redirect notice", code, out)
+		}
+		if strings.Contains(out, "secret") {
+			t.Errorf("status %d: output leaked redirect body: %q", code, out)
+		}
+		if body.reads != 0 {
+			t.Errorf("status %d: redirect body was read %d times, want 0", code, body.reads)
+		}
+		got, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("status %d: ReadAll() error = %v", code, err)
+		}
+		if string(got) != payload {
+			t.Errorf("status %d: body = %q, want %q", code, got, payload)
+		}
+	}
+}
+
 func TestFormatHeaders_Scrubbing(t *testing.T) {
 	h := http.Header{
 		"Authorization": {"Bearer secret"},
