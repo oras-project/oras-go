@@ -721,7 +721,7 @@ func TestParseURL_LocalPaths(t *testing.T) {
 			{"file:///c:/my%20sigstore", "file", "c:/my sigstore"},
 			{`C:\sigstore`, "", `C:\sigstore`},
 			{"C:/sigstore", "", "C:/sigstore"},
-			{`\server\share\sigstore`, "", `\server\share\sigstore`},
+			{`\\server\share\sigstore`, "", `\\server\share\sigstore`},
 		}...)
 	} else {
 		// Only Windows paths start at a drive letter.
