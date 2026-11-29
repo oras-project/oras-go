@@ -32,15 +32,20 @@ permissions:
 jobs:
   check-license:
     runs-on: ubuntu-latest
+    # skywalking-eyes pins its own Go 1.25 toolchain and exports
+    # GOTOOLCHAIN=local. The header action installs license-eye, so run the
+    # dependency check directly with toolchain switching enabled below.
+    env:
+      GOTOOLCHAIN: auto
     steps:
       - name: Checkout
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check license header
-        uses: apache/skywalking-eyes/header@5c5b974209f0de5d905f37deb69369068ebfc15c # v0.7.0
+        uses: apache/skywalking-eyes/header@a196742f472feaffafea537ce5a2a4c3c53a8de4 # v0.9.0
         with:
           mode: check
           config: .github/licenserc.yml
       - name: Check dependencies license
-        uses: apache/skywalking-eyes/dependency@5c5b974209f0de5d905f37deb69369068ebfc15c # v0.7.0
-        with:
-          config: .github/licenserc.yml
+        env:
+          GOTOOLCHAIN: auto
+        run: license-eye -v info -c .github/licenserc.yml dependency check
