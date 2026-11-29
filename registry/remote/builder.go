@@ -38,6 +38,13 @@ import (
 // ClientBuilder creates auth.Client instances from registry properties.
 // It handles TLS configuration, retry policies, caching, and credential
 // resolution for connecting to container registries.
+//
+// Blob-upload requests that carry content default to HTTP/1.1 so they are not
+// limited by HTTP/2 flow-control windows on some registries. Other requests
+// still negotiate HTTP/2. Set [properties.Transport.UploadHTTPVersion] to "2"
+// to send those uploads over HTTP/2 as well. The default applies only to
+// clients built by ClientBuilder; [auth.DefaultClient] and a caller-supplied
+// Client are unchanged.
 type ClientBuilder struct {
 	// BaseTransport is the underlying HTTP transport.
 	// If nil, http.DefaultTransport is used.
@@ -121,7 +128,7 @@ func (b *ClientBuilder) Build(props *properties.Registry) (*auth.Client, error) 
 	}
 
 	// Build transport with TLS
-	transport := b.buildTransport(tlsConfig)
+	transport := b.buildTransport(tlsConfig, props.Transport.UploadHTTPVersion)
 	transport = b.scopeToRegistryOrigin(props, tlsConfig, transport)
 
 	// Build HTTP client with retry
@@ -230,7 +237,10 @@ func (b *ClientBuilder) buildTLSConfig(transport properties.Transport) (*tls.Con
 }
 
 // buildTransport creates an HTTP transport with TLS config.
-func (b *ClientBuilder) buildTransport(tlsConfig *tls.Config) http.RoundTripper {
+// When the base is an *http.Transport and uploadHTTPVersion is empty or "1.1",
+// blob-upload requests that carry content are routed to an HTTP/1.1-only clone.
+// The router sits inside retry's Base so every attempt is routed and logged.
+func (b *ClientBuilder) buildTransport(tlsConfig *tls.Config, uploadHTTPVersion string) http.RoundTripper {
 	// Clone the base transport or use default
 	base := b.BaseTransport
 	if base == nil {
@@ -242,8 +252,16 @@ func (b *ClientBuilder) buildTransport(tlsConfig *tls.Config) http.RoundTripper 
 		if httpTransport, ok := base.(*http.Transport); ok {
 			// Clone the transport to avoid modifying the original
 			cloned := httpTransport.Clone()
-			cloned.TLSClientConfig = tlsConfig
+			cloned.TLSClientConfig = overlayTLSConfig(httpTransport, tlsConfig)
+			cloned.ForceAttemptHTTP2 = true
 			base = cloned
+		}
+	}
+
+	if httpTransport, ok := base.(*http.Transport); ok && routeHTTP11Uploads(uploadHTTPVersion) {
+		base = &uploadHTTPRouter{
+			http11: http11Transport(httpTransport),
+			other:  httpTransport,
 		}
 	}
 
@@ -260,6 +278,33 @@ func (b *ClientBuilder) buildTransport(tlsConfig *tls.Config) http.RoundTripper 
 	}
 }
 
+// overlayTLSConfig copies tlsConfig onto a transport without dropping HTTP/2
+// ALPN. Replacing TLSClientConfig with a config whose NextProtos is empty
+// makes net/http offer only HTTP/1.1.
+func overlayTLSConfig(base *http.Transport, tlsConfig *tls.Config) *tls.Config {
+	var cfg *tls.Config
+	if base.TLSClientConfig != nil {
+		cfg = base.TLSClientConfig.Clone()
+	} else {
+		cfg = &tls.Config{}
+	}
+	cfg.InsecureSkipVerify = tlsConfig.InsecureSkipVerify
+	if tlsConfig.RootCAs != nil {
+		cfg.RootCAs = tlsConfig.RootCAs
+	}
+	if len(tlsConfig.Certificates) != 0 {
+		cfg.Certificates = tlsConfig.Certificates
+	} else {
+		cfg.Certificates = nil
+	}
+	if len(tlsConfig.NextProtos) != 0 {
+		cfg.NextProtos = slices.Clone(tlsConfig.NextProtos)
+	} else if len(cfg.NextProtos) == 0 {
+		cfg.NextProtos = []string{"h2", "http/1.1"}
+	}
+	return cfg
+}
+
 // scopeToRegistryOrigin keeps the registry's client certificate and custom
 // headers (properties.Transport.HeaderFlags) on the registry's own origin.
 // Without it, a redirect to another host, such as a blob storage backend,
@@ -273,7 +318,7 @@ func (b *ClientBuilder) scopeToRegistryOrigin(props *properties.Registry, tlsCon
 	if hasCertificate {
 		withoutCertificate := tlsConfig.Clone()
 		withoutCertificate.Certificates = nil
-		otherTransport = b.buildTransport(withoutCertificate)
+		otherTransport = b.buildTransport(withoutCertificate, props.Transport.UploadHTTPVersion)
 	}
 	sensitiveHeaders := make([]string, 0, len(props.Transport.HeaderFlags))
 	for name := range props.Transport.HeaderFlags {

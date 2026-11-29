@@ -28,6 +28,10 @@ The builder also accepts a custom retry policy, user agent, debug logger, warnin
 
 See the [complete configuration example](./configuring-clients/main.go), which CI compiles against the current API. It loads the host's available configuration, wires credentials and policy when present, and constructs a repository without making a network request.
 
+## Blob upload HTTP version
+
+Clients built by `ClientBuilder` send blob-upload requests that carry content over HTTP/1.1 by default. Other registry requests still use HTTP/2 when the server supports it. Set `upload-http-version = "2"` on the registry entry in `registries.conf` to keep those uploads on HTTP/2. Callers that use `auth.DefaultClient` or supply their own HTTP client are not affected.
+
 ## Mirrors
 
 Mirrors come from `registries.conf` and are applied by `ClientBuilder.NewRepository`. For reads, the repository tries configured mirrors in order and then falls back to the primary registry. The `pull-from-mirror` value controls which references a mirror accepts:
