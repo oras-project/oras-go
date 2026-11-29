@@ -30,12 +30,11 @@ all prior work on the branch.
 ### 2. Open a pull request
 
 Open a PR titled `release: v3.0.0` targeting the `main` branch and add the
-`release` label **before merging** - the release workflow triggers on the pull
-request `closed` event, and that payload snapshots the labels as they were at
-merge time, so labelling afterwards does nothing.
+`release` label **before merging** - the release workflow runs on the push to
+`main` and looks up the merged PR's labels at that moment.
 
-A release PR merged without the label tags nothing and cannot be re-triggered:
-recovery is a fresh release PR.
+If a release PR was merged without the label, add the label and re-run the
+`release` workflow run for its merge commit.
 
 Write the release notes directly in the PR description using the format from
 prior releases:
@@ -85,9 +84,20 @@ Reviewers should verify:
 Merge the PR. The [release workflow](.github/workflows/release.yml)
 automatically:
 
-1. Extracts the version from the PR title (`release: v3.0.0` → `v3.0.0`)
-2. Creates and pushes the git tag
+1. Finds the release PR that was merged as the pushed commit and extracts the
+   version from its title (`release: v3.0.0` → `v3.0.0`)
+2. Creates and pushes the annotated git tag as `oras-project-release-bot[bot]`
 3. Publishes the GitHub Release with the PR body as release notes
+
+### How the tag is pushed
+
+Tags are protected by an org ruleset that `GITHUB_TOKEN` cannot bypass. The
+`tag` job therefore mints a short-lived token from the org-owned GitHub App
+`oras-project-release-bot`, which is a bypass actor on the tag-create ruleset
+only. The App ID (`RELEASE_APP_ID` variable) and private key (`RELEASE_APP_KEY`
+secret) live in the `release` Environment, which only `main` and `v2` can
+deploy to, so no other workflow or branch can read the key. The App token is
+never present in the job that runs GoReleaser.
 
 ## Pre-releases
 
@@ -106,28 +116,28 @@ goreleaser check
 
 **2. Validate workflow structure and job matching (dry run):**
 ```bash
-act pull_request \
-  -e .github/act/release-event.json \
+act push \
+  -e .github/act/push-event.json \
   -W .github/workflows/release.yml \
   -n
 ```
 
-**3. Run the workflow end-to-end with a fake token (Colima + cached actions required):**
+**3. Run the PR lookup against a real past release (Colima + cached actions required):**
 ```bash
-act pull_request \
-  -e .github/act/release-event.json \
+act push \
+  -e .github/act/push-event.json \
   -W .github/workflows/release.yml \
-  -s GITHUB_TOKEN=fake \
+  -j find-pr \
+  -s GITHUB_TOKEN="$(gh auth token)" \
   --pull=false \
   --action-offline-mode \
   --container-daemon-socket -
 ```
 
-This runs all steps up to and including version extraction (`version=vX.Y.Z` will
-appear in the output). The `git push` step then fails with a permission error —
-that is expected and confirms no tag was pushed. The mock event payload is at
-`.github/act/release-event.json`; it carries the `release` label and a matching
-title.
+The fixture at `.github/act/push-event.json` points at the merge commit of the
+v3.0.0 release PR, so the `find-pr` job prints `version=v3.0.0` and `pr=1710`.
+Only `find-pr` is run: the `tag` job needs the App key from the `release`
+Environment and would push a real tag, so it is not run locally.
 
 ## Updating the documentation site
 

@@ -18,6 +18,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -65,7 +66,13 @@ func LoadCertsDir(host string) (*CertsDir, error) {
 // LoadCertsDirFromPaths discovers TLS certificate files for the given
 // registry host from the specified base directories.
 // Returns nil if no certificate files are found.
+//
+// On Windows, where a directory name cannot contain a colon, the directory
+// for host:port is named hostport, as Docker and containerd name it.
 func LoadCertsDirFromPaths(host string, baseDirs []string) (*CertsDir, error) {
+	if runtime.GOOS == "windows" {
+		host = strings.ReplaceAll(host, ":", "")
+	}
 	var result *CertsDir
 
 	for _, baseDir := range baseDirs {

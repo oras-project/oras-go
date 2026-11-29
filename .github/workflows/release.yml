@@ -14,29 +14,116 @@
 name: release
 
 on:
-  pull_request:
-    types: [closed]
+  push:
     branches:
       - main
 
+permissions: {}
+
 jobs:
-  release:
-    if: >-
-      github.event.pull_request.merged == true &&
-      contains(github.event.pull_request.labels.*.name, 'release') &&
-      github.event.pull_request.head.repo.full_name == github.repository
+  find-pr:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      version: ${{ steps.lookup.outputs.version }}
+      pr: ${{ steps.lookup.outputs.pr }}
+      sha: ${{ steps.lookup.outputs.sha }}
+    steps:
+      - name: Find the release PR merged as this commit
+        id: lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Same as github.sha on a real push; read from the event so act fixtures can set it.
+          SHA: ${{ github.event.after }}
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          # The commit-to-PR association can lag the push by a few seconds.
+          prs='[]'
+          for attempt in 1 2 3 4 5; do
+            prs=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/pulls")
+            [[ "$(jq length <<<"$prs")" -gt 0 ]] && break
+            sleep 5
+          done
+          # Squash merges end their subject with "(#N)". Commits without one, such as
+          # "Merge commit from fork" for security advisories, have no PR to find.
+          subject=${MESSAGE%%$'\n'*}
+          if [[ "$(jq length <<<"$prs")" -eq 0 && "$subject" =~ \(#[0-9]+\)$ ]]; then
+            echo "Error: no PR associated with ${SHA} after retries; re-run this workflow."
+            exit 1
+          fi
+
+          pr=$(jq -c --arg sha "$SHA" --arg repo "$GITHUB_REPOSITORY" '
+            [.[] | select(
+              .merged_at != null and
+              .merge_commit_sha == $sha and
+              .head.repo.full_name == $repo and
+              any(.labels[]; .name == "release")
+            )] | first // empty' <<<"$prs")
+          if [[ -z "$pr" ]]; then
+            echo "No merged release PR for ${SHA}; nothing to release."
+            exit 0
+          fi
+
+          number=$(jq -r .number <<<"$pr")
+          title=$(jq -r .title <<<"$pr")
+          if [[ ! "$title" =~ ^release:[[:space:]]+(v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.[0-9]+)?)[[:space:]]*$ ]]; then
+            echo "Error: PR #${number} is labelled 'release' but its title is not 'release: vX.Y.Z'"
+            echo "Title was: $title"
+            exit 1
+          fi
+          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          echo "pr=${number}" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+
+  tag:
+    needs: find-pr
+    if: needs.find-pr.outputs.version != ''
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Mint release App token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_KEY }}
+          repositories: oras-go
+          permission-contents: write
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.find-pr.outputs.sha }}
+          persist-credentials: false
+
+      - name: Create and push tag
+        env:
+          TOKEN: ${{ steps.app.outputs.token }}
+          VERSION: ${{ needs.find-pr.outputs.version }}
+          SHA: ${{ needs.find-pr.outputs.sha }}
+        run: |
+          git config user.name "oras-project-release-bot[bot]"
+          git config user.email "362079208+oras-project-release-bot[bot]@users.noreply.github.com"
+          git tag -a "$VERSION" -m "$VERSION" "$SHA"
+          git push "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${VERSION}"
+
+  publish:
+    needs: [find-pr, tag]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-          # Must belong to an org owner so the protected-tag ruleset bypass applies.
-          # Rotate the repository secret before its PAT expires.
-          token: ${{ secrets.RELEASE_PAT }}
+          ref: ${{ needs.find-pr.outputs.sha }}
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -44,32 +131,11 @@ jobs:
           go-version-file: go.mod
           check-latest: true
 
-      - name: Extract version from PR title
-        id: version
-        env:
-          TITLE: ${{ github.event.pull_request.title }}
-        run: |
-          if [[ ! "$TITLE" =~ ^release:[[:space:]]+(v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.[0-9]+)?)[[:space:]]*$ ]]; then
-            echo "Error: PR is labelled 'release' but its title is not 'release: vX.Y.Z'"
-            echo "Title was: $TITLE"
-            exit 1
-          fi
-          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
-
-      - name: Create and push tag
-        env:
-          MERGE_COMMIT: ${{ github.event.pull_request.merge_commit_sha }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -a "$VERSION" -m "$VERSION" "$MERGE_COMMIT"
-          git push origin "$VERSION"
-
       - name: Write release notes from PR body
         env:
-          NOTES: ${{ github.event.pull_request.body }}
-        run: printf '%s\n' "$NOTES" > /tmp/release-notes.md
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.find-pr.outputs.pr }}
+        run: gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq '.body // ""' > /tmp/release-notes.md
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
