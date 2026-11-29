@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/urlutil"
 	"github.com/oras-project/oras-go/v3/registry/remote/properties"
 )
 
@@ -36,7 +37,12 @@ var EmptyCredential Credential
 type CredentialFunc func(ctx context.Context, resource properties.Resource) (Credential, error)
 
 // StaticCredentialFunc specifies static credentials for the given host.
+//
+// A default port (443 or 80) on registry or on the resource host is ignored,
+// so "example.com:443" and "example.com" name the same registry. A non-default
+// port must match exactly.
 func StaticCredentialFunc(registry string, cred Credential) CredentialFunc {
+	registry = urlutil.StripDefaultPorts(registry)
 	if registry == "docker.io" {
 		// it is expected that traffic targeting "docker.io" will be redirected
 		// to "registry-1.docker.io"
@@ -44,7 +50,7 @@ func StaticCredentialFunc(registry string, cred Credential) CredentialFunc {
 		registry = "registry-1.docker.io"
 	}
 	return func(_ context.Context, resource properties.Resource) (Credential, error) {
-		if resource.Host() == registry {
+		if urlutil.StripDefaultPorts(resource.Host()) == registry {
 			return cred, nil
 		}
 		return EmptyCredential, nil

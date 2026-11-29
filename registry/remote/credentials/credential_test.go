@@ -195,9 +195,33 @@ func TestStaticCredential_WithPort(t *testing.T) {
 			shouldMatch: false,
 		},
 		{
-			name:        "missing port in registry",
+			name:        "default https port in hostport",
 			registry:    "example.com",
 			hostport:    "example.com:443",
+			shouldMatch: true,
+		},
+		{
+			name:        "default https port in registry",
+			registry:    "example.com:443",
+			hostport:    "example.com",
+			shouldMatch: true,
+		},
+		{
+			name:        "default http port in registry",
+			registry:    "reg:80",
+			hostport:    "reg",
+			shouldMatch: true,
+		},
+		{
+			name:        "default port on docker hub alias",
+			registry:    "docker.io:443",
+			hostport:    "registry-1.docker.io",
+			shouldMatch: true,
+		},
+		{
+			name:        "non-default port in hostport",
+			registry:    "example.com",
+			hostport:    "example.com:5000",
 			shouldMatch: false,
 		},
 	}

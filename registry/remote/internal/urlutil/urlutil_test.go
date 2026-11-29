@@ -506,3 +506,43 @@ func TestSameHostname(t *testing.T) {
 		}
 	})
 }
+
+func TestStripDefaultPort(t *testing.T) {
+	tests := []struct {
+		host, scheme, want string
+	}{
+		{"example.com:443", "https", "example.com"},
+		{"example.com:443", "HTTPS", "example.com"},
+		{"reg:80", "http", "reg"},
+		{"reg:443", "http", "reg:443"},
+		{"reg:80", "https", "reg:80"},
+		{"example.com:5000", "https", "example.com:5000"},
+		{"example.com", "https", "example.com"},
+		{"example.com:443", "", "example.com:443"},
+		{"[::1]:443", "https", "[::1]"},
+		{"[::1]", "https", "[::1]"},
+		{"", "https", ""},
+	}
+	for _, tt := range tests {
+		if got := StripDefaultPort(tt.host, tt.scheme); got != tt.want {
+			t.Errorf("StripDefaultPort(%q, %q) = %q, want %q", tt.host, tt.scheme, got, tt.want)
+		}
+	}
+}
+
+func TestStripDefaultPorts(t *testing.T) {
+	tests := []struct {
+		host, want string
+	}{
+		{"example.com:443", "example.com"},
+		{"reg:80", "reg"},
+		{"example.com:5000", "example.com:5000"},
+		{"example.com", "example.com"},
+		{"[::1]:80", "[::1]"},
+	}
+	for _, tt := range tests {
+		if got := StripDefaultPorts(tt.host); got != tt.want {
+			t.Errorf("StripDefaultPorts(%q) = %q, want %q", tt.host, got, tt.want)
+		}
+	}
+}

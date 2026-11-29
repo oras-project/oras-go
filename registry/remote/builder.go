@@ -29,6 +29,7 @@ import (
 
 	"github.com/oras-project/oras-go/v3/registry/remote/auth"
 	"github.com/oras-project/oras-go/v3/registry/remote/credentials"
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/urlutil"
 	"github.com/oras-project/oras-go/v3/registry/remote/policy"
 	"github.com/oras-project/oras-go/v3/registry/remote/properties"
 	"github.com/oras-project/oras-go/v3/registry/remote/retry"
@@ -316,12 +317,13 @@ func (b *ClientBuilder) buildHTTPClient(transport http.RoundTripper) *http.Clien
 func (b *ClientBuilder) buildCredentialFunc(props *properties.Registry) credentials.CredentialFunc {
 	// Match what the transport actually dials: Host() maps the "docker.io"
 	// alias onto "registry-1.docker.io", and the credential func is called with
-	// the request host.
-	host := props.Reference.Host()
+	// the request host. The request host has its default port stripped, so
+	// strip it here too: a reference to "example.com:443" must still match.
+	host := urlutil.StripDefaultPorts(props.Reference.Host())
 
 	return func(ctx context.Context, resource properties.Resource) (credentials.Credential, error) {
 		// Credential specified in properties, for its own registry only.
-		if props.Credential != credentials.EmptyCredential && strings.EqualFold(resource.Host(), host) {
+		if props.Credential != credentials.EmptyCredential && strings.EqualFold(urlutil.StripDefaultPorts(resource.Host()), host) {
 			return props.Credential, nil
 		}
 

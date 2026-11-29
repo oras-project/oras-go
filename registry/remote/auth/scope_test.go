@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"reflect"
 	"strings"
 	"testing"
@@ -624,6 +625,42 @@ func TestGetScopesForResource_canonicalRegistry(t *testing.T) {
 		if got := GetScopesForResource(ctx, resource); !reflect.DeepEqual(got, want) {
 			t.Errorf("GetScopesForResource(%q) = %v, want %v", registry, got, want)
 		}
+	}
+}
+
+// TestGetScopesForResource_defaultPort checks that a hint registered without a
+// port applies to a request that spells out the default port, as an upload
+// Location may, and the other way round.
+func TestGetScopesForResource_defaultPort(t *testing.T) {
+	want := []Scope{ScopeRepository("repo", ActionPull, ActionPush)}
+	tests := []struct {
+		name     string
+		hint     string
+		url      string
+		wantHint bool
+	}{
+		{"bare hint, https request with :443", "example.com", "https://example.com:443/v2/repo/blobs/uploads/1", true},
+		{"hint with :443, bare https request", "example.com:443", "https://example.com/v2/repo/blobs/uploads/1", true},
+		{"bare hint, http request with :80", "reg", "http://reg:80/v2/repo/blobs/uploads/1", true},
+		{"hint with :80, bare http request", "reg:80", "http://reg/v2/repo/blobs/uploads/1", true},
+		{"bare hint, request with :5000", "example.com", "https://example.com:5000/v2/repo/blobs/uploads/1", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := WithScopesForResource(context.Background(),
+				properties.Resource{Registry: tt.hint, Path: "repo"}, want...)
+			req, err := http.NewRequest(http.MethodPatch, tt.url, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := GetScopesForResource(ctx, requestResource(req))
+			if tt.wantHint && !reflect.DeepEqual(got, want) {
+				t.Errorf("GetScopesForResource() = %v, want %v", got, want)
+			}
+			if !tt.wantHint && len(got) != 0 {
+				t.Errorf("GetScopesForResource() = %v, want none", got)
+			}
+		})
 	}
 }
 

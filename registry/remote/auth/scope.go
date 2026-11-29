@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/oras-project/oras-go/v3/errdef"
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/urlutil"
 	"github.com/oras-project/oras-go/v3/registry/remote/properties"
 )
 
@@ -312,7 +313,7 @@ func scopeHintApplies(hintPath, reqPath string) bool {
 // caller compares equal to one derived from a request by requestResource.
 // Without it every lookup would miss and the hints would silently stop working.
 func canonicalResource(resource properties.Resource) properties.Resource {
-	resource.Registry = canonicalRegistry(stripDefaultPort(resource.Registry, "https"))
+	resource.Registry = canonicalRegistry(urlutil.StripDefaultPorts(resource.Registry))
 	return resource
 }
 
