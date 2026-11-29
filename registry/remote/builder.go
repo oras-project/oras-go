@@ -39,11 +39,11 @@ import (
 // It handles TLS configuration, retry policies, caching, and credential
 // resolution for connecting to container registries.
 //
-// Non-upload requests now use HTTP/2 when the server supports it. Blob-upload
-// requests that carry content stay on HTTP/1.1 so they are not limited by
-// HTTP/2 flow-control windows on some registries. Set
+// Blob-upload requests that carry content default to HTTP/1.1 so they are not
+// limited by HTTP/2 flow-control windows on some registries. Other requests
+// still negotiate HTTP/2 when the base transport and server support it. Set
 // [properties.Transport.UploadHTTPVersion] to "2" to send those uploads over
-// HTTP/2 as well. This applies only to clients built by ClientBuilder;
+// HTTP/2 as well. The default applies only to clients built by ClientBuilder;
 // [auth.DefaultClient] and a caller-supplied Client are unchanged.
 type ClientBuilder struct {
 	// BaseTransport is the underlying HTTP transport.
@@ -279,9 +279,15 @@ func (b *ClientBuilder) buildTransport(tlsConfig *tls.Config, uploadHTTPVersion 
 	}
 }
 
-// overlayTLSConfig copies tlsConfig onto a transport without dropping HTTP/2
-// ALPN. Replacing TLSClientConfig with a config whose NextProtos is empty
-// makes net/http offer only HTTP/1.1.
+// overlayTLSConfig copies tlsConfig onto a clone of the base transport's TLS
+// config, so other settings the caller put there are kept.
+//
+// NextProtos is taken only from tlsConfig, as on main, and is never forced to
+// include "h2". net/http adds "h2" itself when the transport has HTTP/2
+// enabled (for example http.DefaultTransport, via ForceAttemptHTTP2). The
+// base's NextProtos is not inherited because http.Transport.Clone adds "h2"
+// to it even when the clone cannot speak HTTP/2, so a plain &http.Transport{}
+// would negotiate h2 and then fail every request.
 func overlayTLSConfig(base *http.Transport, tlsConfig *tls.Config) *tls.Config {
 	var cfg *tls.Config
 	if base.TLSClientConfig != nil {
@@ -299,11 +305,7 @@ func overlayTLSConfig(base *http.Transport, tlsConfig *tls.Config) *tls.Config {
 		cfg.Certificates = nil
 		cfg.GetClientCertificate = nil
 	}
-	if len(tlsConfig.NextProtos) != 0 {
-		cfg.NextProtos = slices.Clone(tlsConfig.NextProtos)
-	} else if len(cfg.NextProtos) == 0 {
-		cfg.NextProtos = []string{"h2", "http/1.1"}
-	}
+	cfg.NextProtos = slices.Clone(tlsConfig.NextProtos)
 	return cfg
 }
 

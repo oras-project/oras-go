@@ -119,8 +119,9 @@ func startHTTP2Server(t *testing.T, h http.Handler) *httptest.Server {
 }
 
 // newHTTP2CapableTransport is an *http.Transport that will negotiate HTTP/2.
-// Tests cannot rely on http.DefaultTransport for that: overlaying TLSClientConfig
-// disables HTTP/2 unless ForceAttemptHTTP2 or Protocols already enable it.
+// Tests in this package cannot rely on http.DefaultTransport for that, because
+// TestMain replaces it. The nil BaseTransport case is covered in
+// registry/remote/config.
 func newHTTP2CapableTransport() *http.Transport {
 	return &http.Transport{
 		ForceAttemptHTTP2: true,
@@ -554,5 +555,27 @@ func TestClientBuilder_Build_doesNotChangeDefaultClient(t *testing.T) {
 	}
 	if auth.DefaultClient.Client.Transport != before {
 		t.Fatal("ClientBuilder.Build mutated auth.DefaultClient")
+	}
+}
+
+// A plain &http.Transport{} does not enable HTTP/2. Every request, including
+// uploads, must still succeed over HTTP/1.1 against an HTTP/2-capable server.
+func TestClientBuilder_UploadHTTPVersion_plainTransport(t *testing.T) {
+	for _, version := range []string{"", "2"} {
+		t.Run("version="+version, func(t *testing.T) {
+			blob := []byte("hello world")
+			desc := ocispec.Descriptor{
+				MediaType: "test",
+				Digest:    digest.FromBytes(blob),
+				Size:      int64(len(blob)),
+			}
+			log := &protoLog{}
+			ts := startHTTP2Server(t, blobUploadHandler(log, blob, desc, nil, 0))
+			repo := newUploadHTTPRepo(t, ts, version, func(b *ClientBuilder, _ *properties.Registry) {
+				b.BaseTransport = &http.Transport{}
+			})
+			exerciseUploadHTTPRequests(t, repo, blob, desc)
+			requireProtos(t, log.protos(func(protoRec) bool { return true }), "HTTP/1.1")
+		})
 	}
 }
