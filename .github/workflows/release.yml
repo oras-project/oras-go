@@ -37,6 +37,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           # Same as github.sha on a real push; read from the event so act fixtures can set it.
           SHA: ${{ github.event.after }}
+          MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           # The commit-to-PR association can lag the push by a few seconds.
           prs='[]'
@@ -45,6 +46,13 @@ jobs:
             [[ "$(jq length <<<"$prs")" -gt 0 ]] && break
             sleep 5
           done
+          # Squash merges end their subject with "(#N)". Commits without one, such as
+          # "Merge commit from fork" for security advisories, have no PR to find.
+          subject=${MESSAGE%%$'\n'*}
+          if [[ "$(jq length <<<"$prs")" -eq 0 && "$subject" =~ \(#[0-9]+\)$ ]]; then
+            echo "Error: no PR associated with ${SHA} after retries; re-run this workflow."
+            exit 1
+          fi
 
           pr=$(jq -c --arg sha "$SHA" --arg repo "$GITHUB_REPOSITORY" '
             [.[] | select(
@@ -89,7 +97,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          fetch-depth: 0
           ref: ${{ needs.find-pr.outputs.sha }}
           persist-credentials: false
 
