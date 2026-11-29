@@ -28,9 +28,9 @@ The builder also accepts a custom retry policy, user agent, debug logger, warnin
 
 See the [complete configuration example](./configuring-clients/main.go), which CI compiles against the current API. It loads the host's available configuration, wires credentials and policy when present, and constructs a repository without making a network request.
 
-## Blob upload HTTP version
+## HTTP version
 
-Clients built by `ClientBuilder` send blob-upload requests that carry content over HTTP/1.1 by default. Other registry requests still use HTTP/2 when the server supports it. Set `upload-http-version = "2"` on the registry entry in `registries.conf` to keep those uploads on HTTP/2. Callers that use `auth.DefaultClient` or supply their own HTTP client are not affected.
+`ClientBuilder` clients now use HTTP/2 for registry requests other than blob uploads that carry content. Those uploads stay on HTTP/1.1, because HTTP/2 flow control can cap upload throughput against some registries. Set `upload-http-version = "2"` on the registry entry in `registries.conf` to send uploads over HTTP/2 as well. Callers that use `auth.DefaultClient` or supply their own HTTP client are not affected.
 
 ## Mirrors
 

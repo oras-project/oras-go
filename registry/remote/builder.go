@@ -39,12 +39,12 @@ import (
 // It handles TLS configuration, retry policies, caching, and credential
 // resolution for connecting to container registries.
 //
-// Blob-upload requests that carry content default to HTTP/1.1 so they are not
-// limited by HTTP/2 flow-control windows on some registries. Other requests
-// still negotiate HTTP/2. Set [properties.Transport.UploadHTTPVersion] to "2"
-// to send those uploads over HTTP/2 as well. The default applies only to
-// clients built by ClientBuilder; [auth.DefaultClient] and a caller-supplied
-// Client are unchanged.
+// Non-upload requests now use HTTP/2 when the server supports it. Blob-upload
+// requests that carry content stay on HTTP/1.1 so they are not limited by
+// HTTP/2 flow-control windows on some registries. Set
+// [properties.Transport.UploadHTTPVersion] to "2" to send those uploads over
+// HTTP/2 as well. This applies only to clients built by ClientBuilder;
+// [auth.DefaultClient] and a caller-supplied Client are unchanged.
 type ClientBuilder struct {
 	// BaseTransport is the underlying HTTP transport.
 	// If nil, http.DefaultTransport is used.
@@ -237,7 +237,7 @@ func (b *ClientBuilder) buildTLSConfig(transport properties.Transport) (*tls.Con
 }
 
 // buildTransport creates an HTTP transport with TLS config.
-// When the base is an *http.Transport and uploadHTTPVersion is empty or "1.1",
+// When the base is an *http.Transport and uploadHTTPVersion is not "2",
 // blob-upload requests that carry content are routed to an HTTP/1.1-only clone.
 // The router sits inside retry's Base so every attempt is routed and logged.
 func (b *ClientBuilder) buildTransport(tlsConfig *tls.Config, uploadHTTPVersion string) http.RoundTripper {
@@ -253,7 +253,8 @@ func (b *ClientBuilder) buildTransport(tlsConfig *tls.Config, uploadHTTPVersion 
 			// Clone the transport to avoid modifying the original
 			cloned := httpTransport.Clone()
 			cloned.TLSClientConfig = overlayTLSConfig(httpTransport, tlsConfig)
-			cloned.ForceAttemptHTTP2 = true
+			// Clone already copies ForceAttemptHTTP2; do not force it true,
+			// which would override a caller who opted out of HTTP/2.
 			base = cloned
 		}
 	}
@@ -296,6 +297,7 @@ func overlayTLSConfig(base *http.Transport, tlsConfig *tls.Config) *tls.Config {
 		cfg.Certificates = tlsConfig.Certificates
 	} else {
 		cfg.Certificates = nil
+		cfg.GetClientCertificate = nil
 	}
 	if len(tlsConfig.NextProtos) != 0 {
 		cfg.NextProtos = slices.Clone(tlsConfig.NextProtos)

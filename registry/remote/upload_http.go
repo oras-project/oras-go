@@ -21,11 +21,6 @@ import (
 	"net/http"
 )
 
-// uploadHTTPVersion1_1 is the registries.conf value that selects HTTP/1.1 for
-// blob-upload requests that carry content. An empty UploadHTTPVersion is
-// treated the same way.
-const uploadHTTPVersion1_1 = "1.1"
-
 type uploadBodyKey struct{}
 
 // withUploadBody marks ctx so a ClientBuilder HTTP/1.1 router sends the
@@ -54,7 +49,7 @@ func (t *uploadHTTPRouter) RoundTrip(req *http.Request) (*http.Response, error) 
 }
 
 func routeHTTP11Uploads(version string) bool {
-	return version == "" || version == uploadHTTPVersion1_1
+	return version != "2"
 }
 
 // http11Transport returns a clone of base that will not negotiate HTTP/2.

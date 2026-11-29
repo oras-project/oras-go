@@ -118,6 +118,16 @@ func startHTTP2Server(t *testing.T, h http.Handler) *httptest.Server {
 	return ts
 }
 
+// newHTTP2CapableTransport is an *http.Transport that will negotiate HTTP/2.
+// Tests cannot rely on http.DefaultTransport for that: overlaying TLSClientConfig
+// disables HTTP/2 unless ForceAttemptHTTP2 or Protocols already enable it.
+func newHTTP2CapableTransport() *http.Transport {
+	return &http.Transport{
+		ForceAttemptHTTP2: true,
+		TLSClientConfig:   &tls.Config{NextProtos: []string{"h2", "http/1.1"}},
+	}
+}
+
 func newUploadHTTPRepo(t *testing.T, ts *httptest.Server, version string, setup func(*ClientBuilder, *properties.Registry)) *Repository {
 	t.Helper()
 	host := strings.TrimPrefix(ts.URL, "https://")
@@ -126,6 +136,7 @@ func newUploadHTTPRepo(t *testing.T, ts *httptest.Server, version string, setup 
 		Transport: properties.Transport{Insecure: true, UploadHTTPVersion: version},
 	}
 	builder := NewClientBuilder()
+	builder.BaseTransport = newHTTP2CapableTransport()
 	if setup != nil {
 		setup(builder, props)
 	}
@@ -409,7 +420,9 @@ func TestClientBuilder_UploadHTTPVersion_crossHostLocation(t *testing.T) {
 					UploadHTTPVersion: tt.version,
 				},
 			}
-			repo, err := NewClientBuilder().NewRepository(props)
+			builder := NewClientBuilder()
+			builder.BaseTransport = newHTTP2CapableTransport()
+			repo, err := builder.NewRepository(props)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -474,7 +487,7 @@ func TestClientBuilder_UploadHTTPVersion_customBaseTransport(t *testing.T) {
 }
 
 func TestClientBuilder_UploadHTTPVersion_routerUnderRetry(t *testing.T) {
-	for _, version := range []string{"", "1.1"} {
+	for _, version := range []string{"", "1.1", "h2"} {
 		rt, ok := NewClientBuilder().buildTransport(&tls.Config{}, version).(*retry.Transport)
 		if !ok {
 			t.Fatal("buildTransport() did not return *retry.Transport")
@@ -490,6 +503,41 @@ func TestClientBuilder_UploadHTTPVersion_routerUnderRetry(t *testing.T) {
 	}
 	if _, ok := rt.Base.(*uploadHTTPRouter); ok {
 		t.Fatal("upload-http-version 2 should not install the HTTP/1.1 router")
+	}
+}
+
+func Test_overlayTLSConfig_clearsInheritedClientCertCallback(t *testing.T) {
+	base := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				return &tls.Certificate{}, nil
+			},
+		},
+	}
+	cfg := overlayTLSConfig(base, &tls.Config{})
+	if cfg.GetClientCertificate != nil {
+		t.Fatal("GetClientCertificate should be cleared when properties do not set a client certificate")
+	}
+	if cfg.Certificates != nil {
+		t.Fatal("Certificates should be nil")
+	}
+}
+
+func TestClientBuilder_buildTransport_preservesForceAttemptHTTP2(t *testing.T) {
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.ForceAttemptHTTP2 = false
+	builder := NewClientBuilder()
+	builder.BaseTransport = base
+	rt, ok := builder.buildTransport(&tls.Config{}, "2").(*retry.Transport)
+	if !ok {
+		t.Fatal("buildTransport() did not return *retry.Transport")
+	}
+	ht, ok := rt.Base.(*http.Transport)
+	if !ok {
+		t.Fatalf("retry base is %T, want *http.Transport", rt.Base)
+	}
+	if ht.ForceAttemptHTTP2 {
+		t.Fatal("ForceAttemptHTTP2 = true, which would override the caller's opt-out")
 	}
 }
 
