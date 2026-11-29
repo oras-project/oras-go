@@ -31,11 +31,10 @@ all prior work on the branch.
 
 Open a PR titled `release: v3.0.0` targeting the `main` branch and add the
 `release` label **before merging** - the release workflow runs on the push to
-`main` and looks up the merged PR's labels at that moment, so labelling
-afterwards does nothing.
+`main` and looks up the merged PR's labels at that moment.
 
-A release PR merged without the label tags nothing and cannot be re-triggered:
-recovery is a fresh release PR.
+If a release PR was merged without the label, add the label and re-run the
+`release` workflow run for its merge commit.
 
 Write the release notes directly in the PR description using the format from
 prior releases:
