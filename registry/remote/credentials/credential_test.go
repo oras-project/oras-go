@@ -195,10 +195,10 @@ func TestStaticCredential_WithPort(t *testing.T) {
 			shouldMatch: false,
 		},
 		{
-			name:        "default https port in hostport",
-			registry:    "example.com",
-			hostport:    "example.com:443",
-			shouldMatch: true,
+			name:        "plain-http port 443 in hostport",
+			registry:    "reg",
+			hostport:    "reg:443",
+			shouldMatch: false,
 		},
 		{
 			name:        "default https port in registry",

@@ -214,26 +214,32 @@ func TestClient_UploadLocationDefaultPort(t *testing.T) {
 }
 
 // TestClientBuilder_Build_WithCredential_DefaultPort checks that the static
-// credential of a ClientBuilder matches its registry whether or not either
-// side spells out the default port, and never matches a different port.
+// credential of a ClientBuilder matches the request resource of its registry
+// when the reference spells out the default port of its scheme, and never
+// matches another port. The resource host is canonical, as requestResource
+// derives it: without the default port of the request scheme.
 func TestClientBuilder_Build_WithCredential_DefaultPort(t *testing.T) {
 	cred := credentials.Credential{Username: testUsername, Password: testPassword}
 	tests := []struct {
-		name     string
-		registry string
-		resource string
-		want     credentials.Credential
+		name      string
+		registry  string
+		plainHTTP bool
+		resource  string
+		want      credentials.Credential
 	}{
-		{"bare reference, request with :443", "example.com", "example.com:443", cred},
-		{"reference with :443, request bare", "example.com:443", "example.com", cred},
-		{"reference with :80, request bare", "reg:80", "reg", cred},
-		{"bare reference, request with :5000", "example.com", "example.com:5000", credentials.EmptyCredential},
-		{"reference with :5000, request bare", "example.com:5000", "example.com", credentials.EmptyCredential},
+		{"https reference with :443", "example.com:443", false, "example.com", cred},
+		{"http reference with :80", "reg:80", true, "reg", cred},
+		{"http reference with :443", "reg:443", true, "reg:443", cred},
+		{"https reference with :80", "reg:80", false, "reg", credentials.EmptyCredential},
+		{"http reference with :443, bare resource", "reg:443", true, "reg", credentials.EmptyCredential},
+		{"bare reference, resource with :5000", "example.com", false, "example.com:5000", credentials.EmptyCredential},
+		{"reference with :5000, bare resource", "example.com:5000", false, "example.com", credentials.EmptyCredential},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			client, err := NewClientBuilder().Build(&properties.Registry{
 				Reference:  properties.Reference{Registry: tt.registry, Repository: "repo"},
+				Transport:  properties.Transport{PlainHTTP: tt.plainHTTP},
 				Credential: cred,
 			})
 			if err != nil {

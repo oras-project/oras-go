@@ -38,9 +38,9 @@ type CredentialFunc func(ctx context.Context, resource properties.Resource) (Cre
 
 // StaticCredentialFunc specifies static credentials for the given host.
 //
-// A default port (443 or 80) on registry or on the resource host is ignored,
-// so "example.com:443" and "example.com" name the same registry. A non-default
-// port must match exactly.
+// A default port (443 or 80) on registry is ignored, so "example.com:443" and
+// "example.com" name the same registry; the resource host already has the
+// default port of its scheme removed. A non-default port must match exactly.
 func StaticCredentialFunc(registry string, cred Credential) CredentialFunc {
 	registry = urlutil.StripDefaultPorts(registry)
 	if registry == "docker.io" {
@@ -50,7 +50,7 @@ func StaticCredentialFunc(registry string, cred Credential) CredentialFunc {
 		registry = "registry-1.docker.io"
 	}
 	return func(_ context.Context, resource properties.Resource) (Credential, error) {
-		if urlutil.StripDefaultPorts(resource.Host()) == registry {
+		if resource.Host() == registry {
 			return cred, nil
 		}
 		return EmptyCredential, nil
