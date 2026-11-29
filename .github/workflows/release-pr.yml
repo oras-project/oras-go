@@ -16,9 +16,8 @@
 name: release-pr
 
 on:
-  # Enabled after one workflow_dispatch dry run per branch (#1801).
-  # schedule:
-  #   - cron: '0 14 1 * *'
+  schedule:
+     - cron: '0 14 1 * *'
   workflow_dispatch:
     inputs:
       branch:
