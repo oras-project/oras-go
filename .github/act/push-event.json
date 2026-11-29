@@ -1,0 +1,16 @@
+{
+  "ref": "refs/heads/v2",
+  "before": "0000000000000000000000000000000000000000",
+  "after": "5c0140688d65f7f91c5621f903d52b110c7e7ee5",
+  "head_commit": {
+    "id": "5c0140688d65f7f91c5621f903d52b110c7e7ee5",
+    "message": "chore: prepare release v2.7.0 (#1660)"
+  },
+  "repository": {
+    "full_name": "oras-project/oras-go",
+    "name": "oras-go",
+    "owner": {
+      "login": "oras-project"
+    }
+  }
+}
