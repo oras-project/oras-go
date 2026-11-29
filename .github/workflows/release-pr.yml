@@ -1,0 +1,84 @@
+# Copyright The ORAS Authors.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Opens the monthly "release: vX.Y.Z" PR for main and v2. Merging it still goes
+# through review and release.yml, see RELEASING.md.
+name: release-pr
+
+on:
+  schedule:
+     - cron: '0 14 1 * *'
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch to release
+        type: choice
+        options:
+          - main
+          - v2
+        default: main
+      dry_run:
+        description: Only print the version and draft notes
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: release-pr
+  cancel-in-progress: false
+
+jobs:
+  release-pr:
+    # Schedules only run from main, so main's copy of this file covers v2 too.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.branch) || '["main", "v2"]') }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # All branches and tags; the script reads origin/<branch> and its tags.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Mint release App token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_KEY }}
+          repositories: oras-go
+          # contents: the branch, the empty commit and generate-notes;
+          # pull-requests: the PR and its label; issues: the breaking-change issue.
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+
+      - name: Open the release PR
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BRANCH: ${{ matrix.branch }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          args=("$BRANCH")
+          if [[ "$DRY_RUN" == true ]]; then
+            args+=(--dry-run)
+          fi
+          scripts/release-pr.sh "${args[@]}"

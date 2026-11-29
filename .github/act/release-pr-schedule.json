@@ -1,0 +1,11 @@
+{
+  "ref": "refs/heads/main",
+  "schedule": "0 14 1 * *",
+  "repository": {
+    "full_name": "oras-project/oras-go",
+    "name": "oras-go",
+    "owner": {
+      "login": "oras-project"
+    }
+  }
+}

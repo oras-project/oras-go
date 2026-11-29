@@ -1,0 +1,14 @@
+{
+  "ref": "refs/heads/main",
+  "inputs": {
+    "branch": "v2",
+    "dry_run": true
+  },
+  "repository": {
+    "full_name": "oras-project/oras-go",
+    "name": "oras-go",
+    "owner": {
+      "login": "oras-project"
+    }
+  }
+}
