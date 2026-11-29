@@ -33,8 +33,24 @@ var ErrClientTypeUnsupported = errors.New("client type not supported")
 // a client local to the function and will not modify the original client of
 // the registry.
 func Login(ctx context.Context, store Store, reg *remote.Registry, cred auth.Credential) error {
-	// create a clone of the original registry for login purpose
-	regClone := *reg
+	// create a clone of the original registry for login purpose, copying the
+	// configuration only: Registry embeds a sync.Mutex that must not be copied
+	regClone := &remote.Registry{
+		RepositoryOptions: remote.RepositoryOptions{
+			Client:               reg.Client,
+			Reference:            reg.Reference,
+			PlainHTTP:            reg.PlainHTTP,
+			ManifestMediaTypes:   reg.ManifestMediaTypes,
+			TagListPageSize:      reg.TagListPageSize,
+			ReferrerListPageSize: reg.ReferrerListPageSize,
+			TagListMaxPages:      reg.TagListMaxPages,
+			ReferrerListMaxPages: reg.ReferrerListMaxPages,
+			MaxMetadataBytes:     reg.MaxMetadataBytes,
+			SkipReferrersGC:      reg.SkipReferrersGC,
+			HandleWarning:        reg.HandleWarning,
+		},
+		RepositoryListPageSize: reg.RepositoryListPageSize,
+	}
 	// we use the original client if applicable, otherwise use a default client
 	var authClient auth.Client
 	if reg.Client == nil {
