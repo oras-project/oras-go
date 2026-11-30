@@ -927,9 +927,13 @@ func (s *Store) tempFile() (*os.File, error) {
 }
 
 // absPath returns the absolute path of the path.
+//
+// The result is always lexically clean. resolveWritePath checks the cleaned
+// path, so the path written to must be the same one: the kernel resolves ".."
+// after following symlinks, so a raw "<symlink>/.." can point elsewhere.
 func (s *Store) absPath(path string) string {
 	if filepath.IsAbs(path) {
-		return path
+		return filepath.Clean(path)
 	}
 	return filepath.Join(s.workingDir, path)
 }

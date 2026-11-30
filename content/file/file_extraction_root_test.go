@@ -496,3 +496,45 @@ func TestStore_Dir_SymlinksInsideRoot(t *testing.T) {
 		t.Errorf("Lstat(dangling) error = %v", err)
 	}
 }
+
+// A blob whose absolute title passes through a symlink planted by an earlier
+// unpack layer, then climbs out with "..", must not be written outside the
+// working directory. The title is inside the working directory as text, but
+// the kernel resolves the ".." after following the symlink.
+func TestStore_File_AbsoluteTitleDotDotAfterSymlink(t *testing.T) {
+	for _, name := range []string{"created.txt", "existing.txt"} {
+		t.Run(name, func(t *testing.T) {
+			workingDir, outside := sandbox(t, "victim")
+			s := newTestStore(t, workingDir)
+
+			// a/s -> "." stays inside the extraction directory a.
+			helper := newUnpackLayer(t, "a", symlinkHeader("a/s", "."))
+			if err := s.Push(t.Context(), helper.desc, bytes.NewReader(helper.blob)); err != nil {
+				t.Fatal("Store.Push(helper) error =", err)
+			}
+
+			// As text, this is workingDir/victim/<name>. For the kernel, a/s/s
+			// is a, so the three ".." reach two levels above workingDir.
+			title := workingDir + "/a/s/s/../../../victim/" + name
+			payload := []byte("PWNED")
+			desc := ocispec.Descriptor{
+				MediaType:   "test",
+				Digest:      digest.FromBytes(payload),
+				Size:        int64(len(payload)),
+				Annotations: map[string]string{ocispec.AnnotationTitle: title},
+			}
+			if err := s.Push(t.Context(), desc, bytes.NewReader(payload)); err != nil {
+				t.Fatal("Store.Push(blob) error =", err)
+			}
+
+			assertOutsideUntouched(t, outside)
+			got, err := os.ReadFile(filepath.Join(workingDir, "victim", name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, payload) {
+				t.Errorf("content = %q, want %q", got, payload)
+			}
+		})
+	}
+}
