@@ -6,8 +6,7 @@ GitHub Release. The pull request title supplies the version to tag.
 
 ## Monthly release PRs
 
-Once its schedule is enabled (see #1801), on the 1st of each month at
-14:00 UTC the
+On the 1st of each month at 14:00 UTC the
 [release-pr workflow](.github/workflows/release-pr.yml) opens the release PR
 for `main` (v3) and for `v2`, so steps 1 and 2 below are done for you. Owners
 still edit the notes, approve per step 3, and merge.
