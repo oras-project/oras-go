@@ -21,7 +21,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"github.com/oras-project/oras-go/v3/registry/remote"
 	"github.com/oras-project/oras-go/v3/registry/remote/credentials"
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/configpaths"
 	"github.com/oras-project/oras-go/v3/registry/remote/policy"
@@ -314,10 +316,12 @@ func (c *Configs) PolicyEvaluator(opts ...policy.EvaluatorOption) (*policy.Evalu
 // containers auth.json files. Missing auth.json files are not created.
 //
 // By default Docker config is the primary store and each containers auth.json
-// is a hierarchical fallback. Get searches in that order. Put and Delete use
-// the primary store only. The returned value is the single store, or
-// [credentials.NewStoreWithFallbacks] when both Docker and auth.json are
-// loaded.
+// is a hierarchical fallback. Get searches in that order: for a namespaced key
+// it walks every namespace of one store before moving to the next, returning
+// the first non-empty credential, so a registry-level and a repository-level
+// lookup prefer the same file. Put and Delete use the primary store only. The
+// returned value is the single store when only one is loaded, or else wraps
+// [credentials.NewStoreWithFallbacks].
 //
 // When [Configs.PreferContainersAuth] is set, containers auth.json files are
 // checked first, in search order, then Docker config. Get uses the first store
@@ -361,9 +365,58 @@ func (c *Configs) CredentialStore(opts credentials.StoreOptions) (credentials.St
 	}
 	inner := credentials.NewStoreWithFallbacks(stores[0], stores[1:]...)
 	if !c.PreferContainersAuth {
-		return inner, nil
+		return &sourceOrderStore{Store: inner, stores: stores}, nil
 	}
 	return &credentialStore{inner: inner, stores: stores}, nil
+}
+
+// sourceOrderStore wraps the default fallback store so that a namespaced Get
+// walks every namespace of one store before moving to the next. Put and Delete
+// are forwarded to the embedded fallback store (primary only).
+type sourceOrderStore struct {
+	credentials.Store
+	stores []credentials.Store
+}
+
+var _ credentials.NamespaceMatcher = (*sourceOrderStore)(nil)
+
+func (s *sourceOrderStore) Get(ctx context.Context, serverAddress string) (credentials.Credential, error) {
+	res, ok := namespacedResource(serverAddress)
+	if !ok {
+		return s.Store.Get(ctx, serverAddress)
+	}
+	for _, store := range s.stores {
+		cred, err := remote.NewCredentialFunc(store)(ctx, res)
+		if err != nil {
+			return credentials.EmptyCredential, err
+		}
+		if cred != credentials.EmptyCredential {
+			return cred, nil
+		}
+	}
+	return credentials.EmptyCredential, nil
+}
+
+func (s *sourceOrderStore) MatchesNamespace(serverAddress string) bool {
+	_, ok := namespacedResource(serverAddress)
+	return ok
+}
+
+// namespacedResource splits a "host/path" key back into a resource. It reports
+// false for a bare host, Docker Hub sentinel and alias keys, and invalid paths.
+func namespacedResource(serverAddress string) (properties.Resource, bool) {
+	host, path, ok := strings.Cut(serverAddress, "/")
+	if !ok || host == "" {
+		return properties.Resource{}, false
+	}
+	lowerHost := strings.ToLower(host)
+	if (lowerHost == "index.docker.io" && path == "v1") || remote.ServerAddressFromRegistry(lowerHost) != lowerHost {
+		return properties.Resource{}, false
+	}
+	if err := (properties.Reference{Repository: path}).ValidateRepository(); err != nil {
+		return properties.Resource{}, false
+	}
+	return properties.Resource{Registry: host, Path: path}, true
 }
 
 // credentialStore wraps a fallback store so Get and Put keep first-store

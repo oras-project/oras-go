@@ -24,8 +24,10 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/oras-project/oras-go/v3/registry/remote"
 	"github.com/oras-project/oras-go/v3/registry/remote/credentials"
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/configpaths"
+	"github.com/oras-project/oras-go/v3/registry/remote/properties"
 )
 
 func TestLoadConfigs_BothPresent(t *testing.T) {
@@ -1691,13 +1693,18 @@ func Test_credentialStore_MatchesNamespace(t *testing.T) {
 }
 
 type stubCredentialStore struct {
+	getErr    error
+	getCalled *bool
 	deleteErr error
 	deleted   *bool
 	match     bool
 }
 
 func (s *stubCredentialStore) Get(context.Context, string) (credentials.Credential, error) {
-	return credentials.EmptyCredential, nil
+	if s.getCalled != nil {
+		*s.getCalled = true
+	}
+	return credentials.EmptyCredential, s.getErr
 }
 
 func (s *stubCredentialStore) Put(context.Context, string, credentials.Credential) error {
@@ -1743,5 +1750,320 @@ func TestConfigs_CredentialStore_PutAuthJSON(t *testing.T) {
 	}
 	if fileAuth(t, dockerPath, "reg.example.com") != "" {
 		t.Error("Put should not write Docker when auth.json exists")
+	}
+}
+
+func newAuthConfig(t *testing.T, auths map[string]string) *Config {
+	t.Helper()
+	cfg := NewConfig()
+	for key, user := range auths {
+		var entry AuthConfig
+		if user != "" {
+			entry = NewAuthConfig(user, "pass", "", "")
+		}
+		if err := cfg.SetAuthConfig(key, entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return cfg
+}
+
+func newSourceTestConfigs(t *testing.T, docker, auth map[string]string, prefer bool) *Configs {
+	t.Helper()
+	configs := &Configs{PreferContainersAuth: prefer}
+	if docker != nil {
+		configs.DockerConfig = newAuthConfig(t, docker)
+	}
+	if auth != nil {
+		authCfg := newAuthConfig(t, auth)
+		configs.ContainersAuthConfig = authCfg
+		configs.ContainersAuthConfigs = []*Config{authCfg}
+	}
+	return configs
+}
+
+func TestConfigs_CredentialStore_SourceOrder(t *testing.T) {
+	const host = "reg.example.com"
+	repo := properties.Resource{Registry: host, Path: "demo/private"}
+	registry := properties.Resource{Registry: host}
+	tests := []struct {
+		name     string
+		docker   map[string]string
+		auth     map[string]string
+		prefer   bool
+		resource properties.Resource
+		want     string
+	}{
+		{"host in both, default, registry", map[string]string{host: "docker"}, map[string]string{host: "authjson"}, false, registry, "docker"},
+		{"host in both, default, repository", map[string]string{host: "docker"}, map[string]string{host: "authjson"}, false, repo, "docker"},
+		{"host in both, prefer, registry", map[string]string{host: "docker"}, map[string]string{host: "authjson"}, true, registry, "authjson"},
+		{"host in both, prefer, repository", map[string]string{host: "docker"}, map[string]string{host: "authjson"}, true, repo, "authjson"},
+		{"auth.json namespace, Docker host, default", map[string]string{host: "docker"}, map[string]string{host + "/demo": "authns"}, false, repo, "docker"},
+		{"auth.json namespace, Docker host, prefer", map[string]string{host: "docker"}, map[string]string{host + "/demo": "authns"}, true, repo, "authns"},
+		{"Docker namespace, auth.json host, default", map[string]string{host + "/demo": "dockerns"}, map[string]string{host: "authjson"}, false, repo, "dockerns"},
+		{"Docker namespace, auth.json host, prefer", map[string]string{host + "/demo": "dockerns"}, map[string]string{host: "authjson"}, true, repo, "authjson"},
+		{"Docker other host, default, repository", map[string]string{"other.example.com": "docker"}, map[string]string{host + "/demo": "authns"}, false, repo, "authns"},
+		{"Docker other host, default, registry", map[string]string{"other.example.com": "docker"}, map[string]string{host: "authjson"}, false, registry, "authjson"},
+		{"no entry anywhere, default", map[string]string{"other.example.com": "docker"}, map[string]string{"other.example.com": "authjson"}, false, repo, ""},
+		{"auth.json anonymous namespace, default", map[string]string{"other.example.com": "docker"}, map[string]string{host + "/demo": "", host: "authjson"}, false, repo, ""},
+		{"auth.json anonymous namespace, prefer", map[string]string{"other.example.com": "docker"}, map[string]string{host + "/demo": "", host: "authjson"}, true, repo, "authjson"},
+		{"Docker only, repository", map[string]string{host: "docker"}, nil, false, repo, "docker"},
+		{"auth.json only, namespace", nil, map[string]string{host + "/demo": "authns", host: "authjson"}, false, repo, "authns"},
+		{"docker.io in both, default", map[string]string{"https://index.docker.io/v1/": "docker"}, map[string]string{"https://index.docker.io/v1/": "authjson"}, false, properties.Resource{Registry: "docker.io", Path: "library/alpine"}, "docker"},
+		{"ipv6 host in both, default, repository", map[string]string{"[::1]:5000": "docker"}, map[string]string{"[::1]:5000/demo": "authns"}, false, properties.Resource{Registry: "[::1]:5000", Path: "demo/private"}, "docker"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store, err := newSourceTestConfigs(t, tt.docker, tt.auth, tt.prefer).CredentialStore(credentials.StoreOptions{IgnoreDefaultNativeStore: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cred, err := remote.NewCredentialFunc(store)(context.Background(), tt.resource)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wantCred credentials.Credential
+			if tt.want != "" {
+				wantCred = credentials.Credential{Username: tt.want, Password: "pass"}
+			}
+			if cred != wantCred {
+				t.Errorf("credential for %s = %+v, want %+v", tt.resource, cred, wantCred)
+			}
+		})
+	}
+
+	for _, tt := range []struct {
+		name   string
+		docker AuthConfig
+		want   credentials.Credential
+	}{
+		{"identity token only", AuthConfig{IdentityToken: "refresh"}, credentials.Credential{RefreshToken: "refresh"}},
+		{"registry token only", AuthConfig{RegistryToken: "access"}, credentials.Credential{AccessToken: "access"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dockerCfg := NewConfig()
+			if err := dockerCfg.SetAuthConfig(host, tt.docker); err != nil {
+				t.Fatal(err)
+			}
+			authCfg := newAuthConfig(t, map[string]string{host + "/demo": "authns"})
+			store, err := (&Configs{
+				DockerConfig:          dockerCfg,
+				ContainersAuthConfig:  authCfg,
+				ContainersAuthConfigs: []*Config{authCfg},
+			}).CredentialStore(credentials.StoreOptions{IgnoreDefaultNativeStore: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cred, err := remote.NewCredentialFunc(store)(context.Background(), repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cred != tt.want {
+				t.Errorf("credential = %+v, want %+v", cred, tt.want)
+			}
+		})
+	}
+}
+
+func TestConfigs_CredentialStore_SourceOrder_PutDelete(t *testing.T) {
+	const host = "reg.example.com"
+	for _, prefer := range []bool{false, true} {
+		t.Run(fmt.Sprintf("prefer=%v", prefer), func(t *testing.T) {
+			tmp := t.TempDir()
+			dockerPath := filepath.Join(tmp, "docker", "config.json")
+			authPath := filepath.Join(tmp, "containers", "auth.json")
+			writeFile(t, dockerPath, `{"auths":{}}`)
+			writeFile(t, authPath, `{"auths":{}}`)
+			dockerCfg, err := Load(dockerPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			authCfg, err := Load(authPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{host, host + "/demo"} {
+				if err := dockerCfg.PutAuthConfig(key, NewAuthConfig("docker", "pass", "", "")); err != nil {
+					t.Fatal(err)
+				}
+				if err := authCfg.PutAuthConfig(key, NewAuthConfig("authjson", "pass", "", "")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			store, err := (&Configs{
+				DockerConfig:          dockerCfg,
+				ContainersAuthConfig:  authCfg,
+				ContainersAuthConfigs: []*Config{authCfg},
+				PreferContainersAuth:  prefer,
+			}).CredentialStore(credentials.StoreOptions{AllowPlaintextPut: true, IgnoreDefaultNativeStore: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			if err := store.Put(ctx, host+"/new", credentials.Credential{Username: "new", Password: "pass"}); err != nil {
+				t.Fatal(err)
+			}
+			wroteDocker, wroteAuth := fileAuth(t, dockerPath, host+"/new") != "", fileAuth(t, authPath, host+"/new") != ""
+			if prefer {
+				if wroteDocker || !wroteAuth {
+					t.Errorf("Put: wroteDocker=%v wroteAuth=%v, want auth.json only", wroteDocker, wroteAuth)
+				}
+			} else if !wroteDocker || wroteAuth {
+				t.Errorf("Put: wroteDocker=%v wroteAuth=%v, want Docker only", wroteDocker, wroteAuth)
+			}
+
+			for _, key := range []string{host, host + "/demo"} {
+				if err := store.Delete(ctx, key); err != nil {
+					t.Fatal(err)
+				}
+				inDocker, inAuth := fileAuth(t, dockerPath, key) != "", fileAuth(t, authPath, key) != ""
+				if inDocker {
+					t.Errorf("Delete(%s) left the Docker entry", key)
+				}
+				if prefer && inAuth {
+					t.Errorf("prefer Delete(%s) left the auth.json entry", key)
+				}
+				if !prefer && !inAuth {
+					t.Errorf("default Delete(%s) removed the auth.json entry, want Docker only", key)
+				}
+			}
+		})
+	}
+}
+
+func TestConfigs_CredentialStore_SourceOrder_MatchesNamespace(t *testing.T) {
+	const host = "reg.example.com"
+	store, err := newSourceTestConfigs(t, map[string]string{host: "docker"}, map[string]string{host + "/demo": "authns"}, false).
+		CredentialStore(credentials.StoreOptions{IgnoreDefaultNativeStore: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	matcher, ok := store.(credentials.NamespaceMatcher)
+	if !ok {
+		t.Fatalf("default CredentialStore %T does not implement credentials.NamespaceMatcher", store)
+	}
+	tests := []struct {
+		key  string
+		want bool
+	}{
+		{host + "/demo/private", true},
+		{"localhost:5000/demo", true},
+		{"[::1]:5000/demo", true},
+		{"Reg.Example.com/demo", true},
+		{host, false},
+		{"https://index.docker.io/v1/", false},
+		{"index.docker.io/v1", false},
+		{"INDEX.DOCKER.IO/v1", false},
+		{"index.docker.io/v1/", false},
+		{"docker.io/library/alpine", false},
+		{"DOCKER.IO/library/alpine", false},
+		{"registry-1.docker.io/library/alpine", false},
+		{"REGISTRY-1.DOCKER.IO/library/alpine", false},
+		{host + "/Demo", false},
+		{"/demo", false},
+	}
+	for _, tt := range tests {
+		if got := matcher.MatchesNamespace(tt.key); got != tt.want {
+			t.Errorf("MatchesNamespace(%q) = %v, want %v", tt.key, got, tt.want)
+		}
+	}
+
+	ctx := context.Background()
+	for _, tc := range []struct {
+		key  string
+		want string
+	}{
+		{host, "docker"},
+		{"Reg.Example.com/demo/private", "docker"},
+	} {
+		cred, err := store.Get(ctx, tc.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := (credentials.Credential{Username: tc.want, Password: "pass"}); cred != want {
+			t.Errorf("Get(%q) = %+v, want %+v", tc.key, cred, want)
+		}
+	}
+
+	// Docker Hub's schemeless sentinel key is looked up as is.
+	sentinelStore, err := newSourceTestConfigs(
+		t,
+		map[string]string{"index.docker.io": "docker-host"},
+		map[string]string{"index.docker.io/v1": "auth-sentinel"},
+		false,
+	).CredentialStore(credentials.StoreOptions{IgnoreDefaultNativeStore: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred, err := sentinelStore.Get(ctx, "index.docker.io/v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (credentials.Credential{Username: "auth-sentinel", Password: "pass"}); cred != want {
+		t.Errorf("Get(%q) = %+v, want %+v", "index.docker.io/v1", cred, want)
+	}
+}
+
+func TestConfigs_CredentialStore_SourceOrder_MultiAuth(t *testing.T) {
+	const host = "reg.example.com"
+	repo := properties.Resource{Registry: host, Path: "demo/private"}
+	dockerCfg := newAuthConfig(t, map[string]string{"other.example.com": "docker"})
+
+	for _, tt := range []struct {
+		name  string
+		auth1 map[string]string
+		auth2 map[string]string
+		want  string
+	}{
+		{"first auth.json host beats second namespace", map[string]string{host: "auth1"}, map[string]string{host + "/demo": "auth2ns"}, "auth1"},
+		{"empty entry falls through to next auth.json", map[string]string{host + "/demo": ""}, map[string]string{host: "auth2"}, "auth2"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			auth1, auth2 := newAuthConfig(t, tt.auth1), newAuthConfig(t, tt.auth2)
+			store, err := (&Configs{
+				DockerConfig:          dockerCfg,
+				ContainersAuthConfig:  auth1,
+				ContainersAuthConfigs: []*Config{auth1, auth2},
+			}).CredentialStore(credentials.StoreOptions{IgnoreDefaultNativeStore: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cred, err := remote.NewCredentialFunc(store)(context.Background(), repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := (credentials.Credential{Username: tt.want, Password: "pass"}); cred != want {
+				t.Errorf("credential = %+v, want %+v", cred, want)
+			}
+		})
+	}
+}
+
+func Test_sourceOrderStore_GetError(t *testing.T) {
+	errGet := errors.New("helper failed")
+	for _, tt := range []struct {
+		name       string
+		firstErr   error
+		secondErr  error
+		wantSecond bool
+	}{
+		{"first store fails", errGet, nil, false},
+		{"second store fails", nil, errGet, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			secondCalled := false
+			first := &stubCredentialStore{getErr: tt.firstErr}
+			second := &stubCredentialStore{getErr: tt.secondErr, getCalled: &secondCalled}
+			store := &sourceOrderStore{
+				Store:  credentials.NewStoreWithFallbacks(first, second),
+				stores: []credentials.Store{first, second},
+			}
+			if _, err := store.Get(context.Background(), "reg.example.com/demo"); !errors.Is(err, errGet) {
+				t.Errorf("Get() error = %v, want %v", err, errGet)
+			}
+			if secondCalled != tt.wantSecond {
+				t.Errorf("secondCalled = %v, want %v", secondCalled, tt.wantSecond)
+			}
+		})
 	}
 }
