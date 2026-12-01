@@ -16,15 +16,21 @@ limitations under the License.
 package remote
 
 import (
+	"bytes"
+	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 
+	"github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3/registry/remote/auth"
 	"github.com/oras-project/oras-go/v3/registry/remote/properties"
 	"github.com/oras-project/oras-go/v3/registry/remote/retry"
@@ -329,6 +335,186 @@ func TestClientBuilder_reusedClientCertStaysOnRegistry(t *testing.T) {
 	}
 	if gotCerts != 0 {
 		t.Errorf("cross-origin redirect target received %d client certificate(s), want none", gotCerts)
+	}
+}
+
+func TestClientBuilder_fallbackClearsBaseClientCertificate(t *testing.T) {
+	var gotCerts int
+	other := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			gotCerts = len(r.TLS.PeerCertificates)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	other.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+	other.StartTLS()
+	t.Cleanup(other.Close)
+
+	var registryCerts int
+	registry := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			registryCerts = len(r.TLS.PeerCertificates)
+		}
+		http.Redirect(w, r, other.URL+"/blob", http.StatusTemporaryRedirect)
+	}))
+	registry.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+	registry.StartTLS()
+	t.Cleanup(registry.Close)
+
+	roots := x509.NewCertPool()
+	roots.AddCert(registry.Certificate())
+	roots.AddCert(other.Certificate())
+	callbackPath, callbackKeyPath := writeTestClientCert(t)
+	callbackCert, err := tls.LoadX509KeyPair(callbackPath, callbackKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.TLSClientConfig = &tls.Config{
+		RootCAs: roots,
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return &callbackCert, nil
+		},
+	}
+	certPath, keyPath := writeTestClientCert(t)
+	builder := NewClientBuilder()
+	builder.BaseTransport = base
+	props := &properties.Registry{
+		Reference: properties.Reference{
+			Registry:   registry.Listener.Addr().String(),
+			Repository: "test",
+		},
+		Transport: properties.Transport{
+			Cert: certPath,
+			Key:  keyPath,
+		},
+	}
+	repo, err := builder.NewRepository(props)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := repo.Registry.Client.(*auth.Client)
+	scoped, ok := client.Client.Transport.(*originScopedTransport)
+	if !ok {
+		t.Fatalf("transport is %T, want *originScopedTransport", client.Client.Transport)
+	}
+	fallback := connectionPool(scoped.other)
+	if fallback == nil || fallback == base {
+		t.Fatal("fallback reused BaseTransport instead of overlaying TLS")
+	}
+	if fallback.TLSClientConfig == nil || fallback.TLSClientConfig.GetClientCertificate != nil {
+		t.Fatal("fallback did not clear GetClientCertificate")
+	}
+	resp, err := client.Do(mustRequest(t, registry.URL+"/v2/test/blobs/sha256:0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if registryCerts == 0 {
+		t.Error("registry received no client certificate")
+	}
+	if gotCerts != 0 {
+		t.Errorf("cross-origin redirect target received %d client certificate(s), want none", gotCerts)
+	}
+}
+
+func TestClientBuilder_reusesUploadConnection(t *testing.T) {
+	blob := []byte("hello")
+	desc := ocispec.Descriptor{
+		MediaType: "application/octet-stream",
+		Digest:    digest.FromBytes(blob),
+		Size:      int64(len(blob)),
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/blobs/uploads/") && r.URL.Query().Has("digest") {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	builder := NewClientBuilder()
+	builder.BaseTransport = http.DefaultTransport.(*http.Transport).Clone()
+	props := &properties.Registry{
+		Reference: properties.Reference{Registry: u.Host, Repository: "test"},
+		Transport: properties.Transport{PlainHTTP: true},
+	}
+	for i := 0; i < 2; i++ {
+		repo, err := builder.NewRepository(props)
+		if err != nil {
+			t.Fatal(err)
+		}
+		repo.SingleRequestPushThreshold = desc.Size
+		reused := false
+		ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused },
+		})
+		if err := repo.Blobs().Push(ctx, desc, bytes.NewReader(blob)); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 && reused {
+			t.Fatal("first push reused a connection")
+		}
+		if i == 1 && !reused {
+			t.Fatal("second push did not reuse the connection")
+		}
+	}
+}
+
+func TestClientBuilder_differentTLSSettingsDoNotShareTransport(t *testing.T) {
+	builder := NewClientBuilder()
+	builder.BaseTransport = http.DefaultTransport.(*http.Transport).Clone()
+	insecure, err := builder.Build(&properties.Registry{
+		Reference: properties.Reference{Registry: "example.com", Repository: "test/repo"},
+		Transport: properties.Transport{Insecure: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verified, err := builder.Build(&properties.Registry{
+		Reference: properties.Reference{Registry: "example.com", Repository: "test/repo"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if connectionPool(insecure.Client.Transport) == connectionPool(verified.Client.Transport) {
+		t.Fatal("Insecure and verified builds shared a connection pool")
+	}
+
+	ca1, _ := writeTestClientCert(t)
+	ca2, _ := writeTestClientCert(t)
+	firstCA, err := builder.Build(&properties.Registry{
+		Reference: properties.Reference{Registry: "example.com", Repository: "test/repo"},
+		Transport: properties.Transport{CACert: ca1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondCA, err := builder.Build(&properties.Registry{
+		Reference: properties.Reference{Registry: "example.com", Repository: "test/repo"},
+		Transport: properties.Transport{CACert: ca2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := builder.Build(&properties.Registry{
+		Reference: properties.Reference{Registry: "example.com", Repository: "test/repo"},
+		Transport: properties.Transport{CACert: ca1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if connectionPool(firstCA.Client.Transport) == connectionPool(secondCA.Client.Transport) {
+		t.Fatal("different CA certificates shared a connection pool")
+	}
+	if connectionPool(firstCA.Client.Transport) != connectionPool(again.Client.Transport) {
+		t.Fatal("the same CA certificate did not share a connection pool")
 	}
 }
 

@@ -52,9 +52,11 @@ type ClientBuilder struct {
 	// If nil, http.DefaultTransport is used.
 	//
 	// With no CA, client certificate, or Insecure set, this transport is used
-	// as it is, including its TLS configuration. Settings that do change TLS,
-	// and the HTTP/1.1 upload transport, are cloned and cached. See [ClientBuilder.Build]
-	// for how long those pools and the certificate files they were built from live.
+	// as it is, including its TLS configuration. A client certificate on it is
+	// then also sent to hosts the registry redirects to. Settings that do
+	// change TLS, and the HTTP/1.1 upload transport, are cloned and cached.
+	// See [ClientBuilder.Build] for how long those pools and the certificate
+	// files they were built from live.
 	BaseTransport http.RoundTripper
 
 	// RetryPolicy returns a retry policy for HTTP requests.
@@ -116,14 +118,17 @@ type ClientBuilder struct {
 
 // transportCacheKey identifies a cached connection pool. It is the effective
 // TLS settings (insecure, CA paths, client cert and key paths) plus whether
-// blob uploads are forced to HTTP/1.1.
+// blob uploads are forced to HTTP/1.1. clearClientCert marks the
+// no-certificate fallback, which overlays TLS even when nothing else changes
+// so an inherited GetClientCertificate is not sent to redirect hosts.
 type transportCacheKey struct {
-	insecure bool
-	caCert   string
-	caCerts  string
-	cert     string
-	key      string
-	upload   string
+	insecure        bool
+	caCert          string
+	caCerts         string
+	cert            string
+	key             string
+	upload          string
+	clearClientCert bool
 }
 
 // transportBaseID is the identity of a pointer BaseTransport. Replacing that
@@ -153,17 +158,18 @@ func NewClientBuilder() *ClientBuilder {
 // connection pool. CA and client-certificate files are read when a pool is
 // first created for those paths; later builds reuse that pool and do not read
 // the files again. Pools remain until the builder is discarded or a pointer
-// [ClientBuilder.BaseTransport] is replaced, and they are not evicted. Closing
-// idle connections on one client does not drain a pool that other clients
-// still use. A BaseTransport that is not a pointer is not cached. Do not
-// change BaseTransport concurrently with Build.
+// [ClientBuilder.BaseTransport] is replaced, and they are not evicted. Changing
+// fields on that same pointer is not detected and does not drop the cache.
+// Closing idle connections on one client does not drain a pool that other
+// clients still use. A BaseTransport that is not a pointer is not cached. Do
+// not change BaseTransport concurrently with Build.
 func (b *ClientBuilder) Build(props *properties.Registry) (*auth.Client, error) {
 	if props == nil {
 		return nil, fmt.Errorf("registry properties cannot be nil")
 	}
 
 	// Build transport with TLS. Cloned connection pools are reused across builds.
-	transport, err := b.cachedTransport(props.Transport)
+	transport, err := b.cachedTransport(props.Transport, false)
 	if err != nil {
 		return nil, fmt.Errorf("failed to configure TLS: %w", err)
 	}
@@ -296,8 +302,12 @@ func (b *ClientBuilder) buildTransport(tlsConfig *tls.Config, uploadHTTPVersion 
 
 // cachedTransport returns a transport for these properties, reusing a cached
 // connection pool when one was already built for the same settings.
-func (b *ClientBuilder) cachedTransport(transport properties.Transport) (http.RoundTripper, error) {
+// clearClientCert forces a TLS overlay that drops an inherited client
+// certificate. The no-certificate fallback sets it so redirect hosts do not
+// receive BaseTransport's GetClientCertificate.
+func (b *ClientBuilder) cachedTransport(transport properties.Transport, clearClientCert bool) (http.RoundTripper, error) {
 	key := newTransportCacheKey(transport)
+	key.clearClientCert = clearClientCert
 	if pooled, ok := b.loadTransport(key); ok {
 		return b.wrapTransport(pooled), nil
 	}
@@ -305,6 +315,11 @@ func (b *ClientBuilder) cachedTransport(transport properties.Transport) (http.Ro
 	tlsConfig, err := b.buildTLSConfig(transport)
 	if err != nil {
 		return nil, err
+	}
+	if clearClientCert && tlsConfig == nil {
+		// No CA, certificate, or Insecure remains, but the overlay must still
+		// run so GetClientCertificate from BaseTransport is cleared.
+		tlsConfig = &tls.Config{}
 	}
 
 	b.mu.Lock()
@@ -497,7 +512,7 @@ func (b *ClientBuilder) scopeToRegistryOrigin(props *properties.Registry, regist
 		withoutCertificate.Cert = ""
 		withoutCertificate.Key = ""
 		var err error
-		otherTransport, err = b.cachedTransport(withoutCertificate)
+		otherTransport, err = b.cachedTransport(withoutCertificate, true)
 		if err != nil {
 			return nil, err
 		}
