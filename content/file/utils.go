@@ -159,16 +159,15 @@ func extractTarGzipIn(root *os.Root, dirRel, dirPath, dirName, gzPath, checksumK
 		verifier = expectedDigest.Verifier()
 		r = io.TeeReader(r, verifier)
 	}
-	// The limit wraps the checksum reader so a matching digest still covers
-	// the whole stream, including the padding drained below. Exceeding the
-	// limit is reported here instead of as a truncated archive. Entry sizes
-	// are charged separately because sparse holes are not in this stream.
-	var budget *unpackBudget
+	// The stream limit and the entry-size limit are separate. One shared
+	// budget would count ordinary file bytes twice. Sparse holes are only
+	// in the entry-size budget, because they are not in this stream.
+	var entryBudget *unpackBudget
 	if maxUnpackSize > 0 {
-		budget = &unpackBudget{remain: maxUnpackSize, limited: true}
-		r = &unpackLimitReader{r: r, budget: budget}
+		r = &unpackLimitReader{r: r, budget: &unpackBudget{remain: maxUnpackSize, limited: true}}
+		entryBudget = &unpackBudget{remain: maxUnpackSize, limited: true}
 	}
-	if err := extractTarDirectoryIn(root, dirRel, dirPath, dirName, r, buf, preservePermissions, budget); err != nil {
+	if err := extractTarDirectoryIn(root, dirRel, dirPath, dirName, r, buf, preservePermissions, entryBudget); err != nil {
 		return err
 	}
 	if verifier != nil {
@@ -184,8 +183,8 @@ func extractTarGzipIn(root *os.Root, dirRel, dirPath, dirName, gzPath, checksumK
 	return nil
 }
 
-// unpackBudget is the shared MaxUnpackSize counter. Stream bytes and each
-// entry's logical size are both charged against it. A nil budget is unlimited.
+// unpackBudget counts bytes against MaxUnpackSize. A nil budget is unlimited.
+// The decompressed stream and the sum of entry sizes each have their own budget.
 type unpackBudget struct {
 	remain   int64
 	limited  bool

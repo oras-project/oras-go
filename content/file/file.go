@@ -135,12 +135,13 @@ type Store struct {
 	// PreservePermissions controls whether to preserve file permissions when unpacking,
 	// disregarding the active umask, similar to tar's `--preserve-permissions`
 	PreservePermissions bool
-	// MaxUnpackSize limits how many bytes Push will accept while unpacking a
-	// directory layer. Decompressed tar bytes count, including headers and,
-	// when a content digest is present, the padding drained after the
-	// end-of-archive marker. Each entry's size counts as well, so a sparse
-	// file is limited by its logical size rather than the smaller tar stream.
-	// A value less than or equal to zero, the default, means no limit.
+	// MaxUnpackSize limits unpacking a directory layer during Push. The
+	// decompressed tar stream and the sum of entry sizes are each capped at
+	// this value, so a normal file is not counted twice. The stream count
+	// includes headers and, when a content digest is present, the padding
+	// drained after the end-of-archive marker. A sparse hole counts only
+	// toward the entry-size cap. A value less than or equal to zero, the
+	// default, means no limit.
 	//
 	// A Push that exceeds this limit returns [errdef.ErrSizeExceedsLimit] and
 	// can leave a partially extracted directory, as other extraction errors do.

@@ -57,7 +57,7 @@ func TestStore_Dir_Push_MaxUnpackSize(t *testing.T) {
 
 	t.Run("exactly at the limit", func(t *testing.T) {
 		blob := gzipBytes(t, small)
-		dir, err := pushUnpack(t, blob, small, int64(len(small))+entrySizes(t, small))
+		dir, err := pushUnpack(t, blob, small, int64(len(small)))
 		if err != nil {
 			t.Fatalf("Push() error = %v", err)
 		}
@@ -95,7 +95,7 @@ func TestStore_Dir_Push_MaxUnpackSize(t *testing.T) {
 		padded := append(append([]byte{}, small...), bytes.Repeat([]byte{0}, 2048)...)
 		blob := gzipBytes(t, padded)
 
-		dir, err := pushUnpack(t, blob, padded, int64(len(padded))+entrySizes(t, small))
+		dir, err := pushUnpack(t, blob, padded, int64(len(padded)))
 		if err != nil {
 			t.Fatalf("Push() at the padded size error = %v", err)
 		}
@@ -107,7 +107,7 @@ func TestStore_Dir_Push_MaxUnpackSize(t *testing.T) {
 			t.Errorf("extracted content = %q, want %q", got, "hello world")
 		}
 
-		dir, err = pushUnpack(t, blob, padded, int64(len(small))+entrySizes(t, small))
+		dir, err = pushUnpack(t, blob, padded, int64(len(small)))
 		if !errors.Is(err, errdef.ErrSizeExceedsLimit) {
 			t.Fatalf("Push() before the padding error = %v, want %v", err, errdef.ErrSizeExceedsLimit)
 		}
@@ -139,9 +139,9 @@ func TestStore_Dir_Push_MaxUnpackSize(t *testing.T) {
 			t.Fatalf("sparse hole was fully written (%d bytes)", info.Size())
 		}
 
-		dir, err = pushUnpack(t, blob, raw, int64(len(raw))+logical)
+		dir, err = pushUnpack(t, blob, raw, logical)
 		if err != nil {
-			t.Fatalf("Push() at stream plus logical size error = %v", err)
+			t.Fatalf("Push() at the logical size error = %v", err)
 		}
 		info, err := os.Stat(filepath.Join(dir, "data", "hole"))
 		if err != nil {
