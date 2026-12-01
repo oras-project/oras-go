@@ -44,7 +44,7 @@ func extractTarGzip(dirPath, dirName, gzPath, checksumKey, checksum string, buf 
 		return err
 	}
 	defer root.Close()
-	return extractTarGzipIn(root, dirRel, dirPath, dirName, gzPath, checksumKey, checksum, buf, preservePermissions)
+	return extractTarGzipIn(root, dirRel, dirPath, dirName, gzPath, checksumKey, checksum, buf, preservePermissions, 0)
 }
 
 // extractTarDirectory calls extractTarDirectoryIn with the parent directory of
@@ -55,5 +55,5 @@ func extractTarDirectory(dirPath, dirName string, r io.Reader, buf []byte, prese
 		return err
 	}
 	defer root.Close()
-	return extractTarDirectoryIn(root, dirRel, dirPath, dirName, r, buf, preservePermissions)
+	return extractTarDirectoryIn(root, dirRel, dirPath, dirName, r, buf, preservePermissions, nil)
 }
