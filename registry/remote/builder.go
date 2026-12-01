@@ -24,8 +24,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/oras-project/oras-go/v3/registry/remote/auth"
 	"github.com/oras-project/oras-go/v3/registry/remote/credentials"
@@ -48,6 +50,13 @@ import (
 type ClientBuilder struct {
 	// BaseTransport is the underlying HTTP transport.
 	// If nil, http.DefaultTransport is used.
+	//
+	// With no CA, client certificate, or Insecure set, this transport is used
+	// as it is, including its TLS configuration. A client certificate on it is
+	// then also sent to hosts the registry redirects to. Settings that do
+	// change TLS, and the HTTP/1.1 upload transport, are cloned and cached.
+	// See [ClientBuilder.Build] for how long those pools and the certificate
+	// files they were built from live.
 	BaseTransport http.RoundTripper
 
 	// RetryPolicy returns a retry policy for HTTP requests.
@@ -101,6 +110,34 @@ type ClientBuilder struct {
 	// registry. If nil, Logger is used for backward compatibility. If both are
 	// nil, warnings are not logged.
 	WarningLogger *slog.Logger
+
+	mu                 sync.Mutex
+	transportCacheBase transportBaseID
+	transportCache     map[transportCacheKey]http.RoundTripper
+}
+
+// transportCacheKey identifies a cached connection pool. It is the effective
+// TLS settings (insecure, CA paths, client cert and key paths) plus whether
+// blob uploads are forced to HTTP/1.1. clearClientCert marks the
+// no-certificate fallback, which overlays TLS even when nothing else changes
+// so an inherited GetClientCertificate is not sent to redirect hosts.
+type transportCacheKey struct {
+	insecure        bool
+	caCert          string
+	caCerts         string
+	cert            string
+	key             string
+	upload          string
+	clearClientCert bool
+}
+
+// transportBaseID is the identity of a pointer BaseTransport. Replacing that
+// pointer drops the cache. Non-pointer transports, such as functions, are not
+// cached: their identity cannot be compared without treating different values
+// that share a code pointer as the same transport.
+type transportBaseID struct {
+	typ reflect.Type
+	ptr uintptr
 }
 
 // NewClientBuilder creates a new ClientBuilder with default settings.
@@ -116,20 +153,30 @@ func NewClientBuilder() *ClientBuilder {
 //
 // The client does not enforce PolicyEvaluator. Use [ClientBuilder.NewRepository]
 // or [ClientBuilder.NewRegistry] to apply the policy.
+//
+// Clients built with the same TLS settings and upload HTTP version share a
+// connection pool. CA and client-certificate files are read when a pool is
+// first created for those paths; later builds reuse that pool and do not read
+// the files again. Pools remain until the builder is discarded or a pointer
+// [ClientBuilder.BaseTransport] is replaced, and they are not evicted. Changing
+// fields on that same pointer is not detected and does not drop the cache.
+// Closing idle connections on one client does not drain a pool that other
+// clients still use. A BaseTransport that is not a pointer is not cached. Do
+// not change BaseTransport concurrently with Build.
 func (b *ClientBuilder) Build(props *properties.Registry) (*auth.Client, error) {
 	if props == nil {
 		return nil, fmt.Errorf("registry properties cannot be nil")
 	}
 
-	// Build TLS configuration
-	tlsConfig, err := b.buildTLSConfig(props.Transport)
+	// Build transport with TLS. Cloned connection pools are reused across builds.
+	transport, err := b.cachedTransport(props.Transport, false)
 	if err != nil {
 		return nil, fmt.Errorf("failed to configure TLS: %w", err)
 	}
-
-	// Build transport with TLS
-	transport := b.buildTransport(tlsConfig, props.Transport.UploadHTTPVersion)
-	transport = b.scopeToRegistryOrigin(props, tlsConfig, transport)
+	transport, err = b.scopeToRegistryOrigin(props, transport)
+	if err != nil {
+		return nil, fmt.Errorf("failed to configure TLS: %w", err)
+	}
 
 	// Build HTTP client with retry
 	httpClient := b.buildHTTPClient(transport)
@@ -186,7 +233,13 @@ func (b *ClientBuilder) tokenFetcher(props *properties.Registry, client *http.Cl
 }
 
 // buildTLSConfig creates a TLS configuration from transport properties.
+// It returns nil when the properties do not change TLS, so the base transport
+// and its connection pool can be used as they are.
 func (b *ClientBuilder) buildTLSConfig(transport properties.Transport) (*tls.Config, error) {
+	if !transportNeedsTLSConfig(transport) {
+		return nil, nil
+	}
+
 	tlsConfig := &tls.Config{
 		InsecureSkipVerify: transport.Insecure,
 	}
@@ -240,17 +293,55 @@ func (b *ClientBuilder) buildTLSConfig(transport properties.Transport) (*tls.Con
 // When the base is an *http.Transport and uploadHTTPVersion is not "2",
 // blob-upload requests that carry content are routed to an HTTP/1.1-only clone.
 // The router sits inside retry's Base so every attempt is routed and logged.
+// A nil tlsConfig leaves the base transport unchanged.
+// buildTransport does not use the builder's transport cache; Build does.
 func (b *ClientBuilder) buildTransport(tlsConfig *tls.Config, uploadHTTPVersion string) http.RoundTripper {
-	// Clone the base transport or use default
-	base := b.BaseTransport
-	if base == nil {
-		base = http.DefaultTransport
+	base := b.baseTransport()
+	return b.wrapTransport(pooledTransport(base, tlsConfig, uploadHTTPVersion))
+}
+
+// cachedTransport returns a transport for these properties, reusing a cached
+// connection pool when one was already built for the same settings.
+// clearClientCert forces a TLS overlay that drops an inherited client
+// certificate. The no-certificate fallback sets it so redirect hosts do not
+// receive BaseTransport's GetClientCertificate.
+func (b *ClientBuilder) cachedTransport(transport properties.Transport, clearClientCert bool) (http.RoundTripper, error) {
+	key := newTransportCacheKey(transport)
+	key.clearClientCert = clearClientCert
+	if pooled, ok := b.loadTransport(key); ok {
+		return b.wrapTransport(pooled), nil
 	}
 
-	// If we have TLS config and the base is an *http.Transport, configure it
+	tlsConfig, err := b.buildTLSConfig(transport)
+	if err != nil {
+		return nil, err
+	}
+	if clearClientCert && tlsConfig == nil {
+		// No CA, certificate, or Insecure remains, but the overlay must still
+		// run so GetClientCertificate from BaseTransport is cleared.
+		tlsConfig = &tls.Config{}
+	}
+
+	b.mu.Lock()
+	base := b.baseTransport()
+	if pooled, ok := b.loadTransportLocked(key); ok {
+		b.mu.Unlock()
+		return b.wrapTransport(pooled), nil
+	}
+	b.mu.Unlock()
+
+	pooled := pooledTransport(base, tlsConfig, transport.UploadHTTPVersion)
+	pooled = b.storeTransport(key, base, pooled)
+	return b.wrapTransport(pooled), nil
+}
+
+// pooledTransport applies tlsConfig and the upload HTTP version to base.
+// The *http.Transport values it returns own the connection pools.
+func pooledTransport(base http.RoundTripper, tlsConfig *tls.Config, uploadHTTPVersion string) http.RoundTripper {
+	// If we have TLS config and the base is an *http.Transport, configure it.
 	if tlsConfig != nil {
 		if httpTransport, ok := base.(*http.Transport); ok {
-			// Clone the transport to avoid modifying the original
+			// Clone the transport to avoid modifying the original.
 			cloned := httpTransport.Clone()
 			cloned.TLSClientConfig = overlayTLSConfig(httpTransport, tlsConfig)
 			// Clone already copies ForceAttemptHTTP2; do not force it true,
@@ -265,7 +356,12 @@ func (b *ClientBuilder) buildTransport(tlsConfig *tls.Config, uploadHTTPVersion 
 			other:  httpTransport,
 		}
 	}
+	return base
+}
 
+// wrapTransport adds logging and retry around a pooled transport.
+// Logging and retry are per client; the connection pool stays in base.
+func (b *ClientBuilder) wrapTransport(base http.RoundTripper) http.RoundTripper {
 	// Place logging inside retry's Base so each attempt is logged.
 	if b.Logger != nil {
 		lt := NewLoggingTransport(base, b.Logger)
@@ -277,6 +373,98 @@ func (b *ClientBuilder) buildTransport(tlsConfig *tls.Config, uploadHTTPVersion 
 		Base:   base,
 		Policy: b.RetryPolicy,
 	}
+}
+
+func transportNeedsTLSConfig(transport properties.Transport) bool {
+	return transport.Insecure || transport.CACert != "" || len(transport.CACerts) != 0 || (transport.Cert != "" && transport.Key != "")
+}
+
+func newTransportCacheKey(transport properties.Transport) transportCacheKey {
+	upload := "1.1"
+	if !routeHTTP11Uploads(transport.UploadHTTPVersion) {
+		upload = "2"
+	}
+	cert, key := "", ""
+	if transport.Cert != "" && transport.Key != "" {
+		cert = transport.Cert
+		key = transport.Key
+	}
+	return transportCacheKey{
+		insecure: transport.Insecure,
+		caCert:   transport.CACert,
+		caCerts:  strings.Join(transport.CACerts, "\x00"),
+		cert:     cert,
+		key:      key,
+		upload:   upload,
+	}
+}
+
+func (b *ClientBuilder) baseTransport() http.RoundTripper {
+	if b.BaseTransport != nil {
+		return b.BaseTransport
+	}
+	return http.DefaultTransport
+}
+
+// transportBaseIdentity reports whether rt is a pointer transport and, if so,
+// its identity. A false ok means the transport must not be cached.
+func transportBaseIdentity(rt http.RoundTripper) (transportBaseID, bool) {
+	v := reflect.ValueOf(rt)
+	switch v.Kind() {
+	case reflect.Pointer, reflect.UnsafePointer, reflect.Chan, reflect.Map:
+		return transportBaseID{typ: v.Type(), ptr: v.Pointer()}, true
+	default:
+		return transportBaseID{}, false
+	}
+}
+
+func (b *ClientBuilder) loadTransport(key transportCacheKey) (http.RoundTripper, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.loadTransportLocked(key)
+}
+
+func (b *ClientBuilder) loadTransportLocked(key transportCacheKey) (http.RoundTripper, bool) {
+	if !b.syncTransportCacheLocked() {
+		return nil, false
+	}
+	rt, ok := b.transportCache[key]
+	return rt, ok
+}
+
+func (b *ClientBuilder) storeTransport(key transportCacheKey, clonedFrom http.RoundTripper, pooled http.RoundTripper) http.RoundTripper {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.syncTransportCacheLocked() {
+		return pooled
+	}
+	id, ok := transportBaseIdentity(clonedFrom)
+	if !ok || b.transportCacheBase != id {
+		// BaseTransport was replaced, or it cannot be cached.
+		return pooled
+	}
+	if existing, ok := b.transportCache[key]; ok {
+		return existing
+	}
+	b.transportCache[key] = pooled
+	return pooled
+}
+
+// syncTransportCacheLocked drops the cache when BaseTransport has changed.
+// It reports whether the current base is a pointer transport that can be cached.
+func (b *ClientBuilder) syncTransportCacheLocked() bool {
+	id, trackable := transportBaseIdentity(b.baseTransport())
+	if !trackable {
+		b.transportCache = nil
+		b.transportCacheBase = transportBaseID{}
+		return false
+	}
+	if b.transportCache != nil && b.transportCacheBase == id {
+		return true
+	}
+	b.transportCache = make(map[transportCacheKey]http.RoundTripper)
+	b.transportCacheBase = id
+	return true
 }
 
 // overlayTLSConfig copies tlsConfig onto a clone of the base transport's TLS
@@ -313,16 +501,21 @@ func overlayTLSConfig(base *http.Transport, tlsConfig *tls.Config) *tls.Config {
 // headers (properties.Transport.HeaderFlags) on the registry's own origin.
 // Without it, a redirect to another host, such as a blob storage backend,
 // would receive both.
-func (b *ClientBuilder) scopeToRegistryOrigin(props *properties.Registry, tlsConfig *tls.Config, registryTransport http.RoundTripper) http.RoundTripper {
-	hasCertificate := tlsConfig != nil && len(tlsConfig.Certificates) != 0
+func (b *ClientBuilder) scopeToRegistryOrigin(props *properties.Registry, registryTransport http.RoundTripper) (http.RoundTripper, error) {
+	hasCertificate := props.Transport.Cert != "" && props.Transport.Key != ""
 	if !hasCertificate && len(props.Transport.HeaderFlags) == 0 {
-		return registryTransport
+		return registryTransport, nil
 	}
 	otherTransport := registryTransport
 	if hasCertificate {
-		withoutCertificate := tlsConfig.Clone()
-		withoutCertificate.Certificates = nil
-		otherTransport = b.buildTransport(withoutCertificate, props.Transport.UploadHTTPVersion)
+		withoutCertificate := props.Transport
+		withoutCertificate.Cert = ""
+		withoutCertificate.Key = ""
+		var err error
+		otherTransport, err = b.cachedTransport(withoutCertificate, true)
+		if err != nil {
+			return nil, err
+		}
 	}
 	sensitiveHeaders := make([]string, 0, len(props.Transport.HeaderFlags))
 	for name := range props.Transport.HeaderFlags {
@@ -337,7 +530,7 @@ func (b *ClientBuilder) scopeToRegistryOrigin(props *properties.Registry, tlsCon
 		registry:         registryTransport,
 		other:            otherTransport,
 		sensitiveHeaders: sensitiveHeaders,
-	}
+	}, nil
 }
 
 func (b *ClientBuilder) warningLogger() *slog.Logger {
