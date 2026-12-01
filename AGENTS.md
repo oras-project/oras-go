@@ -30,6 +30,18 @@ ORAS Go is a Go SDK for OCI artifact management and serves as an OCI registry cl
 - No CRLF line endings (`make check-encoding`)
 - Apache 2.0 license header required on all source files (checked via `.github/workflows/license-checker.yml`)
 
+## Pull Request Titles
+
+PR titles must follow [Conventional Commits](https://www.conventionalcommits.org/).
+CI enforces this with `amannn/action-semantic-pull-request`.
+
+- Use `feat:` for user-visible features.
+- Use the appropriate type otherwise, such as `fix:`, `docs:`, or `ci:`.
+- Use `!` before the colon (for example `feat(remote)!:`) to indicate a breaking change.
+- `release:` is an accepted type for release PRs; its title supplies the version to tag (see [RELEASING.md](RELEASING.md)).
+
+The repository's squash-merge setting should use the PR title as the commit subject, since it drives release notes and version bumps.
+
 ## Patterns
 
 - **Targets:** Abstract storage backends (registry/file/memory)
