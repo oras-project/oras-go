@@ -161,11 +161,14 @@ func extractTarGzipIn(root *os.Root, dirRel, dirPath, dirName, gzPath, checksumK
 	}
 	// The limit wraps the checksum reader so a matching digest still covers
 	// the whole stream, including the padding drained below. Exceeding the
-	// limit is reported here instead of as a truncated archive.
+	// limit is reported here instead of as a truncated archive. Entry sizes
+	// are charged separately because sparse holes are not in this stream.
+	var budget *unpackBudget
 	if maxUnpackSize > 0 {
-		r = &unpackLimitReader{r: r, remain: maxUnpackSize}
+		budget = &unpackBudget{remain: maxUnpackSize, limited: true}
+		r = &unpackLimitReader{r: r, budget: budget}
 	}
-	if err := extractTarDirectoryIn(root, dirRel, dirPath, dirName, r, buf, preservePermissions); err != nil {
+	if err := extractTarDirectoryIn(root, dirRel, dirPath, dirName, r, buf, preservePermissions, budget); err != nil {
 		return err
 	}
 	if verifier != nil {
@@ -181,37 +184,61 @@ func extractTarGzipIn(root *os.Root, dirRel, dirPath, dirName, gzPath, checksumK
 	return nil
 }
 
-// unpackLimitReader reads at most remain bytes from r. A stream that ends on
-// the last allowed byte succeeds. One further byte returns ErrSizeExceedsLimit
-// rather than a silent EOF, which would look like a truncated archive.
-type unpackLimitReader struct {
-	r        io.Reader
+// unpackBudget is the shared MaxUnpackSize counter. Stream bytes and each
+// entry's logical size are both charged against it. A nil budget is unlimited.
+type unpackBudget struct {
 	remain   int64
+	limited  bool
 	exceeded bool
 }
 
+func (b *unpackBudget) charge(n int64) error {
+	if b == nil || !b.limited {
+		return nil
+	}
+	if b.exceeded || n < 0 || n > b.remain {
+		b.exceeded = true
+		return errdef.ErrSizeExceedsLimit
+	}
+	b.remain -= n
+	return nil
+}
+
+// unpackLimitReader reads at most the budget's remaining bytes from r. A
+// stream that ends on the last allowed byte succeeds. One further byte
+// returns errdef.ErrSizeExceedsLimit rather than a silent EOF, which would
+// look like a truncated archive.
+type unpackLimitReader struct {
+	r      io.Reader
+	budget *unpackBudget
+}
+
 func (l *unpackLimitReader) Read(p []byte) (int, error) {
-	if l.exceeded {
-		return 0, ErrSizeExceedsLimit
+	if l.budget.exceeded {
+		return 0, errdef.ErrSizeExceedsLimit
 	}
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if l.remain == 0 {
+	if l.budget.remain == 0 {
 		// Distinguish a stream that ended on the limit from one that continues.
 		var b [1]byte
 		n, err := l.r.Read(b[:])
 		if n > 0 {
-			l.exceeded = true
-			return 0, ErrSizeExceedsLimit
+			l.budget.exceeded = true
+			return 0, errdef.ErrSizeExceedsLimit
 		}
 		return 0, err
 	}
-	if int64(len(p)) > l.remain {
-		p = p[:l.remain]
+	if int64(len(p)) > l.budget.remain {
+		p = p[:l.budget.remain]
 	}
 	n, err := l.r.Read(p)
-	l.remain -= int64(n)
+	if n > 0 {
+		if cErr := l.budget.charge(int64(n)); cErr != nil {
+			return n, cErr
+		}
+	}
 	return n, err
 }
 
@@ -226,7 +253,7 @@ func (l *unpackLimitReader) Read(p []byte) (int, error) {
 // because the tree can change between a check and its use. Containment is
 // enforced by root, which resolves every path component by component and
 // refuses to leave the directory it was opened on.
-func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.Reader, buf []byte, preservePermissions bool) error {
+func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.Reader, buf []byte, preservePermissions bool, budget *unpackBudget) error {
 	tr := tar.NewReader(r)
 	var dirModes []dirMode
 	for {
@@ -259,6 +286,11 @@ func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.
 		// filesystem, matching the check on the pushFile path.
 		// (GHSA-m37j-52j7-pjw7)
 		if err := checkSymlinkEscape(dirPath, filePath); err != nil {
+			return err
+		}
+		// Charge the logical size before writing. Sparse holes are filled in
+		// while copying and never appear in the decompressed stream.
+		if err := budget.charge(header.Size); err != nil {
 			return err
 		}
 

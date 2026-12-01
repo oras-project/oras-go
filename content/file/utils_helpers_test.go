@@ -55,5 +55,5 @@ func extractTarDirectory(dirPath, dirName string, r io.Reader, buf []byte, prese
 		return err
 	}
 	defer root.Close()
-	return extractTarDirectoryIn(root, dirRel, dirPath, dirName, r, buf, preservePermissions)
+	return extractTarDirectoryIn(root, dirRel, dirPath, dirName, r, buf, preservePermissions, nil)
 }

@@ -24,10 +24,6 @@ var (
 	ErrOverwriteDisallowed     = errors.New("overwrite disallowed")
 	ErrStoreClosed             = errors.New("store already closed")
 	ErrInvalidStoreOptions     = errors.New("invalid store options")
-	// ErrSizeExceedsLimit is returned when unpacking a directory layer
-	// produces more decompressed bytes than [Store.MaxUnpackSize].
-	// Extraction may have left a partial directory.
-	ErrSizeExceedsLimit = errors.New("unpack size exceeds limit")
 )
 
 var errSkipUnnamed = errors.New("unnamed descriptor skipped")
