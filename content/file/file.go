@@ -135,6 +135,14 @@ type Store struct {
 	// PreservePermissions controls whether to preserve file permissions when unpacking,
 	// disregarding the active umask, similar to tar's `--preserve-permissions`
 	PreservePermissions bool
+	// MaxUnpackSize limits how many decompressed bytes Push will unpack from a
+	// directory layer. The count includes tar headers and, when a content
+	// digest is present, the padding drained after the end-of-archive marker.
+	// A value less than or equal to zero, the default, means no limit.
+	//
+	// A Push that exceeds this limit returns [ErrSizeExceedsLimit] and can
+	// leave a partially extracted directory, as other extraction errors do.
+	MaxUnpackSize int64
 
 	workingDir      string           // the working directory of the file store
 	digestAlgorithm digest.Algorithm // the algorithm for digests computed by Add
@@ -694,7 +702,7 @@ func (s *Store) pushDir(name, target string, expected ocispec.Descriptor, checks
 
 	buf := bufPool.Get().(*[]byte)
 	defer bufPool.Put(buf)
-	if err := extractTarGzipIn(root, dirRel, target, name, gzPath, checksumKey, checksum, *buf, s.PreservePermissions); err != nil {
+	if err := extractTarGzipIn(root, dirRel, target, name, gzPath, checksumKey, checksum, *buf, s.PreservePermissions, s.MaxUnpackSize); err != nil {
 		return fmt.Errorf("failed to extract tar to %s: %w", target, err)
 	}
 	return nil

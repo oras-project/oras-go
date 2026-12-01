@@ -120,7 +120,7 @@ func tarDirectory(ctx context.Context, root, prefix string, w io.Writer, modTime
 // directory. Every file system operation goes through root, so no entry can
 // be created, modified or followed outside of it, even when a symlink is
 // planted concurrently, for example by another layer.
-func extractTarGzipIn(root *os.Root, dirRel, dirPath, dirName, gzPath, checksumKey, checksum string, buf []byte, preservePermissions bool) (err error) {
+func extractTarGzipIn(root *os.Root, dirRel, dirPath, dirName, gzPath, checksumKey, checksum string, buf []byte, preservePermissions bool, maxUnpackSize int64) (err error) {
 	// A non-empty checksum that cannot be parsed must not silently disable
 	// the verification of the tar stream.
 	var expectedDigest digest.Digest
@@ -159,6 +159,12 @@ func extractTarGzipIn(root *os.Root, dirRel, dirPath, dirName, gzPath, checksumK
 		verifier = expectedDigest.Verifier()
 		r = io.TeeReader(r, verifier)
 	}
+	// The limit wraps the checksum reader so a matching digest still covers
+	// the whole stream, including the padding drained below. Exceeding the
+	// limit is reported here instead of as a truncated archive.
+	if maxUnpackSize > 0 {
+		r = &unpackLimitReader{r: r, remain: maxUnpackSize}
+	}
 	if err := extractTarDirectoryIn(root, dirRel, dirPath, dirName, r, buf, preservePermissions); err != nil {
 		return err
 	}
@@ -173,6 +179,40 @@ func extractTarGzipIn(root *os.Root, dirRel, dirPath, dirName, gzPath, checksumK
 		}
 	}
 	return nil
+}
+
+// unpackLimitReader reads at most remain bytes from r. A stream that ends on
+// the last allowed byte succeeds. One further byte returns ErrSizeExceedsLimit
+// rather than a silent EOF, which would look like a truncated archive.
+type unpackLimitReader struct {
+	r        io.Reader
+	remain   int64
+	exceeded bool
+}
+
+func (l *unpackLimitReader) Read(p []byte) (int, error) {
+	if l.exceeded {
+		return 0, ErrSizeExceedsLimit
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if l.remain == 0 {
+		// Distinguish a stream that ended on the limit from one that continues.
+		var b [1]byte
+		n, err := l.r.Read(b[:])
+		if n > 0 {
+			l.exceeded = true
+			return 0, ErrSizeExceedsLimit
+		}
+		return 0, err
+	}
+	if int64(len(p)) > l.remain {
+		p = p[:l.remain]
+	}
+	n, err := l.r.Read(p)
+	l.remain -= int64(n)
+	return n, err
 }
 
 // extractTarDirectoryIn extracts the tar stream r to the directory dirRel
