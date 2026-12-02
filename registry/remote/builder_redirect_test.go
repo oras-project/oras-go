@@ -16,6 +16,7 @@ limitations under the License.
 package remote
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -23,12 +24,15 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -302,5 +306,66 @@ func TestClientBuilder_NoScopingWithoutCredentials(t *testing.T) {
 	}
 	if _, ok := client.Client.Transport.(*originScopedTransport); ok {
 		t.Error("client without certificate or headers got an origin-scoped transport")
+	}
+}
+
+// TestClientBuilder_HeaderOnlyCrossOriginRedirect checks that a header set
+// only on Transport.Header is sent to the registry, dropped on a redirect to
+// another origin, and masked in the debug log.
+func TestClientBuilder_HeaderOnlyCrossOriginRedirect(t *testing.T) {
+	const secret = "header-only-secret"
+	var otherVals []string
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherVals = append([]string(nil), r.Header.Values("X-Registry-Secret")...)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer other.Close()
+
+	var registryVals []string
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		registryVals = append([]string(nil), r.Header.Values("X-Registry-Secret")...)
+		http.Redirect(w, r, other.URL+"/blob", http.StatusTemporaryRedirect)
+	}))
+	defer registry.Close()
+
+	var logs bytes.Buffer
+	builder := NewClientBuilder()
+	builder.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	props := &properties.Registry{
+		Reference: properties.Reference{Registry: registry.Listener.Addr().String(), Repository: "test"},
+		Transport: properties.Transport{
+			PlainHTTP: true,
+			Header:    http.Header{"X-Registry-Secret": {secret}},
+		},
+	}
+	client, err := builder.Build(props)
+	if err != nil {
+		t.Fatal("Build() error =", err)
+	}
+	if _, ok := client.Client.Transport.(*originScopedTransport); !ok {
+		t.Fatal("client with Header set did not get an origin-scoped transport")
+	}
+	req, err := http.NewRequest(http.MethodGet, registry.URL+"/v2/test/blobs/sha256:0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal("Do() error =", err)
+	}
+	resp.Body.Close()
+
+	if !reflect.DeepEqual(registryVals, []string{secret}) {
+		t.Errorf("registry received X-Registry-Secret = %v, want [%s]", registryVals, secret)
+	}
+	if len(otherVals) != 0 {
+		t.Errorf("cross-origin redirect target received X-Registry-Secret = %v, want none", otherVals)
+	}
+	out := logs.String()
+	if strings.Contains(out, secret) {
+		t.Errorf("debug log contains the header value:\n%s", out)
+	}
+	if !strings.Contains(out, "*****") {
+		t.Errorf("debug log does not mask the header:\n%s", out)
 	}
 }

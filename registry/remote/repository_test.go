@@ -3099,6 +3099,66 @@ func TestRepository_Referrers_ServerFiltering(t *testing.T) {
 	}
 }
 
+func TestRepository_Referrers_MultiValueAndWhitespaceFilterHeader(t *testing.T) {
+	manifest := []byte(`{"layers":[]}`)
+	manifestDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageManifest,
+		Digest:    digest.FromBytes(manifest),
+		Size:      int64(len(manifest)),
+	}
+	wantReferrers := []ocispec.Descriptor{
+		{
+			MediaType: ocispec.MediaTypeImageManifest,
+			Size:      123,
+			Digest:    digest.FromString("referrer-manifest"),
+		},
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := "/v2/test/referrers/" + manifestDesc.Digest.String()
+		if r.Method != http.MethodGet || r.URL.Path != path {
+			t.Errorf("unexpected access: %s %q", r.Method, r.URL)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		result := ocispec.Index{
+			Versioned: specs.Versioned{
+				SchemaVersion: 2,
+			},
+			MediaType: ocispec.MediaTypeImageIndex,
+			Manifests: wantReferrers,
+		}
+		w.Header().Set("Content-Type", ocispec.MediaTypeImageIndex)
+		w.Header().Add("OCI-Filters-Applied", "foo")
+		w.Header().Add("OCI-Filters-Applied", "bar, artifactType")
+		if err := json.NewEncoder(w).Encode(result); err != nil {
+			t.Errorf("failed to write response: %v", err)
+		}
+	}))
+	defer ts.Close()
+
+	uri, err := url.Parse(ts.URL)
+	if err != nil {
+		t.Fatalf("invalid test http server: %v", err)
+	}
+	repo, err := NewRepository(uri.Host + "/test")
+	if err != nil {
+		t.Fatalf("NewRepository() error = %v", err)
+	}
+	repo.Registry.PlainHTTP = true
+
+	var got []ocispec.Descriptor
+	if err := repo.Referrers(context.Background(), manifestDesc, "application/vnd.test", func(referrers []ocispec.Descriptor) error {
+		got = append(got, referrers...)
+		return nil
+	}); err != nil {
+		t.Fatalf("Repository.Referrers() error = %v", err)
+	}
+	if !reflect.DeepEqual(got, wantReferrers) {
+		t.Errorf("Repository.Referrers() = %v, want %v", got, wantReferrers)
+	}
+}
+
 func TestRepository_Referrers_ClientFiltering(t *testing.T) {
 	manifest := []byte(`{"layers":[]}`)
 	manifestDesc := ocispec.Descriptor{

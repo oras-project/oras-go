@@ -297,7 +297,7 @@ func (b *ClientBuilder) buildTLSConfig(transport properties.Transport) (*tls.Con
 // buildTransport does not use the builder's transport cache; Build does.
 func (b *ClientBuilder) buildTransport(tlsConfig *tls.Config, uploadHTTPVersion string) http.RoundTripper {
 	base := b.baseTransport()
-	return b.wrapTransport(pooledTransport(base, tlsConfig, uploadHTTPVersion))
+	return b.wrapTransport(pooledTransport(base, tlsConfig, uploadHTTPVersion), nil)
 }
 
 // cachedTransport returns a transport for these properties, reusing a cached
@@ -309,7 +309,7 @@ func (b *ClientBuilder) cachedTransport(transport properties.Transport, clearCli
 	key := newTransportCacheKey(transport)
 	key.clearClientCert = clearClientCert
 	if pooled, ok := b.loadTransport(key); ok {
-		return b.wrapTransport(pooled), nil
+		return b.wrapTransport(pooled, customHeaderNames(transport)), nil
 	}
 
 	tlsConfig, err := b.buildTLSConfig(transport)
@@ -326,13 +326,13 @@ func (b *ClientBuilder) cachedTransport(transport properties.Transport, clearCli
 	base := b.baseTransport()
 	if pooled, ok := b.loadTransportLocked(key); ok {
 		b.mu.Unlock()
-		return b.wrapTransport(pooled), nil
+		return b.wrapTransport(pooled, customHeaderNames(transport)), nil
 	}
 	b.mu.Unlock()
 
 	pooled := pooledTransport(base, tlsConfig, transport.UploadHTTPVersion)
 	pooled = b.storeTransport(key, base, pooled)
-	return b.wrapTransport(pooled), nil
+	return b.wrapTransport(pooled, customHeaderNames(transport)), nil
 }
 
 // pooledTransport applies tlsConfig and the upload HTTP version to base.
@@ -361,11 +361,13 @@ func pooledTransport(base http.RoundTripper, tlsConfig *tls.Config, uploadHTTPVe
 
 // wrapTransport adds logging and retry around a pooled transport.
 // Logging and retry are per client; the connection pool stays in base.
-func (b *ClientBuilder) wrapTransport(base http.RoundTripper) http.RoundTripper {
+// sensitive lists header names from the registry properties. Their values are
+// masked in debug logs, together with ClientBuilder.SensitiveHeaders.
+func (b *ClientBuilder) wrapTransport(base http.RoundTripper, sensitive []string) http.RoundTripper {
 	// Place logging inside retry's Base so each attempt is logged.
 	if b.Logger != nil {
 		lt := NewLoggingTransport(base, b.Logger)
-		lt.SensitiveHeaders = slices.Clone(b.SensitiveHeaders)
+		lt.SensitiveHeaders = append(slices.Clone(b.SensitiveHeaders), sensitive...)
 		base = lt
 	}
 
@@ -498,12 +500,12 @@ func overlayTLSConfig(base *http.Transport, tlsConfig *tls.Config) *tls.Config {
 }
 
 // scopeToRegistryOrigin keeps the registry's client certificate and custom
-// headers (properties.Transport.HeaderFlags) on the registry's own origin.
-// Without it, a redirect to another host, such as a blob storage backend,
-// would receive both.
+// headers (properties.Transport.HeaderFlags and Header) on the registry's own
+// origin. Without it, a redirect to another host, such as a blob storage
+// backend, would receive both.
 func (b *ClientBuilder) scopeToRegistryOrigin(props *properties.Registry, registryTransport http.RoundTripper) (http.RoundTripper, error) {
 	hasCertificate := props.Transport.Cert != "" && props.Transport.Key != ""
-	if !hasCertificate && len(props.Transport.HeaderFlags) == 0 {
+	if !hasCertificate && len(props.Transport.HeaderFlags) == 0 && len(props.Transport.Header) == 0 {
 		return registryTransport, nil
 	}
 	otherTransport := registryTransport
@@ -517,10 +519,7 @@ func (b *ClientBuilder) scopeToRegistryOrigin(props *properties.Registry, regist
 			return nil, err
 		}
 	}
-	sensitiveHeaders := make([]string, 0, len(props.Transport.HeaderFlags))
-	for name := range props.Transport.HeaderFlags {
-		sensitiveHeaders = append(sensitiveHeaders, name)
-	}
+	sensitiveHeaders := customHeaderNames(props.Transport)
 	scheme := "https"
 	if props.Transport.PlainHTTP {
 		scheme = "http"
@@ -596,12 +595,33 @@ func (b *ClientBuilder) buildHeader(transport properties.Transport) http.Header 
 		header.Set("User-Agent", b.UserAgent)
 	}
 
-	// Add custom headers from properties
+	// Add custom headers from properties. HeaderFlags keeps one value per name.
+	// Header may repeat a name; Add canonicalises a name written straight into
+	// a Header literal, and its values follow those from HeaderFlags.
 	for key, value := range transport.HeaderFlags {
 		header.Set(key, value)
 	}
+	for key, values := range transport.Header {
+		for _, value := range values {
+			header.Add(key, value)
+		}
+	}
 
 	return header
+}
+
+// customHeaderNames returns the header names set on transport. A nil Header
+// contributes nothing. Names from both fields are sensitive: they stay on the
+// registry's origin and are masked in debug logs.
+func customHeaderNames(transport properties.Transport) []string {
+	names := make([]string, 0, len(transport.HeaderFlags)+len(transport.Header))
+	for name := range transport.HeaderFlags {
+		names = append(names, name)
+	}
+	for name := range transport.Header {
+		names = append(names, name)
+	}
+	return names
 }
 
 // NewRegistry creates a Registry from registry properties using the

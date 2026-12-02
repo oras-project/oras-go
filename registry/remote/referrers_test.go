@@ -115,6 +115,18 @@ func Test_isReferrersFilterApplied(t *testing.T) {
 			want:      true,
 		},
 		{
+			name:      "multiple filters with OWS around comma, specified filter matches",
+			applied:   "foo, artifactType",
+			requested: "artifactType",
+			want:      true,
+		},
+		{
+			name:      "multiple filters with surrounding OWS, specified filter matches",
+			applied:   " artifactType , foo ",
+			requested: "artifactType",
+			want:      true,
+		},
+		{
 			name:      "multiple filters applied, specified filter does not match",
 			applied:   "foo,bar",
 			requested: "artifactType",
