@@ -950,10 +950,11 @@ func (r *Repository) referrersPageByAPI(ctx context.Context, artifactType string
 		// check both filters header and filters annotations for compatibility
 		// latest spec for filters header: https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#listing-referrers
 		// older spec for filters annotations: https://github.com/opencontainers/distribution-spec/blob/v1.1.0-rc1/spec.md#listing-referrers
-		filtersHeader := resp.Header.Get(headerOCIFiltersApplied)
+		filtersHeaders := resp.Header.Values(headerOCIFiltersApplied)
 		filtersAnnotation := index.Annotations[spec.AnnotationReferrersFiltersApplied]
-		if !isReferrersFilterApplied(filtersHeader, filterTypeArtifactType) &&
-			!isReferrersFilterApplied(filtersAnnotation, filterTypeArtifactType) {
+		if !slices.ContainsFunc(filtersHeaders, func(h string) bool {
+			return isReferrersFilterApplied(h, filterTypeArtifactType)
+		}) && !isReferrersFilterApplied(filtersAnnotation, filterTypeArtifactType) {
 			// perform client side filtering if the filter is not applied on the server side
 			referrers = filterReferrers(referrers, artifactType)
 		}
