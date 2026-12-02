@@ -422,6 +422,18 @@ func TestFormatResponseBody_CredentialRedaction(t *testing.T) {
 	}
 }
 
+func TestFormatResponseBody_UnicodeEscapedCredentialKey(t *testing.T) {
+	const secret = "escaped-key-secret"
+	resp := &http.Response{
+		Header: http.Header{"Content-Type": {"application/json"}},
+		Body:   io.NopCloser(strings.NewReader(`{"access\u005ftoken":"` + secret + `"}`)),
+	}
+	out := formatResponseBody(resp)
+	if !strings.Contains(out, "redacted") || strings.Contains(out, secret) {
+		t.Errorf("got %q", out)
+	}
+}
+
 func TestFormatResponseBody_BodyRestored(t *testing.T) {
 	payload := `{"foo":"bar"}`
 	resp := &http.Response{
@@ -492,6 +504,12 @@ func TestContainsCredentialFields(t *testing.T) {
 		{name: "refresh_token with token_type", body: `{"refresh_token":"x","token_type":"bearer"}`, want: true},
 		{name: "token_type without credential keys", body: `{"token_type":"bearer"}`, want: false},
 		{name: "truncated after key without colon", body: `{"refresh_token"`, want: true},
+		{name: "unicode escaped underscore in access_token", body: `{"access\u005ftoken":"x"}`, want: true},
+		{name: "uppercase unicode escape", body: `{"access\u005Ftoken":"x"}`, want: true},
+		{name: "mixed case key with unicode escape", body: `{"Access\u005fToken":"x"}`, want: true},
+		{name: "fully unicode escaped access_token key", body: `{"\u0061\u0063\u0063\u0065\u0073\u0073\u005f\u0074\u006f\u006b\u0065\u006e":"x"}`, want: true},
+		{name: "unicode escaped quotes around token", body: `{\u0022token\u0022:"x"}`, want: true},
+		{name: "benign unicode escape", body: `{"status":"ok\u0021"}`, want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

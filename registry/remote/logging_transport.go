@@ -23,7 +23,9 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 )
@@ -263,10 +265,22 @@ var credentialFieldKeys = []string{
 	`"secret"`,
 }
 
+// jsonUnicodeEscape matches one JSON \uXXXX escape. Four hex digits fit in
+// 16 bits.
+var jsonUnicodeEscape = regexp.MustCompile(`\\u[0-9a-fA-F]{4}`)
+
 // containsCredentialFields returns true if the body appears to contain
-// authentication tokens that should not be logged.
+// authentication tokens that should not be logged. JSON \u escapes are
+// decoded first so a key such as "access\u005ftoken" still matches.
 func containsCredentialFields(body string) bool {
-	lower := strings.ToLower(body)
+	decoded := jsonUnicodeEscape.ReplaceAllStringFunc(body, func(match string) string {
+		r, err := strconv.ParseUint(match[2:], 16, 16)
+		if err != nil {
+			return match
+		}
+		return string(rune(r))
+	})
+	lower := strings.ToLower(decoded)
 	for _, key := range credentialFieldKeys {
 		if strings.Contains(lower, key) {
 			return true
