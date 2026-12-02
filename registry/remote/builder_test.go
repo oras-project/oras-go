@@ -264,6 +264,92 @@ func TestClientBuilder_Build_WithCustomHeaders(t *testing.T) {
 	if got := client.Header.Get(wantHeaderKey); got != wantHeaderValue {
 		t.Errorf("Header[%s] = %s, want %s", wantHeaderKey, got, wantHeaderValue)
 	}
+	if got := client.Header.Values(wantHeaderKey); len(got) != 1 || got[0] != wantHeaderValue {
+		t.Errorf("Header.Values(%s) = %v, want [%s]", wantHeaderKey, got, wantHeaderValue)
+	}
+}
+
+func TestClientBuilder_Build_HeaderRepeatedValues(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append([]string(nil), r.Header.Values("X-A")...)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	props := &properties.Registry{
+		Reference: properties.Reference{
+			Registry:   strings.TrimPrefix(srv.URL, "http://"),
+			Repository: "test/repo",
+		},
+		Transport: properties.Transport{
+			PlainHTTP: true,
+			// A literal keeps the caller's spelling; Add canonicalises it.
+			Header: http.Header{"x-a": {"1", "2"}},
+		},
+	}
+	client, err := NewClientBuilder().Build(props)
+	if err != nil {
+		t.Fatalf("Build() error = %v", err)
+	}
+	if got := client.Header.Values("X-A"); !reflect.DeepEqual(got, []string{"1", "2"}) {
+		t.Fatalf("client Header X-A = %v, want [1 2]", got)
+	}
+
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/v2/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal("Do() error =", err)
+	}
+	resp.Body.Close()
+	if !reflect.DeepEqual(got, []string{"1", "2"}) {
+		t.Errorf("server received X-A = %v, want [1 2]", got)
+	}
+}
+
+func TestClientBuilder_Build_HeaderMergedAfterHeaderFlags(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append([]string(nil), r.Header.Values("X-A")...)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	props := &properties.Registry{
+		Reference: properties.Reference{
+			Registry:   strings.TrimPrefix(srv.URL, "http://"),
+			Repository: "test/repo",
+		},
+		Transport: properties.Transport{
+			PlainHTTP:   true,
+			HeaderFlags: map[string]string{"X-A": "from-flags"},
+			Header:      http.Header{"x-a": {"from-header", "from-header-2"}},
+		},
+	}
+	client, err := NewClientBuilder().Build(props)
+	if err != nil {
+		t.Fatalf("Build() error = %v", err)
+	}
+	want := []string{"from-flags", "from-header", "from-header-2"}
+	if got := client.Header.Values("X-A"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("client Header X-A = %v, want %v", got, want)
+	}
+
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/v2/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal("Do() error =", err)
+	}
+	resp.Body.Close()
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("server received X-A = %v, want %v", got, want)
+	}
 }
 
 func TestClientBuilder_Build_WithCustomRetryPolicy(t *testing.T) {
