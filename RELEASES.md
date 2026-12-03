@@ -80,7 +80,7 @@ automatically:
 Tags are protected by an org ruleset that `GITHUB_TOKEN` cannot bypass. The
 `tag` job therefore mints a short-lived token from the org-owned GitHub App
 `oras-project-release-bot`, which is a bypass actor on the tag-create ruleset
-only. The App ID (`RELEASE_APP_ID` variable) and private key (`RELEASE_APP_KEY`
+only. The App client ID (`RELEASE_APP_CLIENT_ID` variable) and private key (`RELEASE_APP_KEY`
 secret) live in the `release` Environment, which only `main` and `v2` can
 deploy to, so no other workflow or branch can read the key. The App token is
 never present in the job that runs GoReleaser.
