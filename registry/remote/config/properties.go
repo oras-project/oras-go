@@ -45,7 +45,7 @@ func (rc *RegistriesConfig) RegistryProperties(ref string) (*properties.Registry
 // If regConf is nil, only reference parsing is performed.
 func NewRegistryProperties(ref string, regConf *RegistriesConfig) (*properties.Registry, error) {
 	var origReg *Registry
-	var sourceRef string
+	var sourceRef, matchedRef string
 	if regConf != nil {
 		ref = trimURIScheme(ref)
 
@@ -68,6 +68,7 @@ func NewRegistryProperties(ref string, regConf *RegistriesConfig) (*properties.R
 		// Find the matching registry entry before rewriting, since mirrors
 		// and transport settings are associated with the original prefix.
 		origReg = regConf.FindRegistry(ref)
+		matchedRef = ref
 
 		// Step 3: Rewrite reference using Location rules.
 		rewrittenRef := regConf.RewriteReference(ref)
@@ -154,8 +155,20 @@ func NewRegistryProperties(ref string, regConf *RegistriesConfig) (*properties.R
 				if pullFrom == "" && origReg.MirrorByDigestOnly {
 					pullFrom = "digest-only"
 				}
+				// A mirror location replaces the matched prefix of the
+				// reference as it was before the registry location rewrite,
+				// so it may carry a namespace of its own.
+				location, repository := m.Location, ""
+				if mirrorRef, ok := replacePrefix(matchedRef, origReg.Prefix, m.Location); ok {
+					mirror, err := properties.NewReference(mirrorRef)
+					if err != nil {
+						return nil, fmt.Errorf("invalid mirror location %q for registry %q: %w", m.Location, origReg.Prefix, err)
+					}
+					location, repository = mirror.Registry, mirror.Repository
+				}
 				props.Mirrors[i] = properties.Mirror{
-					Location:       m.Location,
+					Location:       location,
+					Repository:     repository,
 					PullFromMirror: pullFrom,
 					Transport: properties.Transport{
 						Insecure:    m.Insecure,
