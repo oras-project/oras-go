@@ -151,9 +151,63 @@ func Test_parseLink(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "invalid header, malformed entry before valid next link",
+			name:   "malformed entry before valid next link is skipped",
+			url:    "https://localhost:5000/v2/_catalog",
+			header: `malformed, </v2/_catalog?last=alpine&n=1>; rel="next"`,
+			want:   "https://localhost:5000/v2/_catalog?last=alpine&n=1",
+		},
+		{
+			name:   "malformed entry with quoted comma before valid next link is skipped",
+			url:    "https://localhost:5000/v2/_catalog",
+			header: `malformed "a\",b", </v2/_catalog?last=alpine&n=1>; rel="next"`,
+			want:   "https://localhost:5000/v2/_catalog?last=alpine&n=1",
+		},
+		{
+			name:   "unclosed target before valid next link is skipped",
+			url:    "https://localhost:5000/v2/_catalog",
+			header: `</v2/broken, </v2/_catalog?last=alpine&n=1>; rel="next"`,
+			want:   "https://localhost:5000/v2/_catalog?last=alpine&n=1",
+		},
+		{
+			name:    "invalid header, double '<' in target URI is rejected",
 			url:     "https://localhost:5000/v2/_catalog",
-			header:  `malformed, </v2/_catalog?last=alpine&n=1>; rel="next"`,
+			header:  `<</v2/_catalog?last=alpine&n=1>; rel="next"`,
+			wantErr: true,
+		},
+		{
+			name:   "trailing garbage on unrelated entry before valid next link is skipped",
+			url:    "https://localhost:5000/v2/_catalog",
+			header: `</v2/broken> garbage, </v2/_catalog?last=alpine&n=1>; rel="next"`,
+			want:   "https://localhost:5000/v2/_catalog?last=alpine&n=1",
+		},
+		{
+			name:   "malformed quoted param on unrelated entry before valid next link is skipped",
+			url:    "https://localhost:5000/v2/_catalog",
+			header: "</v2/broken>; title=\"bad\x00\", </v2/_catalog?last=alpine&n=1>; rel=\"next\"",
+			want:   "https://localhost:5000/v2/_catalog?last=alpine&n=1",
+		},
+		{
+			name:    "unterminated quote does not split on comma to spoof next link",
+			url:     "https://localhost:5000/v2/_catalog",
+			header:  `</v2/broken>; title="unterminated, </v2/_catalog?last=alpine&n=1>; rel=next`,
+			wantErr: true,
+		},
+		{
+			name:    "malformed entry followed only by prev returns error",
+			url:     "https://localhost:5000/v2/_catalog",
+			header:  `malformed, </v2/_catalog?last=a&n=1>; rel="prev"`,
+			wantErr: true,
+		},
+		{
+			name:    "malformed entry alongside unlabeled link returns error",
+			url:     "https://localhost:5000/v2/_catalog",
+			header:  `malformed, </v2/_catalog?last=a&n=1>`,
+			wantErr: true,
+		},
+		{
+			name:    "cross-origin lone link without rel is rejected",
+			url:     "https://localhost:5000/v2/_catalog",
+			header:  `<https://evil.example/v2/_catalog?last=a&n=1>`,
 			wantErr: true,
 		},
 		{
@@ -216,9 +270,45 @@ func Test_parseLink_RFC8288(t *testing.T) {
 			wantErr: errNoLink,
 		},
 		{
-			name:    "missing rel parameter returns errNoLink",
+			name:    "lone link without rel follows legacy fallback",
 			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>`},
+			want:    "https://localhost:5000/v2/hello-world/tags/list?last=a&n=1",
+		},
+		{
+			name:    "multiple links without rel return errNoLink",
+			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>, </v2/hello-world/tags/list?last=b&n=1>`},
 			wantErr: errNoLink,
+		},
+		{
+			name:    "prev plus unlabeled link returns errNoLink",
+			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>; rel="prev", </v2/hello-world/tags/list?last=b&n=1>`},
+			wantErr: errNoLink,
+		},
+		{
+			name: "prev and unlabeled link in separate headers returns errNoLink",
+			headers: []string{
+				`</v2/hello-world/tags/list?last=a&n=1>; rel="prev"`,
+				`</v2/hello-world/tags/list?last=b&n=1>`,
+			},
+			wantErr: errNoLink,
+		},
+		{
+			name:    "unlabeled link followed by explicit rel=next picks next",
+			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>`, `</v2/hello-world/tags/list?last=c&n=1>; rel="next"`},
+			want:    "https://localhost:5000/v2/hello-world/tags/list?last=c&n=1",
+		},
+		{
+			name:    "malformed first Link header field is skipped when later field has rel=next",
+			headers: []string{`malformed-header`, `</v2/hello-world/tags/list?last=c&n=1>; rel="next"`},
+			want:    "https://localhost:5000/v2/hello-world/tags/list?last=c&n=1",
+		},
+		{
+			name: "unterminated quote in first Link header field is skipped when later field has rel=next",
+			headers: []string{
+				`</v2/broken>; rel="unterminated`,
+				`</v2/hello-world/tags/list?last=c&n=1>; rel="next"`,
+			},
+			want: "https://localhost:5000/v2/hello-world/tags/list?last=c&n=1",
 		},
 		{
 			name:    "comma-separated prev then next picks next",
@@ -239,8 +329,13 @@ func Test_parseLink_RFC8288(t *testing.T) {
 			want:    "https://localhost:5000/v2/hello-world/tags/list?last=c&n=1",
 		},
 		{
-			name:    "valueless parameter at end of link-value",
+			name:    "lone link with valueless non-rel parameter follows legacy fallback",
 			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>; crossorigin`},
+			want:    "https://localhost:5000/v2/hello-world/tags/list?last=a&n=1",
+		},
+		{
+			name:    "valueless parameter on non-next link returns errNoLink",
+			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>; rel="prev"; crossorigin`},
 			wantErr: errNoLink,
 		},
 		{

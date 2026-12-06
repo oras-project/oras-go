@@ -39,8 +39,10 @@ var errNoLink = errors.New("no Link header in response")
 
 // parseLink returns the same-origin target URL of the first RFC 8288 "next"
 // link from the response's "Link" header fields, or errNoLink if none is
-// present. Malformed Link header syntax or a cross-origin "next" target returns
-// an error.
+// present. For backwards compatibility, a lone link-value without a "rel"
+// parameter is followed as the next link. Malformed link-values are skipped
+// when a valid "next" link appears later; otherwise the first parse error is
+// returned. A cross-origin or unparseable selected target returns an error.
 //
 // References:
 //   - https://www.rfc-editor.org/rfc/rfc8288#section-3
@@ -50,34 +52,69 @@ func parseLink(resp *http.Response) (string, error) {
 	if len(headers) == 0 {
 		return "", errNoLink
 	}
+	var (
+		firstErr        error
+		totalLinks      int
+		unlabeledTarget string
+		hasUnlabeled    bool
+	)
 	for _, header := range headers {
-		target, found, err := parseNextLinkValue(header)
-		if err != nil {
-			return "", err
+		res := scanLinkHeader(header)
+		totalLinks += res.validLinks
+		if res.firstErr != nil && firstErr == nil {
+			firstErr = res.firstErr
 		}
-		if !found {
-			continue
+		if res.foundNext {
+			return resolveLinkTarget(resp, res.nextTarget)
 		}
-		linkURL, err := resp.Request.URL.Parse(target)
-		if err != nil {
-			return "", err
+		if res.hasUnlabeled && !hasUnlabeled {
+			unlabeledTarget = res.unlabeledTarget
+			hasUnlabeled = true
 		}
-		// The Link header value is controlled by the (potentially malicious)
-		// registry. Restrict pagination to the same origin as the originating
-		// request so that a registry cannot redirect pagination to an arbitrary
-		// host and turn a listing call into a server-side request forgery.
-		if !urlutil.SameOrigin(resp.Request.URL, linkURL) {
-			return "", fmt.Errorf("invalid next link %q: not the same origin as %q", target, resp.Request.URL)
-		}
-		return linkURL.String(), nil
+	}
+	if firstErr != nil {
+		return "", firstErr
+	}
+	if totalLinks == 1 && hasUnlabeled {
+		return resolveLinkTarget(resp, unlabeledTarget)
 	}
 	return "", errNoLink
 }
 
-// parseNextLinkValue scans an RFC 8288 Link header field value and returns the
-// target URI-Reference of the first link-value whose "rel" parameter includes
-// the "next" relation type.
-func parseNextLinkValue(header string) (target string, found bool, err error) {
+func resolveLinkTarget(resp *http.Response, target string) (string, error) {
+	linkURL, err := resp.Request.URL.Parse(target)
+	if err != nil {
+		return "", err
+	}
+	// The Link header value is controlled by the (potentially malicious)
+	// registry. Restrict pagination to the same origin as the originating
+	// request so that a registry cannot redirect pagination to an arbitrary
+	// host and turn a listing call into a server-side request forgery.
+	if !urlutil.SameOrigin(resp.Request.URL, linkURL) {
+		return "", fmt.Errorf("invalid next link %q: not the same origin as %q", target, resp.Request.URL)
+	}
+	return linkURL.String(), nil
+}
+
+type linkScanResult struct {
+	nextTarget      string
+	foundNext       bool
+	validLinks      int
+	unlabeledTarget string
+	hasUnlabeled    bool
+	firstErr        error
+}
+
+// scanLinkHeader scans an RFC 8288 Link header field value for the first
+// link-value whose "rel" parameter includes the "next" relation type, skipping
+// malformed link-values so a later valid "next" link can still be found.
+func scanLinkHeader(header string) linkScanResult {
+	var res linkScanResult
+	recordErr := func(err error) {
+		if res.firstErr == nil {
+			res.firstErr = err
+		}
+	}
 	rest := trimLinkOWS(header)
 	for rest != "" {
 		if rest[0] == ',' {
@@ -85,16 +122,25 @@ func parseNextLinkValue(header string) (target string, found bool, err error) {
 			continue
 		}
 		if rest[0] != '<' {
-			return "", false, fmt.Errorf("invalid next link %q: missing '<'", header)
+			recordErr(fmt.Errorf("invalid next link %q: missing '<'", header))
+			rest = skipToNextLinkValue(rest)
+			continue
 		}
 		closeIdx := strings.IndexByte(rest, '>')
 		if closeIdx == -1 {
-			return "", false, fmt.Errorf("invalid next link %q: missing '>'", header)
+			recordErr(fmt.Errorf("invalid next link %q: missing '>'", header))
+			break
 		}
 		linkTarget := rest[1:closeIdx]
+		if strings.IndexByte(linkTarget, '<') != -1 {
+			recordErr(fmt.Errorf("invalid next link %q: missing '>'", header))
+			rest = skipToNextLinkValue(rest[1:])
+			continue
+		}
 		rest = trimLinkOWS(rest[closeIdx+1:])
 
 		var relSeen, isNext bool
+		var parseErr error
 		for rest != "" && rest[0] == ';' {
 			rest = trimLinkOWS(rest[1:])
 			if rest == "" || rest[0] == ';' || rest[0] == ',' {
@@ -113,11 +159,13 @@ func parseNextLinkValue(header string) (target string, found bool, err error) {
 				rest = trimLinkOWS(rest[1:])
 				if rest != "" && rest[0] == '"' {
 					quoted = true
-					val, rest, err = parseLinkQuotedString(rest)
-					if err != nil {
-						return "", false, fmt.Errorf("invalid next link %q: %w", header, err)
+					var nextRest string
+					val, nextRest, parseErr = parseLinkQuotedString(rest)
+					if parseErr != nil {
+						parseErr = fmt.Errorf("invalid next link %q: %w", header, parseErr)
+						break
 					}
-					rest = trimLinkOWS(rest)
+					rest = trimLinkOWS(nextRest)
 				} else {
 					valEnd := strings.IndexAny(rest, " \t;,")
 					if valEnd == -1 {
@@ -126,12 +174,14 @@ func parseNextLinkValue(header string) (target string, found bool, err error) {
 						val, rest = rest[:valEnd], trimLinkOWS(rest[valEnd:])
 					}
 					if val == "" {
-						return "", false, fmt.Errorf("invalid next link %q: empty parameter value", header)
+						parseErr = fmt.Errorf("invalid next link %q: empty parameter value", header)
+						break
 					}
 				}
 			}
 			if rest != "" && rest[0] != ';' && rest[0] != ',' {
-				return "", false, fmt.Errorf("invalid next link %q: unexpected character %q", header, rest[0])
+				parseErr = fmt.Errorf("invalid next link %q: unexpected character %q", header, rest[0])
+				break
 			}
 			// RFC 8288 section 3.3: occurrences of "rel" after the first in a
 			// link-value must be ignored; multiple space-separated relation types
@@ -145,17 +195,52 @@ func parseNextLinkValue(header string) (target string, found bool, err error) {
 				}
 			}
 		}
+		if parseErr != nil {
+			recordErr(parseErr)
+			rest = skipToNextLinkValue(rest)
+			continue
+		}
 		if rest != "" {
 			if rest[0] != ',' {
-				return "", false, fmt.Errorf("invalid next link %q: unexpected character %q", header, rest[0])
+				recordErr(fmt.Errorf("invalid next link %q: unexpected character %q", header, rest[0]))
+				rest = skipToNextLinkValue(rest)
+				continue
 			}
 			rest = trimLinkOWS(rest[1:])
 		}
+		res.validLinks++
 		if isNext {
-			return linkTarget, true, nil
+			res.nextTarget = linkTarget
+			res.foundNext = true
+			return res
+		}
+		if !relSeen && !res.hasUnlabeled {
+			res.unlabeledTarget = linkTarget
+			res.hasUnlabeled = true
 		}
 	}
-	return "", false, nil
+	return res
+}
+
+// skipToNextLinkValue advances past a malformed link-value to the start of the
+// next comma-separated element, ignoring commas inside quoted strings.
+func skipToNextLinkValue(s string) string {
+	inQuote := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			if inQuote && i+1 < len(s) {
+				i++
+			}
+		case '"':
+			inQuote = !inQuote
+		case ',':
+			if !inQuote {
+				return trimLinkOWS(s[i+1:])
+			}
+		}
+	}
+	return ""
 }
 
 // trimLinkOWS trims leading RFC 9110 OWS (SP / HTAB).
