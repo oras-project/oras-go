@@ -16,9 +16,12 @@ limitations under the License.
 package remote
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"testing"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -76,6 +79,12 @@ func Test_parseLink(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "cross-origin, scheme-relative URL",
+			url:     "https://localhost:5000/v2/_catalog",
+			header:  `<//evil.example/v2/_catalog?last=alpine&n=1>; rel="next"`,
+			wantErr: true,
+		},
+		{
 			name:    "invalid header, missing <",
 			url:     "https://localhost:5000/v2/_catalog",
 			header:  `/v2/_catalog>`,
@@ -85,6 +94,72 @@ func Test_parseLink(t *testing.T) {
 			name:    "invalid header, missing >",
 			url:     "https://localhost:5000/v2/_catalog",
 			header:  `</v2/_catalog`,
+			wantErr: true,
+		},
+		{
+			name:    "invalid header, unterminated quoted parameter",
+			url:     "https://localhost:5000/v2/_catalog",
+			header:  `</v2/_catalog?last=alpine&n=1>; rel="next`,
+			wantErr: true,
+		},
+		{
+			name:    "invalid header, trailing garbage after target",
+			url:     "https://localhost:5000/v2/_catalog",
+			header:  `</v2/_catalog?last=alpine&n=1> rel="next"`,
+			wantErr: true,
+		},
+		{
+			name:    "invalid header, trailing garbage after quoted param",
+			url:     "https://localhost:5000/v2/_catalog",
+			header:  `</v2/_catalog?last=alpine&n=1>; rel="next" extra`,
+			wantErr: true,
+		},
+		{
+			name:    "invalid header, unquoted multiple relation types",
+			url:     "https://localhost:5000/v2/_catalog",
+			header:  `</v2/_catalog?last=alpine&n=1>; rel=prefetch next`,
+			wantErr: true,
+		},
+		{
+			name:    "invalid header, empty unquoted parameter value",
+			url:     "https://localhost:5000/v2/_catalog",
+			header:  `</v2/_catalog?last=alpine&n=1>; rel=`,
+			wantErr: true,
+		},
+		{
+			name:    "invalid header, control character in quoted parameter",
+			url:     "https://localhost:5000/v2/_catalog",
+			header:  "</v2/_catalog?last=alpine&n=1>; rel=\"next\x00\"",
+			wantErr: true,
+		},
+		{
+			name:    "invalid header, escaped control character in quoted parameter",
+			url:     "https://localhost:5000/v2/_catalog",
+			header:  "</v2/_catalog?last=alpine&n=1>; rel=\"\\\x7f\"",
+			wantErr: true,
+		},
+		{
+			name:    "invalid header, trailing escape in quoted parameter",
+			url:     "https://localhost:5000/v2/_catalog",
+			header:  `</v2/_catalog?last=alpine&n=1>; rel="next\`,
+			wantErr: true,
+		},
+		{
+			name:    "invalid header, malformed target URL",
+			url:     "https://localhost:5000/v2/_catalog",
+			header:  `<://bad-url>; rel="next"`,
+			wantErr: true,
+		},
+		{
+			name:    "invalid header, malformed entry before valid next link",
+			url:     "https://localhost:5000/v2/_catalog",
+			header:  `malformed, </v2/_catalog?last=alpine&n=1>; rel="next"`,
+			wantErr: true,
+		},
+		{
+			name:    "cross-origin next link after same-origin prev link is rejected",
+			url:     "https://localhost:5000/v2/_catalog",
+			header:  `</v2/_catalog?last=a&n=1>; rel="prev", <https://evil.example/v2/_catalog?last=b&n=1>; rel="next"`,
 			wantErr: true,
 		},
 	}
@@ -111,6 +186,175 @@ func Test_parseLink(t *testing.T) {
 				t.Errorf("parseLink() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func Test_parseLink_RFC8288(t *testing.T) {
+	baseURL, err := url.Parse("https://localhost:5000/v2/hello-world/tags/list")
+	if err != nil {
+		t.Fatalf("url.Parse() error = %v", err)
+	}
+	tests := []struct {
+		name    string
+		headers []string
+		want    string
+		wantErr error
+	}{
+		{
+			name:    "no Link header",
+			headers: nil,
+			wantErr: errNoLink,
+		},
+		{
+			name:    "empty and whitespace Link headers",
+			headers: []string{"", " \t ", ", ,"},
+			wantErr: errNoLink,
+		},
+		{
+			name:    "only rel=prev returns errNoLink",
+			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>; rel="prev"`},
+			wantErr: errNoLink,
+		},
+		{
+			name:    "missing rel parameter returns errNoLink",
+			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>`},
+			wantErr: errNoLink,
+		},
+		{
+			name:    "comma-separated prev then next picks next",
+			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>; rel="prev", </v2/hello-world/tags/list?last=c&n=1>; rel="next"`},
+			want:    "https://localhost:5000/v2/hello-world/tags/list?last=c&n=1",
+		},
+		{
+			name: "multiple Link header fields prev then next picks next",
+			headers: []string{
+				`</v2/hello-world/tags/list?last=a&n=1>; rel="prev"`,
+				`</v2/hello-world/tags/list?last=c&n=1>; rel="next"`,
+			},
+			want: "https://localhost:5000/v2/hello-world/tags/list?last=c&n=1",
+		},
+		{
+			name:    "unquoted rel token",
+			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>; rel=prev, </v2/hello-world/tags/list?last=c&n=1>; rel=next`},
+			want:    "https://localhost:5000/v2/hello-world/tags/list?last=c&n=1",
+		},
+		{
+			name:    "valueless parameter at end of link-value",
+			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>; crossorigin`},
+			wantErr: errNoLink,
+		},
+		{
+			name:    "case-insensitive rel parameter name and relation type",
+			headers: []string{`</v2/hello-world/tags/list?last=c&n=1>; REL="NEXT"`},
+			want:    "https://localhost:5000/v2/hello-world/tags/list?last=c&n=1",
+		},
+		{
+			name:    "multiple space-separated relation types containing next",
+			headers: []string{`</v2/hello-world/tags/list?last=c&n=1>; rel="prefetch next"`},
+			want:    "https://localhost:5000/v2/hello-world/tags/list?last=c&n=1",
+		},
+		{
+			name:    "relation type substring and trailing space do not match next",
+			headers: []string{`</v2/hello-world/tags/list?last=c&n=1>; rel="next-page "`},
+			wantErr: errNoLink,
+		},
+		{
+			name:    "duplicate rel parameter ignores occurrences after first per RFC 8288 §3.3",
+			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>; rel="prev"; rel="next"`},
+			wantErr: errNoLink,
+		},
+		{
+			name:    "valueless rel parameter before rel=next is ignored as empty first rel per RFC 8288 §3.3",
+			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>; rel; rel="next"`},
+			wantErr: errNoLink,
+		},
+		{
+			name:    "leading OWS, empty list element, trailing semicolon, and valueless parameter",
+			headers: []string{" \t, </v2/hello-world/tags/list?last=c&n=1>; crossorigin; ; rel = \"next\"; "},
+			want:    "https://localhost:5000/v2/hello-world/tags/list?last=c&n=1",
+		},
+		{
+			name:    "quoted parameter with comma, semicolon, and escaped quotes does not spoof next link",
+			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>; rel="prev"; title="a, </v2/evil>; rel=\"next\""`},
+			wantErr: errNoLink,
+		},
+		{
+			name:    "quoted-pair in rel parameter value per RFC 9110 §5.6.4",
+			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>; rel="prev", </v2/hello-world/tags/list?last=c&n=1>; rel="\n\e\x\t"`},
+			want:    "https://localhost:5000/v2/hello-world/tags/list?last=c&n=1",
+		},
+		{
+			name:    "non-next cross-origin link is ignored while same-origin next link is returned",
+			headers: []string{`<https://docs.example.org/api>; rel="describedby", </v2/hello-world/tags/list?last=c&n=1>; rel="next"`},
+			want:    "https://localhost:5000/v2/hello-world/tags/list?last=c&n=1",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			header := http.Header{}
+			for _, h := range tt.headers {
+				header.Add("Link", h)
+			}
+			resp := &http.Response{
+				Request: &http.Request{URL: baseURL},
+				Header:  header,
+			}
+			got, err := parseLink(resp)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("parseLink() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("parseLink() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRepository_Tags_MultiLinkPagination(t *testing.T) {
+	var requests int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("page") {
+		case "":
+			w.Header().Add("Link", `</v2/test/tags/list?page=0>; rel="prev"`)
+			w.Header().Add("Link", `</v2/test/tags/list?page=2>; rel="next"`)
+			_, _ = w.Write([]byte(`{"name":"test","tags":["v1","v2"]}`))
+		case "2":
+			// Final page carries only rel="prev"; pagination must stop cleanly.
+			w.Header().Set("Link", `</v2/test/tags/list>; rel="prev"`)
+			_, _ = w.Write([]byte(`{"name":"test","tags":["v3"]}`))
+		default:
+			t.Errorf("unexpected pagination request: %s", r.URL.String())
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer ts.Close()
+
+	uri, err := url.Parse(ts.URL)
+	if err != nil {
+		t.Fatalf("url.Parse() error = %v", err)
+	}
+	repo, err := NewRepository(uri.Host + "/test")
+	if err != nil {
+		t.Fatalf("NewRepository() error = %v", err)
+	}
+	repo.Registry.PlainHTTP = true
+	repo.TagListMaxPages = 5
+
+	var got []string
+	if err := repo.Tags(context.Background(), "", func(tags []string) error {
+		got = append(got, tags...)
+		return nil
+	}); err != nil {
+		t.Fatalf("Repository.Tags() error = %v", err)
+	}
+	want := []string{"v1", "v2", "v3"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Repository.Tags() = %v, want %v", got, want)
+	}
+	if requests != 2 {
+		t.Errorf("got %d HTTP requests, want 2", requests)
 	}
 }
 
