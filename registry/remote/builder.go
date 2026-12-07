@@ -52,10 +52,11 @@ type ClientBuilder struct {
 	// BaseTransport is the underlying HTTP transport.
 	// If nil, http.DefaultTransport is used.
 	//
-	// With no CA, client certificate, or Insecure set, this transport is used
-	// as it is, including its TLS configuration. A client certificate on it is
-	// then also sent to hosts the registry redirects to. Settings that do
-	// change TLS, and the HTTP/1.1 upload transport, are cloned and cached.
+	// With no CA, client certificate, Insecure, or key exchanges set, this
+	// transport is used as it is, including its TLS configuration. A client
+	// certificate on it is then also sent to hosts the registry redirects to.
+	// Settings that do change TLS, and the HTTP/1.1 upload transport, are
+	// cloned and cached.
 	// See [ClientBuilder.Build] for how long those pools and the certificate
 	// files they were built from live.
 	//
@@ -127,7 +128,7 @@ type ClientBuilder struct {
 }
 
 // transportCacheKey identifies a cached connection pool. It is the effective
-// TLS settings (insecure, CA paths, client cert and key paths) plus whether
+// TLS settings (insecure, CA paths, client cert and key paths, key exchanges) plus whether
 // blob uploads are forced to HTTP/1.1. clearClientCert marks the
 // no-certificate fallback, which overlays TLS even when nothing else changes
 // so an inherited GetClientCertificate is not sent to redirect hosts.
@@ -142,6 +143,7 @@ type transportCacheKey struct {
 	cert            string
 	key             string
 	upload          string
+	curves          string
 	clearClientCert bool
 	registry        string
 }
@@ -259,6 +261,7 @@ func (b *ClientBuilder) buildTLSConfig(transport properties.Transport) (*tls.Con
 
 	tlsConfig := &tls.Config{
 		InsecureSkipVerify: transport.Insecure,
+		CurvePreferences:   slices.Clone(transport.CurvePreferences),
 	}
 
 	// Collect all CA certificate paths.
@@ -410,7 +413,7 @@ func (b *ClientBuilder) wrapTransport(base http.RoundTripper, sensitive []string
 }
 
 func transportNeedsTLSConfig(transport properties.Transport) bool {
-	return transport.Insecure || transport.CACert != "" || len(transport.CACerts) != 0 || (transport.Cert != "" && transport.Key != "")
+	return transport.Insecure || transport.CACert != "" || len(transport.CACerts) != 0 || (transport.Cert != "" && transport.Key != "") || len(transport.CurvePreferences) != 0
 }
 
 func newTransportCacheKey(transport properties.Transport, registryHost string) transportCacheKey {
@@ -431,6 +434,8 @@ func newTransportCacheKey(transport properties.Transport, registryHost string) t
 		cert:     cert,
 		key:      key,
 		upload:   upload,
+		// crypto/tls ignores the order, so the same set shares a pool.
+		curves:   fmt.Sprint(slices.Sorted(slices.Values(transport.CurvePreferences))),
 		registry: registry,
 	}
 }
@@ -522,6 +527,9 @@ func overlayTLSConfig(base *http.Transport, tlsConfig *tls.Config) *tls.Config {
 	cfg.InsecureSkipVerify = tlsConfig.InsecureSkipVerify
 	if tlsConfig.RootCAs != nil {
 		cfg.RootCAs = tlsConfig.RootCAs
+	}
+	if len(tlsConfig.CurvePreferences) != 0 {
+		cfg.CurvePreferences = tlsConfig.CurvePreferences
 	}
 	if len(tlsConfig.Certificates) != 0 {
 		cfg.Certificates = tlsConfig.Certificates

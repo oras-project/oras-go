@@ -15,7 +15,10 @@ limitations under the License.
 
 package properties
 
-import "net/http"
+import (
+	"crypto/tls"
+	"net/http"
+)
 
 // Transport contains transport configuration of a remote registry.
 type Transport struct {
@@ -37,6 +40,18 @@ type Transport struct {
 	// Insecure allows connections to registries with invalid or self-signed certificates.
 	// When true, TLS certificate verification is skipped.
 	Insecure bool
+
+	// CurvePreferences lists the TLS key exchanges to offer, as in
+	// [tls.Config.CurvePreferences]. For example, set it to offer the pure
+	// ML-KEM-1024 key exchange that CNSA 2.0 specifies, which Go does not offer
+	// by default, or to offer only post-quantum key exchanges. It applies to
+	// every TLS handshake the client makes: with the registry, with hosts the
+	// registry redirects to, and with an HTTPS proxy. If empty, the base
+	// transport's TLS config, or Go's defaults, decide.
+	//
+	// It takes effect only when the base transport is an *http.Transport that
+	// has no DialTLSContext or DialTLS of its own. Otherwise it is ignored.
+	CurvePreferences []tls.CurveID
 
 	// PlainHTTP forces the use of HTTP instead of HTTPS when connecting to the registry.
 	PlainHTTP bool
