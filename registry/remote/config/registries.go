@@ -558,26 +558,25 @@ func (rc *RegistriesConfig) RewriteReference(ref string) string {
 		return ref
 	}
 
-	// If no location specified, return the original reference
-	if reg.Location == "" {
-		return ref
+	if rewritten, ok := replacePrefix(ref, reg.Prefix, reg.Location); ok {
+		return rewritten
 	}
-
-	prefix := reg.Prefix
-	location := reg.Location
-
-	// Handle wildcard prefixes
-	if strings.HasPrefix(prefix, "*.") {
-		// For wildcard prefixes, we don't rewrite
-		return ref
-	}
-
-	// Replace prefix with location
-	if lref, lprefix := lowerHost(trimURIScheme(ref)), lowerHost(prefix); strings.HasPrefix(lref, lprefix) {
-		return location + lref[len(lprefix):]
-	}
-
 	return ref
+}
+
+// replacePrefix replaces prefix in ref with location, the way both the
+// location of a registry and the location of each of its mirrors apply to a
+// reference that matches the prefix. It reports false, and leaves ref
+// unchanged, when location is empty, when prefix is a wildcard, or when ref
+// does not start with prefix.
+func replacePrefix(ref, prefix, location string) (string, bool) {
+	if location == "" || strings.HasPrefix(prefix, "*.") {
+		return ref, false
+	}
+	if lref, lprefix := lowerHost(trimURIScheme(ref)), lowerHost(prefix); strings.HasPrefix(lref, lprefix) {
+		return location + lref[len(lprefix):], true
+	}
+	return ref, false
 }
 
 // GetLocation returns the effective location for a registry.

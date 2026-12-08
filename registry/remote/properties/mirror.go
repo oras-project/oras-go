@@ -20,6 +20,10 @@ type Mirror struct {
 	// Location is the mirror registry host (e.g., "mirror.gcr.io").
 	Location string
 
+	// Repository is the repository on the mirror. If empty, the repository
+	// of the primary reference is used.
+	Repository string
+
 	// Transport contains transport settings for the mirror.
 	Transport Transport
 

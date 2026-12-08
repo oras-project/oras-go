@@ -852,6 +852,10 @@ func buildMirrorRepositories(props *properties.Registry, builder *ClientBuilder)
 
 	mirrors := make([]mirrorRepository, 0, len(props.Mirrors))
 	for _, m := range props.Mirrors {
+		repository := props.Reference.Repository
+		if m.Repository != "" {
+			repository = m.Repository
+		}
 		// Build mirror properties from the mirror's own transport settings.
 		//
 		// The primary's credential is deliberately not propagated: a mirror is
@@ -861,7 +865,7 @@ func buildMirrorRepositories(props *properties.Registry, builder *ClientBuilder)
 		mirrorProps := &properties.Registry{
 			Reference: properties.Reference{
 				Registry:   m.Location,
-				Repository: props.Reference.Repository,
+				Repository: repository,
 			},
 			Transport: m.Transport,
 			// Mirrors inherit the primary's attributes, including a custom
@@ -891,7 +895,7 @@ func buildMirrorRepositories(props *properties.Registry, builder *ClientBuilder)
 		mirrors = append(mirrors, mirrorRepository{
 			Repository: &Repository{
 				Registry:       mirrorReg,
-				RepositoryName: props.Reference.Repository,
+				RepositoryName: repository,
 			},
 			pullFromMirror: pullPolicy,
 		})

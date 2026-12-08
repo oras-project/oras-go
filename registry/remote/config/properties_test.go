@@ -543,6 +543,79 @@ func TestNewRegistryProperties_NoMirrors(t *testing.T) {
 	}
 }
 
+// A mirror location replaces the matched prefix of the reference as it was
+// before the registry location rewrite, as in containers-registries.conf.
+func TestNewRegistryProperties_MirrorReplacesPrefix(t *testing.T) {
+	tests := []struct {
+		name           string
+		registry       Registry
+		ref            string
+		wantLocation   string
+		wantRepository string
+	}{
+		{
+			name:           "host prefix",
+			registry:       Registry{Prefix: "docker.io", Mirrors: []Mirror{{Location: "mirror.example.com"}}},
+			ref:            "docker.io/library/alpine:latest",
+			wantLocation:   "mirror.example.com",
+			wantRepository: "library/alpine",
+		},
+		{
+			name:           "registry location rewritten",
+			registry:       Registry{Prefix: "docker.io", Location: "registry.example.com/dockerhub", Mirrors: []Mirror{{Location: "mirror.example.com"}}},
+			ref:            "docker.io/library/alpine:latest",
+			wantLocation:   "mirror.example.com",
+			wantRepository: "library/alpine",
+		},
+		{
+			name:           "namespaced prefix and mirror location",
+			registry:       Registry{Prefix: "example.com/foo", Location: "internal.example.com/bar", Mirrors: []Mirror{{Location: "mirror.example.com/baz"}}},
+			ref:            "example.com/foo/app@sha256:9d16f5505246424aed7116cb21216704ba8c919997d0f1f37e154c11d509e1d2",
+			wantLocation:   "mirror.example.com",
+			wantRepository: "baz/app",
+		},
+		{
+			name:           "repository prefix and bare-host mirror",
+			registry:       Registry{Prefix: "example.com/app", Mirrors: []Mirror{{Location: "mirror.example.com"}}},
+			ref:            "example.com/app:latest",
+			wantLocation:   "mirror.example.com",
+			wantRepository: "",
+		},
+		{
+			name:           "repository prefix and namespaced mirror",
+			registry:       Registry{Prefix: "example.com/app", Mirrors: []Mirror{{Location: "mirror.example.com/ns"}}},
+			ref:            "example.com/app:latest",
+			wantLocation:   "mirror.example.com",
+			wantRepository: "ns",
+		},
+		{
+			name:           "wildcard prefix",
+			registry:       Registry{Prefix: "*.example.com", Mirrors: []Mirror{{Location: "mirror.example.com"}}},
+			ref:            "foo.example.com/app:v1",
+			wantLocation:   "mirror.example.com",
+			wantRepository: "",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config := &RegistriesConfig{Registries: []Registry{tt.registry}}
+			props, err := NewRegistryProperties(tt.ref, config)
+			if err != nil {
+				t.Fatalf("NewRegistryProperties() unexpected error: %v", err)
+			}
+			if len(props.Mirrors) != 1 {
+				t.Fatalf("Mirrors length = %d, want 1", len(props.Mirrors))
+			}
+			if got := props.Mirrors[0].Location; got != tt.wantLocation {
+				t.Errorf("Mirrors[0].Location = %q, want %q", got, tt.wantLocation)
+			}
+			if got := props.Mirrors[0].Repository; got != tt.wantRepository {
+				t.Errorf("Mirrors[0].Repository = %q, want %q", got, tt.wantRepository)
+			}
+		})
+	}
+}
+
 func TestNewRegistryProperties_URISchemePreservesSettings(t *testing.T) {
 	config := &RegistriesConfig{
 		Registries: []Registry{
