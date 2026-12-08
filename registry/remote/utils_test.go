@@ -251,6 +251,12 @@ func Test_parseLink(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "cross-origin first link among multiple links without rel is rejected",
+			url:     "https://localhost:5000/v2/_catalog",
+			header:  `<https://evil.example/v2/_catalog?last=a&n=1>, </v2/_catalog?last=b&n=1>`,
+			wantErr: true,
+		},
+		{
 			name:    "cross-origin next link after same-origin prev link is rejected",
 			url:     "https://localhost:5000/v2/_catalog",
 			header:  `</v2/_catalog?last=a&n=1>; rel="prev", <https://evil.example/v2/_catalog?last=b&n=1>; rel="next"`,
@@ -319,9 +325,17 @@ func Test_parseLink_RFC8288(t *testing.T) {
 			want:    "https://localhost:5000/v2/hello-world/tags/list?last=a&n=1",
 		},
 		{
-			name:    "multiple links without rel return errNoLink",
+			name:    "multiple links without rel follow first link",
 			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>, </v2/hello-world/tags/list?last=b&n=1>`},
-			wantErr: errNoLink,
+			want:    "https://localhost:5000/v2/hello-world/tags/list?last=a&n=1",
+		},
+		{
+			name: "multiple Link header fields without rel follow first link",
+			headers: []string{
+				`</v2/hello-world/tags/list?last=a&n=1>`,
+				`</v2/hello-world/tags/list?last=b&n=1>`,
+			},
+			want: "https://localhost:5000/v2/hello-world/tags/list?last=a&n=1",
 		},
 		{
 			name:    "prev plus unlabeled link returns errNoLink",

@@ -39,10 +39,11 @@ var errNoLink = errors.New("no Link header in response")
 
 // parseLink returns the same-origin target URL of the first RFC 8288 "next"
 // link from the response's "Link" header fields, or errNoLink if none is
-// present. For backwards compatibility, a lone link-value without a "rel"
-// parameter is followed as the next link. Malformed link-values are skipped
-// when a valid "next" link appears later; otherwise the first parse error is
-// returned. A cross-origin or unparseable selected target returns an error.
+// present. For backwards compatibility, when no link-value carries a "rel"
+// parameter, the first link-value is followed as the next link. Malformed
+// link-values are skipped when a valid "next" link appears later; otherwise
+// the first parse error is returned. A cross-origin or unparseable selected
+// target returns an error.
 //
 // References:
 //   - https://www.rfc-editor.org/rfc/rfc8288#section-3
@@ -54,13 +55,15 @@ func parseLink(resp *http.Response) (string, error) {
 	}
 	var (
 		firstErr        error
-		totalLinks      int
+		sawRel          bool
 		unlabeledTarget string
 		hasUnlabeled    bool
 	)
 	for _, header := range headers {
 		res := scanLinkHeader(header)
-		totalLinks += res.validLinks
+		if res.sawRel {
+			sawRel = true
+		}
 		if res.firstErr != nil && firstErr == nil {
 			firstErr = res.firstErr
 		}
@@ -75,7 +78,7 @@ func parseLink(resp *http.Response) (string, error) {
 	if firstErr != nil {
 		return "", firstErr
 	}
-	if totalLinks == 1 && hasUnlabeled {
+	if !sawRel && hasUnlabeled {
 		return resolveLinkTarget(resp, unlabeledTarget)
 	}
 	return "", errNoLink
@@ -99,7 +102,7 @@ func resolveLinkTarget(resp *http.Response, target string) (string, error) {
 type linkScanResult struct {
 	nextTarget      string
 	foundNext       bool
-	validLinks      int
+	sawRel          bool
 	unlabeledTarget string
 	hasUnlabeled    bool
 	firstErr        error
@@ -213,7 +216,9 @@ func scanLinkHeader(header string) linkScanResult {
 		if rest != "" {
 			rest = trimLinkOWS(rest[1:])
 		}
-		res.validLinks++
+		if relSeen {
+			res.sawRel = true
+		}
 		if isNext {
 			res.nextTarget = linkTarget
 			res.foundNext = true
