@@ -133,7 +133,7 @@ func scanLinkHeader(header string) linkScanResult {
 		}
 		linkTarget := rest[1:closeIdx]
 		if strings.IndexByte(linkTarget, '<') != -1 {
-			recordErr(fmt.Errorf("invalid next link %q: missing '>'", header))
+			recordErr(fmt.Errorf("invalid next link %q: unexpected '<' in target", header))
 			rest = skipToNextLinkValue(rest[1:])
 			continue
 		}
@@ -141,12 +141,26 @@ func scanLinkHeader(header string) linkScanResult {
 
 		var relSeen, isNext bool
 		var parseErr error
-		for rest != "" && rest[0] == ';' {
-			rest = trimLinkOWS(rest[1:])
-			if rest == "" || rest[0] == ';' || rest[0] == ',' {
+		// Parse link parameters leniently until the next link-value (','),
+		// tolerating omitted ';' separators (e.g. `<url> rel="next"`) and
+		// trailing tokens (e.g. `rel="next" extra`) for backwards
+		// compatibility with non-strict registries.
+		for rest != "" && rest[0] != ',' {
+			if rest[0] == ';' {
+				rest = trimLinkOWS(rest[1:])
 				continue
 			}
-			nameEnd := strings.IndexAny(rest, " \t=;,")
+			if rest[0] == '"' {
+				var nextRest string
+				_, nextRest, parseErr = parseLinkQuotedString(rest)
+				if parseErr != nil {
+					parseErr = fmt.Errorf("invalid next link %q: %w", header, parseErr)
+					break
+				}
+				rest = trimLinkOWS(nextRest)
+				continue
+			}
+			nameEnd := strings.IndexAny(rest, " \t=;,\"")
 			var name string
 			if nameEnd == -1 {
 				name, rest = rest, ""
@@ -167,7 +181,7 @@ func scanLinkHeader(header string) linkScanResult {
 					}
 					rest = trimLinkOWS(nextRest)
 				} else {
-					valEnd := strings.IndexAny(rest, " \t;,")
+					valEnd := strings.IndexAny(rest, " \t;,\"")
 					if valEnd == -1 {
 						val, rest = rest, ""
 					} else {
@@ -178,10 +192,6 @@ func scanLinkHeader(header string) linkScanResult {
 						break
 					}
 				}
-			}
-			if rest != "" && rest[0] != ';' && rest[0] != ',' {
-				parseErr = fmt.Errorf("invalid next link %q: unexpected character %q", header, rest[0])
-				break
 			}
 			// RFC 8288 section 3.3: occurrences of "rel" after the first in a
 			// link-value must be ignored; multiple space-separated relation types
@@ -201,11 +211,6 @@ func scanLinkHeader(header string) linkScanResult {
 			continue
 		}
 		if rest != "" {
-			if rest[0] != ',' {
-				recordErr(fmt.Errorf("invalid next link %q: unexpected character %q", header, rest[0]))
-				rest = skipToNextLinkValue(rest)
-				continue
-			}
 			rest = trimLinkOWS(rest[1:])
 		}
 		res.validLinks++

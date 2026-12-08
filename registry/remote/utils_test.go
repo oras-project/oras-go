@@ -22,6 +22,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"strings"
 	"testing"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -30,11 +31,12 @@ import (
 
 func Test_parseLink(t *testing.T) {
 	tests := []struct {
-		name    string
-		url     string
-		header  string
-		want    string
-		wantErr bool
+		name           string
+		url            string
+		header         string
+		want           string
+		wantErr        bool
+		wantErrContain string
 	}{
 		{
 			name:   "catalog",
@@ -103,21 +105,39 @@ func Test_parseLink(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "invalid header, trailing garbage after target",
-			url:     "https://localhost:5000/v2/_catalog",
-			header:  `</v2/_catalog?last=alpine&n=1> rel="next"`,
-			wantErr: true,
+			name:   "lenient header, missing semicolon before rel=next",
+			url:    "https://localhost:5000/v2/_catalog",
+			header: `</v2/_catalog?last=alpine&n=1> rel="next"`,
+			want:   "https://localhost:5000/v2/_catalog?last=alpine&n=1",
 		},
 		{
-			name:    "invalid header, trailing garbage after quoted param",
-			url:     "https://localhost:5000/v2/_catalog",
-			header:  `</v2/_catalog?last=alpine&n=1>; rel="next" extra`,
-			wantErr: true,
+			name:   "lenient header, trailing token after quoted rel=next",
+			url:    "https://localhost:5000/v2/_catalog",
+			header: `</v2/_catalog?last=alpine&n=1>; rel="next" extra`,
+			want:   "https://localhost:5000/v2/_catalog?last=alpine&n=1",
 		},
 		{
-			name:    "invalid header, unquoted multiple relation types",
+			name:   "lenient header, missing semicolon and trailing token",
+			url:    "https://localhost:5000/v2/_catalog",
+			header: `</v2/_catalog?last=alpine&n=1> rel="next" extra`,
+			want:   "https://localhost:5000/v2/_catalog?last=alpine&n=1",
+		},
+		{
+			name:   "lenient header, unquoted rel=next with trailing token",
+			url:    "https://localhost:5000/v2/_catalog",
+			header: `</v2/_catalog?last=alpine&n=1>; rel=next extra`,
+			want:   "https://localhost:5000/v2/_catalog?last=alpine&n=1",
+		},
+		{
+			name:   "lenient header, trailing quoted token after rel=next",
+			url:    "https://localhost:5000/v2/_catalog",
+			header: `</v2/_catalog?last=alpine&n=1>; rel="next" "extra"`,
+			want:   "https://localhost:5000/v2/_catalog?last=alpine&n=1",
+		},
+		{
+			name:    "cross-origin lenient next link is still rejected",
 			url:     "https://localhost:5000/v2/_catalog",
-			header:  `</v2/_catalog?last=alpine&n=1>; rel=prefetch next`,
+			header:  `<https://evil.example/v2/_catalog?last=alpine&n=1> rel="next" extra`,
 			wantErr: true,
 		},
 		{
@@ -169,16 +189,36 @@ func Test_parseLink(t *testing.T) {
 			want:   "https://localhost:5000/v2/_catalog?last=alpine&n=1",
 		},
 		{
-			name:    "invalid header, double '<' in target URI is rejected",
-			url:     "https://localhost:5000/v2/_catalog",
-			header:  `<</v2/_catalog?last=alpine&n=1>; rel="next"`,
-			wantErr: true,
+			name:           "invalid header, double '<' in target URI is rejected",
+			url:            "https://localhost:5000/v2/_catalog",
+			header:         `<</v2/_catalog?last=alpine&n=1>; rel="next"`,
+			wantErr:        true,
+			wantErrContain: "unexpected '<' in target",
 		},
 		{
-			name:   "trailing garbage on unrelated entry before valid next link is skipped",
+			name:           "invalid header, stray '<' inside target URI is rejected",
+			url:            "https://localhost:5000/v2/_catalog",
+			header:         `</v2/_catalog<extra>; rel="next"`,
+			wantErr:        true,
+			wantErrContain: "unexpected '<' in target",
+		},
+		{
+			name:   "trailing token on unrelated entry before valid next link is skipped",
 			url:    "https://localhost:5000/v2/_catalog",
 			header: `</v2/broken> garbage, </v2/_catalog?last=alpine&n=1>; rel="next"`,
 			want:   "https://localhost:5000/v2/_catalog?last=alpine&n=1",
+		},
+		{
+			name:   "malformed standalone quoted token on unrelated entry before valid next link is skipped",
+			url:    "https://localhost:5000/v2/_catalog",
+			header: "</v2/broken> \"bad\x00\", </v2/_catalog?last=alpine&n=1>; rel=\"next\"",
+			want:   "https://localhost:5000/v2/_catalog?last=alpine&n=1",
+		},
+		{
+			name:    "unterminated standalone quoted token does not split on comma to spoof next link",
+			url:     "https://localhost:5000/v2/_catalog",
+			header:  `</v2/broken> "unterminated, </v2/_catalog?last=alpine&n=1>; rel=next`,
+			wantErr: true,
 		},
 		{
 			name:   "malformed quoted param on unrelated entry before valid next link is skipped",
@@ -234,6 +274,10 @@ func Test_parseLink(t *testing.T) {
 			got, err := parseLink(resp)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("parseLink() error = %v, wantErr %v", err, tt.wantErr)
+				return
+			}
+			if tt.wantErrContain != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErrContain)) {
+				t.Errorf("parseLink() error = %v, want substring %q", err, tt.wantErrContain)
 				return
 			}
 			if got != tt.want {
@@ -382,6 +426,36 @@ func Test_parseLink_RFC8288(t *testing.T) {
 			name:    "non-next cross-origin link is ignored while same-origin next link is returned",
 			headers: []string{`<https://docs.example.org/api>; rel="describedby", </v2/hello-world/tags/list?last=c&n=1>; rel="next"`},
 			want:    "https://localhost:5000/v2/hello-world/tags/list?last=c&n=1",
+		},
+		{
+			name:    "lenient rel=prev without semicolon returns errNoLink",
+			headers: []string{`</v2/hello-world/tags/list?last=a&n=1> rel="prev"`},
+			wantErr: errNoLink,
+		},
+		{
+			name:    "lenient rel=prev with trailing token returns errNoLink",
+			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>; rel="prev" extra`},
+			wantErr: errNoLink,
+		},
+		{
+			name:    "lenient comma-separated prev then next without semicolons picks next",
+			headers: []string{`</v2/hello-world/tags/list?last=a&n=1> rel="prev", </v2/hello-world/tags/list?last=c&n=1> rel="next" extra`},
+			want:    "https://localhost:5000/v2/hello-world/tags/list?last=c&n=1",
+		},
+		{
+			name:    "unquoted multiple relation types ignores trailing next token per RFC 8288 §3.3",
+			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>; rel=prefetch next`},
+			wantErr: errNoLink,
+		},
+		{
+			name:    "lone link with trailing token and no rel follows legacy fallback",
+			headers: []string{`</v2/hello-world/tags/list?last=a&n=1> extra`},
+			want:    "https://localhost:5000/v2/hello-world/tags/list?last=a&n=1",
+		},
+		{
+			name:    "standalone quoted token with comma on prev link does not spoof next link",
+			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>; rel="prev" "a, </v2/evil>; rel=\"next\""`},
+			wantErr: errNoLink,
 		},
 	}
 	for _, tt := range tests {
