@@ -575,6 +575,20 @@ func TestNewRegistryProperties_MirrorReplacesPrefix(t *testing.T) {
 			wantRepository: "baz/app",
 		},
 		{
+			name:           "repository prefix and bare-host mirror",
+			registry:       Registry{Prefix: "example.com/app", Mirrors: []Mirror{{Location: "mirror.example.com"}}},
+			ref:            "example.com/app:latest",
+			wantLocation:   "mirror.example.com",
+			wantRepository: "",
+		},
+		{
+			name:           "repository prefix and namespaced mirror",
+			registry:       Registry{Prefix: "example.com/app", Mirrors: []Mirror{{Location: "mirror.example.com/ns"}}},
+			ref:            "example.com/app:latest",
+			wantLocation:   "mirror.example.com",
+			wantRepository: "ns",
+		},
+		{
 			name:           "wildcard prefix",
 			registry:       Registry{Prefix: "*.example.com", Mirrors: []Mirror{{Location: "mirror.example.com"}}},
 			ref:            "foo.example.com/app:v1",

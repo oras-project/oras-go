@@ -160,11 +160,11 @@ func NewRegistryProperties(ref string, regConf *RegistriesConfig) (*properties.R
 				// so it may carry a namespace of its own.
 				location, repository := m.Location, ""
 				if mirrorRef, ok := replacePrefix(matchedRef, origReg.Prefix, m.Location); ok {
-					mirror, err := properties.NewReference(mirrorRef)
-					if err != nil {
-						return nil, fmt.Errorf("invalid mirror location %q for registry %q: %w", m.Location, origReg.Prefix, err)
+					// A bare-host mirror under a repository-level prefix yields no
+					// repository; keep pairing it with the primary's, as before.
+					if mirror, err := properties.NewReference(mirrorRef); err == nil {
+						location, repository = mirror.Registry, mirror.Repository
 					}
-					location, repository = mirror.Registry, mirror.Repository
 				}
 				props.Mirrors[i] = properties.Mirror{
 					Location:       location,
