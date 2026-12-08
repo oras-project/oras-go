@@ -21,6 +21,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -57,6 +58,15 @@ type ClientBuilder struct {
 	// change TLS, and the HTTP/1.1 upload transport, are cloned and cached.
 	// See [ClientBuilder.Build] for how long those pools and the certificate
 	// files they were built from live.
+	//
+	// A client certificate from the registry properties is offered only when
+	// the TLS peer is that registry. The clone's dial clears it for every
+	// other peer, including an HTTPS proxy before CONNECT. When BaseTransport
+	// is an *http.Transport that already has DialTLSContext or DialTLS set,
+	// that dialer is kept. It returns a connection that has already
+	// completed its handshake, so ClientBuilder cannot strip the certificate
+	// afterwards. The caller then has to keep the certificate off other
+	// peers, including the proxy.
 	BaseTransport http.RoundTripper
 
 	// RetryPolicy returns a retry policy for HTTP requests.
@@ -121,6 +131,10 @@ type ClientBuilder struct {
 // blob uploads are forced to HTTP/1.1. clearClientCert marks the
 // no-certificate fallback, which overlays TLS even when nothing else changes
 // so an inherited GetClientCertificate is not sent to redirect hosts.
+// registry is set only when a client certificate is configured. The pool's
+// dial offers that certificate to one registry host:port, so two registries
+// that share certificate files do not share a pool. It stays empty otherwise,
+// and those pools are shared as before.
 type transportCacheKey struct {
 	insecure        bool
 	caCert          string
@@ -129,6 +143,7 @@ type transportCacheKey struct {
 	key             string
 	upload          string
 	clearClientCert bool
+	registry        string
 }
 
 // transportBaseID is the identity of a pointer BaseTransport. Replacing that
@@ -155,7 +170,9 @@ func NewClientBuilder() *ClientBuilder {
 // or [ClientBuilder.NewRegistry] to apply the policy.
 //
 // Clients built with the same TLS settings and upload HTTP version share a
-// connection pool. CA and client-certificate files are read when a pool is
+// connection pool. A client certificate is also scoped to one registry
+// host:port, so two registries that use the same certificate files do not
+// share a pool. CA and client-certificate files are read when a pool is
 // first created for those paths; later builds reuse that pool and do not read
 // the files again. Pools remain until the builder is discarded or a pointer
 // [ClientBuilder.BaseTransport] is replaced, and they are not evicted. Changing
@@ -169,7 +186,7 @@ func (b *ClientBuilder) Build(props *properties.Registry) (*auth.Client, error) 
 	}
 
 	// Build transport with TLS. Cloned connection pools are reused across builds.
-	transport, err := b.cachedTransport(props.Transport, false)
+	transport, err := b.cachedTransport(props.Transport, props.Reference.Host(), false)
 	if err != nil {
 		return nil, fmt.Errorf("failed to configure TLS: %w", err)
 	}
@@ -297,7 +314,7 @@ func (b *ClientBuilder) buildTLSConfig(transport properties.Transport) (*tls.Con
 // buildTransport does not use the builder's transport cache; Build does.
 func (b *ClientBuilder) buildTransport(tlsConfig *tls.Config, uploadHTTPVersion string) http.RoundTripper {
 	base := b.baseTransport()
-	return b.wrapTransport(pooledTransport(base, tlsConfig, uploadHTTPVersion), nil)
+	return b.wrapTransport(pooledTransport(base, tlsConfig, uploadHTTPVersion, "", false), nil)
 }
 
 // cachedTransport returns a transport for these properties, reusing a cached
@@ -305,8 +322,8 @@ func (b *ClientBuilder) buildTransport(tlsConfig *tls.Config, uploadHTTPVersion 
 // clearClientCert forces a TLS overlay that drops an inherited client
 // certificate. The no-certificate fallback sets it so redirect hosts do not
 // receive BaseTransport's GetClientCertificate.
-func (b *ClientBuilder) cachedTransport(transport properties.Transport, clearClientCert bool) (http.RoundTripper, error) {
-	key := newTransportCacheKey(transport)
+func (b *ClientBuilder) cachedTransport(transport properties.Transport, registryHost string, clearClientCert bool) (http.RoundTripper, error) {
+	key := newTransportCacheKey(transport, registryHost)
 	key.clearClientCert = clearClientCert
 	if pooled, ok := b.loadTransport(key); ok {
 		return b.wrapTransport(pooled, customHeaderNames(transport)), nil
@@ -330,15 +347,20 @@ func (b *ClientBuilder) cachedTransport(transport properties.Transport, clearCli
 	}
 	b.mu.Unlock()
 
-	pooled := pooledTransport(base, tlsConfig, transport.UploadHTTPVersion)
+	pooled := pooledTransport(base, tlsConfig, transport.UploadHTTPVersion, registryHost, transport.PlainHTTP)
 	pooled = b.storeTransport(key, base, pooled)
 	return b.wrapTransport(pooled, customHeaderNames(transport)), nil
 }
 
 // pooledTransport applies tlsConfig and the upload HTTP version to base.
 // The *http.Transport values it returns own the connection pools.
-func pooledTransport(base http.RoundTripper, tlsConfig *tls.Config, uploadHTTPVersion string) http.RoundTripper {
+// registryHost is [properties.Reference.Host]. When tlsConfig carries a client
+// certificate and registryHost is set, the clone dials TLS itself and offers
+// that certificate only to the registry. An empty registryHost leaves dialing
+// to net/http, which buildTransport relies on.
+func pooledTransport(base http.RoundTripper, tlsConfig *tls.Config, uploadHTTPVersion, registryHost string, plainHTTP bool) http.RoundTripper {
 	// If we have TLS config and the base is an *http.Transport, configure it.
+	installedCertDial := false
 	if tlsConfig != nil {
 		if httpTransport, ok := base.(*http.Transport); ok {
 			// Clone the transport to avoid modifying the original.
@@ -346,13 +368,23 @@ func pooledTransport(base http.RoundTripper, tlsConfig *tls.Config, uploadHTTPVe
 			cloned.TLSClientConfig = overlayTLSConfig(httpTransport, tlsConfig)
 			// Clone already copies ForceAttemptHTTP2; do not force it true,
 			// which would override a caller who opted out of HTTP/2.
+			if registryHost != "" && len(cloned.TLSClientConfig.Certificates) != 0 {
+				installedCertDial = installClientCertDial(cloned, registryHost, plainHTTP)
+			}
 			base = cloned
 		}
 	}
 
 	if httpTransport, ok := base.(*http.Transport); ok && routeHTTP11Uploads(uploadHTTPVersion) {
+		http11 := http11Transport(httpTransport)
+		// Clone copied the dial function, which closes over the other
+		// transport. Bind it to this clone so an upload uses this clone's
+		// TLS config, including its HTTP/1.1 NextProtos.
+		if installedCertDial {
+			setClientCertDial(http11, registryHost, plainHTTP)
+		}
 		base = &uploadHTTPRouter{
-			http11: http11Transport(httpTransport),
+			http11: http11,
 			other:  httpTransport,
 		}
 	}
@@ -381,15 +413,16 @@ func transportNeedsTLSConfig(transport properties.Transport) bool {
 	return transport.Insecure || transport.CACert != "" || len(transport.CACerts) != 0 || (transport.Cert != "" && transport.Key != "")
 }
 
-func newTransportCacheKey(transport properties.Transport) transportCacheKey {
+func newTransportCacheKey(transport properties.Transport, registryHost string) transportCacheKey {
 	upload := "1.1"
 	if !routeHTTP11Uploads(transport.UploadHTTPVersion) {
 		upload = "2"
 	}
-	cert, key := "", ""
+	cert, key, registry := "", "", ""
 	if transport.Cert != "" && transport.Key != "" {
 		cert = transport.Cert
 		key = transport.Key
+		registry = canonicalRegistryDialHost(registryHost, transport.PlainHTTP)
 	}
 	return transportCacheKey{
 		insecure: transport.Insecure,
@@ -398,6 +431,7 @@ func newTransportCacheKey(transport properties.Transport) transportCacheKey {
 		cert:     cert,
 		key:      key,
 		upload:   upload,
+		registry: registry,
 	}
 }
 
@@ -499,6 +533,123 @@ func overlayTLSConfig(base *http.Transport, tlsConfig *tls.Config) *tls.Config {
 	return cfg
 }
 
+// installClientCertDial sets a TLS dialer that offers the transport's client
+// certificate only to registryHost. It reports whether it installed one.
+// A dialer the caller already set is left in place; see ClientBuilder.BaseTransport.
+func installClientCertDial(rt *http.Transport, registryHost string, plainHTTP bool) bool {
+	if rt.DialTLSContext != nil || rt.DialTLS != nil {
+		return false
+	}
+	setClientCertDial(rt, registryHost, plainHTTP)
+	return true
+}
+
+// setClientCertDial replaces the transport's TLS dialer. The HTTP/1.1 upload
+// clone calls it after Clone copied a dialer that closes over the other transport.
+func setClientCertDial(rt *http.Transport, registryHost string, plainHTTP bool) {
+	rt.DialTLSContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := dialTransport(ctx, rt, network, address)
+		if err != nil {
+			return nil, err
+		}
+		tlsConfig := rt.TLSClientConfig.Clone()
+		if tlsConfig == nil {
+			tlsConfig = &tls.Config{}
+		}
+		if !dialMatchesRegistry(address, registryHost, plainHTTP) {
+			// The peer is not the registry. An HTTPS proxy is dialed here,
+			// before CONNECT. The registry handshake inside the tunnel uses
+			// TLSClientConfig and does not call this function.
+			// GetClientCertificate takes precedence over Certificates.
+			tlsConfig.Certificates = nil
+			tlsConfig.GetClientCertificate = nil
+			// CONNECT is raw HTTP/1.1 on this connection. Offering h2 here
+			// would make the proxy negotiate HTTP/2 and the CONNECT write
+			// would not be a proxy request. The tunneled handshake still
+			// uses the transport config, which can offer h2.
+			tlsConfig.NextProtos = withoutH2(tlsConfig.NextProtos)
+		}
+		if tlsConfig.ServerName == "" {
+			host, _, splitErr := net.SplitHostPort(address)
+			if splitErr != nil {
+				host = address
+			}
+			tlsConfig.ServerName = host
+		}
+		tlsConn := tls.Client(conn, tlsConfig)
+		handshakeCtx := ctx
+		if rt.TLSHandshakeTimeout > 0 {
+			var cancel context.CancelFunc
+			handshakeCtx, cancel = context.WithTimeout(ctx, rt.TLSHandshakeTimeout)
+			defer cancel()
+		}
+		if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		return tlsConn, nil
+	}
+}
+
+// dialTransport uses the transport's plain dial hook. net/http does not call
+// DialContext for an HTTPS connection once DialTLSContext is set.
+func dialTransport(ctx context.Context, rt *http.Transport, network, address string) (net.Conn, error) {
+	if rt.DialContext != nil {
+		return rt.DialContext(ctx, network, address)
+	}
+	if rt.Dial != nil {
+		return rt.Dial(network, address)
+	}
+	var dialer net.Dialer
+	return dialer.DialContext(ctx, network, address)
+}
+
+// dialMatchesRegistry reports whether a TLS dial address is the registry.
+// address is host:port, as net/http passes it. A plain-HTTP registry has no
+// TLS listener, so a TLS dial is the proxy and does not match. A missing port
+// on registryHost is the scheme default, and IPv6 literals match by address.
+func dialMatchesRegistry(address, registryHost string, plainHTTP bool) bool {
+	if registryHost == "" {
+		return false
+	}
+	scheme := "https"
+	if plainHTTP {
+		scheme = "http"
+	}
+	registryURL := &url.URL{Scheme: scheme, Host: registryHost}
+	dialURL := &url.URL{Scheme: "https", Host: address}
+	return urlutil.SameOrigin(registryURL, dialURL)
+}
+
+// canonicalRegistryDialHost is the registry identity stored in a transport
+// cache key. Explicit and default ports share a key. The scheme is part of
+// the key so a plain-HTTP registry on port 443 does not share the HTTPS pool.
+func canonicalRegistryDialHost(registryHost string, plainHTTP bool) string {
+	if registryHost == "" {
+		return ""
+	}
+	scheme := "https"
+	if plainHTTP {
+		scheme = "http"
+	}
+	return scheme + "://" + urlutil.CanonicalHostPort(&url.URL{Scheme: scheme, Host: registryHost})
+}
+
+// withoutH2 returns protos without an HTTP/2 ALPN token. An empty result
+// still offers HTTP/1.1 so the proxy hop can carry CONNECT.
+func withoutH2(protos []string) []string {
+	out := make([]string, 0, len(protos))
+	for _, proto := range protos {
+		if proto != "h2" {
+			out = append(out, proto)
+		}
+	}
+	if len(out) == 0 {
+		return []string{"http/1.1"}
+	}
+	return out
+}
+
 // scopeToRegistryOrigin keeps the registry's client certificate and custom
 // headers (properties.Transport.HeaderFlags and Header) on the registry's own
 // origin. Without it, a redirect to another host, such as a blob storage
@@ -514,7 +665,7 @@ func (b *ClientBuilder) scopeToRegistryOrigin(props *properties.Registry, regist
 		withoutCertificate.Cert = ""
 		withoutCertificate.Key = ""
 		var err error
-		otherTransport, err = b.cachedTransport(withoutCertificate, true)
+		otherTransport, err = b.cachedTransport(withoutCertificate, props.Reference.Host(), true)
 		if err != nil {
 			return nil, err
 		}

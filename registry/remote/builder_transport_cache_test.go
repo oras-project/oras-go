@@ -528,24 +528,45 @@ func mustRequest(t *testing.T, rawURL string) *http.Request {
 }
 
 func Test_newTransportCacheKey(t *testing.T) {
-	plain := newTransportCacheKey(properties.Transport{})
-	if got := newTransportCacheKey(properties.Transport{UploadHTTPVersion: "1.1"}); got != plain {
+	plain := newTransportCacheKey(properties.Transport{}, "")
+	if got := newTransportCacheKey(properties.Transport{UploadHTTPVersion: "1.1"}, ""); got != plain {
 		t.Fatalf("empty and 1.1 upload versions = %#v and %#v, want the same key", got, plain)
 	}
-	if got := newTransportCacheKey(properties.Transport{UploadHTTPVersion: "2"}); got == plain {
+	if got := newTransportCacheKey(properties.Transport{UploadHTTPVersion: "2"}, ""); got == plain {
 		t.Fatal("HTTP/2 uploads shared a cache key with HTTP/1.1 uploads")
 	}
-	if got := newTransportCacheKey(properties.Transport{Insecure: true}); got == plain {
+	if got := newTransportCacheKey(properties.Transport{Insecure: true}, ""); got == plain {
 		t.Fatal("Insecure shared a cache key with verified TLS")
 	}
-	withCert := newTransportCacheKey(properties.Transport{Cert: "cert.pem", Key: "key.pem"})
-	if got := newTransportCacheKey(properties.Transport{Cert: "cert.pem"}); got == withCert {
+	withCert := newTransportCacheKey(properties.Transport{Cert: "cert.pem", Key: "key.pem"}, "example.com")
+	if got := newTransportCacheKey(properties.Transport{Cert: "cert.pem"}, "example.com"); got == withCert {
 		t.Fatal("a cert path without a key shared a cache key with a client certificate")
+	}
+	if got := newTransportCacheKey(properties.Transport{Cert: "cert.pem"}, "example.com"); got != newTransportCacheKey(properties.Transport{Cert: "cert.pem"}, "other.example") {
+		t.Fatal("a cert path without a key changed the cache key for a different registry")
 	}
 	if got := newTransportCacheKey(properties.Transport{
 		CACerts: []string{"a.pem", "b.pem"},
-	}); got == newTransportCacheKey(properties.Transport{CACerts: []string{"b.pem", "a.pem"}}) {
+	}, ""); got == newTransportCacheKey(properties.Transport{CACerts: []string{"b.pem", "a.pem"}}, "") {
 		t.Fatal("different CA path orders shared a cache key")
+	}
+	if got := newTransportCacheKey(properties.Transport{Cert: "cert.pem", Key: "key.pem"}, "example.com:443"); got != withCert {
+		t.Fatal("example.com and example.com:443 did not share a client-certificate cache key")
+	}
+	if got := newTransportCacheKey(properties.Transport{Cert: "cert.pem", Key: "key.pem"}, "other.example"); got == withCert {
+		t.Fatal("different registries shared a client-certificate cache key")
+	}
+	plainHTTP := newTransportCacheKey(properties.Transport{Cert: "cert.pem", Key: "key.pem", PlainHTTP: true}, "example.com")
+	if plainHTTP == withCert {
+		t.Fatal("a plain-HTTP registry shared a client-certificate cache key with HTTPS")
+	}
+	if plainHTTP.registry != "http://example.com:80" {
+		t.Fatalf("plain-HTTP registry key = %q, want http://example.com:80", plainHTTP.registry)
+	}
+	docker := newTransportCacheKey(properties.Transport{Cert: "cert.pem", Key: "key.pem"}, properties.Reference{Registry: "docker.io"}.Host())
+	canonical := newTransportCacheKey(properties.Transport{Cert: "cert.pem", Key: "key.pem"}, "registry-1.docker.io")
+	if docker != canonical {
+		t.Fatalf("docker.io key = %#v, want registry-1.docker.io key %#v", docker, canonical)
 	}
 }
 
