@@ -16,12 +16,16 @@ limitations under the License.
 package remote
 
 import (
+	"context"
 	"crypto/tls"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -114,6 +118,46 @@ func TestNewTransportCacheKey_curvePreferencesOrder(t *testing.T) {
 	b := newTransportCacheKey(properties.Transport{CurvePreferences: []tls.CurveID{tls.CurveP256, tls.X25519}}, "")
 	if a != b {
 		t.Errorf("the same key exchanges in another order give another cache key: %+v, %+v", a, b)
+	}
+}
+
+func TestNewTransportCacheKey_curvePreferencesDuplicates(t *testing.T) {
+	a := newTransportCacheKey(properties.Transport{CurvePreferences: []tls.CurveID{tls.X25519, tls.X25519, tls.CurveP256}}, "")
+	b := newTransportCacheKey(properties.Transport{CurvePreferences: []tls.CurveID{tls.CurveP256, tls.X25519}}, "")
+	if a != b {
+		t.Errorf("a duplicate key exchange gives another cache key: %+v, %+v", a, b)
+	}
+}
+
+func TestClientBuilder_Build_CurvePreferencesNeedATLSTransport(t *testing.T) {
+	props := &properties.Registry{
+		Reference: properties.Reference{Registry: "registry.example", Repository: "test/repo"},
+		Transport: properties.Transport{CurvePreferences: []tls.CurveID{tls.CurveP384}},
+	}
+	dialTLS := http.DefaultTransport.(*http.Transport).Clone()
+	dialTLS.DialTLSContext = func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("unused") }
+	legacyDialTLS := http.DefaultTransport.(*http.Transport).Clone()
+	legacyDialTLS.DialTLS = func(string, string) (net.Conn, error) { return nil, errors.New("unused") }
+
+	for name, base := range map[string]http.RoundTripper{
+		"not an *http.Transport": roundTripperFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("unused") }),
+		"DialTLSContext set":     dialTLS,
+		"DialTLS set":            legacyDialTLS,
+	} {
+		t.Run(name, func(t *testing.T) {
+			builder := NewClientBuilder()
+			builder.BaseTransport = base
+			if _, err := builder.Build(props); err == nil || !strings.Contains(err.Error(), "CurvePreferences") {
+				t.Fatalf("Build() error = %v, want an error about CurvePreferences", err)
+			}
+
+			// Other TLS settings on the same base still build as before.
+			plain := *props
+			plain.Transport = properties.Transport{Insecure: true}
+			if _, err := builder.Build(&plain); err != nil {
+				t.Fatalf("Build() without CurvePreferences error = %v", err)
+			}
+		})
 	}
 }
 

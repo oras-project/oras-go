@@ -47,10 +47,12 @@ type Transport struct {
 	// by default, or to offer only post-quantum key exchanges. It applies to
 	// every TLS handshake the client makes: with the registry, with hosts the
 	// registry redirects to, and with an HTTPS proxy. If empty, the base
-	// transport's TLS config, or Go's defaults, decide.
+	// transport's TLS config, or Go's defaults, decide. A non-empty list
+	// replaces Go's defaults, including the hybrid X25519MLKEM768, so list it
+	// to keep it.
 	//
-	// It takes effect only when the base transport is an *http.Transport that
-	// has no DialTLSContext or DialTLS of its own. Otherwise it is ignored.
+	// The base transport must be an *http.Transport that has no DialTLSContext
+	// or DialTLS of its own; otherwise building a client returns an error.
 	CurvePreferences []tls.CurveID
 
 	// PlainHTTP forces the use of HTTP instead of HTTPS when connecting to the registry.

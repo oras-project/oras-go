@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -128,10 +129,11 @@ type ClientBuilder struct {
 }
 
 // transportCacheKey identifies a cached connection pool. It is the effective
-// TLS settings (insecure, CA paths, client cert and key paths, key exchanges) plus whether
-// blob uploads are forced to HTTP/1.1. clearClientCert marks the
-// no-certificate fallback, which overlays TLS even when nothing else changes
-// so an inherited GetClientCertificate is not sent to redirect hosts.
+// TLS settings (insecure, CA paths, client cert and key paths, key
+// exchanges) plus whether blob uploads are forced to HTTP/1.1.
+// clearClientCert marks the no-certificate fallback, which overlays TLS
+// even when nothing else changes so an inherited GetClientCertificate is
+// not sent to redirect hosts.
 // registry is set only when a client certificate is configured. The pool's
 // dial offers that certificate to one registry host:port, so two registries
 // that share certificate files do not share a pool. It stays empty otherwise,
@@ -257,6 +259,15 @@ func (b *ClientBuilder) tokenFetcher(props *properties.Registry, client *http.Cl
 func (b *ClientBuilder) buildTLSConfig(transport properties.Transport) (*tls.Config, error) {
 	if !transportNeedsTLSConfig(transport) {
 		return nil, nil
+	}
+	if len(transport.CurvePreferences) != 0 {
+		// The key exchanges go into the base transport's TLS config, so a base
+		// that doesn't use that config would offer others without telling
+		// anyone, which defeats a setting meant to refuse them.
+		base, ok := b.baseTransport().(*http.Transport)
+		if !ok || base.DialTLSContext != nil || base.DialTLS != nil {
+			return nil, errors.New("CurvePreferences needs BaseTransport to be an *http.Transport without DialTLSContext or DialTLS")
+		}
 	}
 
 	tlsConfig := &tls.Config{
@@ -435,7 +446,7 @@ func newTransportCacheKey(transport properties.Transport, registryHost string) t
 		key:      key,
 		upload:   upload,
 		// crypto/tls ignores the order, so the same set shares a pool.
-		curves:   fmt.Sprint(slices.Sorted(slices.Values(transport.CurvePreferences))),
+		curves:   fmt.Sprint(slices.Compact(slices.Sorted(slices.Values(transport.CurvePreferences)))),
 		registry: registry,
 	}
 }
