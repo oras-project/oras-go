@@ -1,2 +1,3 @@
-# Derived from OWNERS.md
-* @sabre1041 @shizhMSFT @TerryHowe
+# Code owners are the members of the @oras-project/oras-go-maintainers team.
+# Keep the team membership in sync with OWNERS.md and MAINTAINERS.md.
+* @oras-project/oras-go-maintainers
