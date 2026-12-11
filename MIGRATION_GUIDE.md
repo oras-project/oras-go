@@ -152,6 +152,12 @@ func(ctx context.Context, resource properties.Resource) (credentials.Credential,
 }
 ```
 
+`resource.Registry` is normalized: the host is lowercased (any port is kept), and
+`registry-1.docker.io` is reported as `docker.io`. v2 passed the dialed host
+through unchanged. If your function compares against registry names from your own
+configuration, compare case-insensitively (for example with `strings.EqualFold`)
+or normalize your keys the same way.
+
 `remote.Logout` now takes a `properties.Resource` rather than a
 registry-name string; `remote.Login` still takes a `*remote.Registry`.
 `remote.Login` accepts a `credentials.Putter` and `remote.Logout` accepts a

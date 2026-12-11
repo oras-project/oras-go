@@ -32,6 +32,11 @@ var EmptyCredential Credential
 // CredentialFunc represents a function that resolves the credential for the
 // given resource.
 //
+// resource.Registry is normalized: the host is lowercased (any port is kept),
+// and "registry-1.docker.io" is reported as "docker.io". Callers comparing
+// against their own configuration keys should compare case-insensitively (for
+// example with `strings.EqualFold`) or normalize those keys the same way.
+//
 // [EmptyCredential] is a valid return value and should not be considered as
 // an error.
 type CredentialFunc func(ctx context.Context, resource properties.Resource) (Credential, error)
