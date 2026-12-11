@@ -364,6 +364,28 @@ func TestVerifyGraph_WithOptions(t *testing.T) {
 		}
 	})
 
+	t.Run("PreVerify wrapped SkipNode", func(t *testing.T) {
+		// a wrapped SkipNode returned by PreVerify is honoured too
+		opts := oras.VerifyGraphOptions{
+			PreVerify: func(ctx context.Context, desc ocispec.Descriptor) error {
+				if desc.Digest == descs[1].Digest {
+					return fmt.Errorf("verified elsewhere: %w", oras.SkipNode)
+				}
+				return nil
+			},
+		}
+		report, err := oras.VerifyGraph(ctx, src, root, opts)
+		if err != nil {
+			t.Fatalf("VerifyGraph() error = %v, wantErr %v", err, false)
+		}
+		if got, want := len(report.Skipped), 1; got != want {
+			t.Fatalf("len(report.Skipped) = %v, want %v", got, want)
+		}
+		if got, want := report.Skipped[0].Digest, descs[1].Digest; got != want {
+			t.Errorf("report.Skipped[0].Digest = %v, want %v", got, want)
+		}
+	})
+
 	t.Run("OnVerifySkipped fires for Verified-set skips", func(t *testing.T) {
 		shared := oras.NewVerifiedSet()
 		shared.Add(descs[1]) // pre-mark one leaf as already verified

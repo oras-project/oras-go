@@ -362,7 +362,7 @@ func verifyGraph(ctx context.Context, src content.ReadOnlyStorage, root ocispec.
 
 		if opts.PreVerify != nil {
 			if err := opts.PreVerify(ctx, desc); err != nil {
-				if err == SkipNode {
+				if errors.Is(err, SkipNode) {
 					report.addSkipped(desc)
 					return nil
 				}
