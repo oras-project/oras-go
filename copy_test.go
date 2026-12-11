@@ -1698,6 +1698,35 @@ func TestCopyGraph_WithOptions(t *testing.T) {
 		}
 	})
 
+	t.Run("SkipNode wrapped", func(t *testing.T) {
+		// a wrapped SkipNode returned by PreCopy is honoured too
+		root = descs[6]
+		dst := &countingStorage{storage: cas.NewMemory()}
+		opts = oras.CopyGraphOptions{
+			PreCopy: func(ctx context.Context, desc ocispec.Descriptor) error {
+				if descs[1].Digest == desc.Digest {
+					rc, err := src.Fetch(ctx, desc)
+					if err != nil {
+						t.Fatalf("Failed to fetch: %v", err)
+					}
+					defer rc.Close()
+					if err := dst.storage.Push(ctx, desc, rc); err != nil { // bypass the counters
+						t.Fatalf("Failed to push: %v", err)
+					}
+					return fmt.Errorf("blob handled by caller: %w", oras.SkipNode)
+				}
+				return nil
+			},
+		}
+		if err := oras.CopyGraph(ctx, src, dst, root, opts); err != nil {
+			t.Fatalf("CopyGraph() error = %v", err)
+		}
+		// 7 (exists) - 1 (skipped) = 6 pushes expected
+		if got, expected := dst.numPush.Load(), int64(6); got != expected {
+			t.Errorf("count(Push()) = %d, want %d", got, expected)
+		}
+	})
+
 	t.Run("MountFrom mounted", func(t *testing.T) {
 		root = descs[6]
 		dst := &countingStorage{storage: cas.NewMemory()}
