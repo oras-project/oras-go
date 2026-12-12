@@ -499,10 +499,16 @@ func extractHost(ref string) string {
 
 // trimURIScheme strips the URI schemes accepted by [properties.NewReference]
 // so registries.conf rules match the same reference that parsing produces.
+// Schemes are case-insensitive per RFC 3986 §3.1
 func trimURIScheme(ref string) string {
-	ref = strings.TrimPrefix(ref, "oci://")
-	ref = strings.TrimPrefix(ref, "http://")
-	ref = strings.TrimPrefix(ref, "https://")
+	// Strip only the scheme prefix, preserve the rest of the reference
+	if len(ref) > 6 && strings.EqualFold(ref[:6], "oci://") {
+		ref = ref[6:]
+	} else if len(ref) > 7 && strings.EqualFold(ref[:7], "http://") {
+		ref = ref[7:]
+	} else if len(ref) > 8 && strings.EqualFold(ref[:8], "https://") {
+		ref = ref[8:]
+	}
 	return ref
 }
 

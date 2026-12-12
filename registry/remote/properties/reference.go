@@ -94,9 +94,15 @@ type Reference struct {
 // parsing. Repository, tag and digest are preserved as written.
 func NewReference(artifact string) (Reference, error) {
 	// Strip URI schemes if present
-	artifact = strings.TrimPrefix(artifact, "oci://")
-	artifact = strings.TrimPrefix(artifact, "http://")
-	artifact = strings.TrimPrefix(artifact, "https://")
+	// Schemes are case-insensitive per RFC 3986 §3.1
+	// Strip only the scheme prefix, preserve the rest of the reference
+	if len(artifact) > 6 && strings.EqualFold(artifact[:6], "oci://") {
+		artifact = artifact[6:]
+	} else if len(artifact) > 7 && strings.EqualFold(artifact[:7], "http://") {
+		artifact = artifact[7:]
+	} else if len(artifact) > 8 && strings.EqualFold(artifact[:8], "https://") {
+		artifact = artifact[8:]
+	}
 
 	registry, path := splitRegistry(artifact)
 	if path == "" {
@@ -154,9 +160,15 @@ func NewReference(artifact string) (Reference, error) {
 // the digest, and its tag is trimmed and validated like the tags in a list.
 func NewReferenceList(artifact string) ([]Reference, error) {
 	// Strip URI schemes if present
-	artifact = strings.TrimPrefix(artifact, "oci://")
-	artifact = strings.TrimPrefix(artifact, "http://")
-	artifact = strings.TrimPrefix(artifact, "https://")
+	// Schemes are case-insensitive per RFC 3986 §3.1
+	// Strip only the scheme prefix, preserve the rest of the reference
+	if len(artifact) > 6 && strings.EqualFold(artifact[:6], "oci://") {
+		artifact = artifact[6:]
+	} else if len(artifact) > 7 && strings.EqualFold(artifact[:7], "http://") {
+		artifact = artifact[7:]
+	} else if len(artifact) > 8 && strings.EqualFold(artifact[:8], "https://") {
+		artifact = artifact[8:]
+	}
 
 	registry, path := splitRegistry(artifact)
 	if path == "" {

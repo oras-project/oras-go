@@ -38,9 +38,17 @@ type Resource struct {
 // optional oci://, http://, or https:// scheme, and may be narrowed to a
 // namespace or repository path. Tags and digests are not accepted.
 func ParseResource(resource string) (Resource, error) {
-	trimmed := strings.TrimPrefix(resource, "oci://")
-	trimmed = strings.TrimPrefix(trimmed, "http://")
-	trimmed = strings.TrimPrefix(trimmed, "https://")
+	// URI schemes are case-insensitive per RFC 3986 §3.1
+	// Strip only the scheme prefix, preserve the rest of the resource
+	if len(resource) > 6 && strings.EqualFold(resource[:6], "oci://") {
+		resource = resource[6:]
+	} else if len(resource) > 7 && strings.EqualFold(resource[:7], "http://") {
+		resource = resource[7:]
+	} else if len(resource) > 8 && strings.EqualFold(resource[:8], "https://") {
+		resource = resource[8:]
+	}
+
+	trimmed := resource
 	// A single trailing slash is tolerated; more than one is not a valid path.
 	trimmed = strings.TrimSuffix(trimmed, "/")
 	if strings.HasSuffix(trimmed, "/") {
