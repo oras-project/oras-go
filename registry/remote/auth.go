@@ -47,7 +47,7 @@ func Login(ctx context.Context, store credentials.Putter, reg *Registry, cred cr
 		Registry: reg.Reference.Registry,
 		Path:     reg.Reference.Repository,
 	}
-	serverAddress, err := serverAddressFromResource(resource)
+	serverAddress, err := ServerAddressFromResource(resource)
 	if err != nil {
 		return err
 	}
@@ -82,7 +82,7 @@ func Login(ctx context.Context, store credentials.Putter, reg *Registry, cred cr
 
 // Logout provides the logout functionality for the given registry resource.
 func Logout(ctx context.Context, store credentials.Deleter, resource properties.Resource) error {
-	serverAddress, err := serverAddressFromResource(resource)
+	serverAddress, err := ServerAddressFromResource(resource)
 	if err != nil {
 		return err
 	}
@@ -92,7 +92,14 @@ func Logout(ctx context.Context, store credentials.Deleter, resource properties.
 	return nil
 }
 
-func serverAddressFromResource(resource properties.Resource) (string, error) {
+// ServerAddressFromResource returns the credential store key for resource.
+//
+// An empty path is the registry key from [ServerAddressFromRegistry]. A
+// non-empty path is appended only when that key equals [properties.Resource.Host].
+// A registry mapped to a sentinel address, such as docker.io, does not support
+// path-scoped credentials and returns [errdef.ErrUnsupported]. An invalid
+// repository path returns [errdef.ErrInvalidReference].
+func ServerAddressFromResource(resource properties.Resource) (string, error) {
 	serverAddress := ServerAddressFromRegistry(resource.Registry)
 	if resource.Path == "" {
 		return serverAddress, nil

@@ -419,6 +419,57 @@ func TestLogout_InvalidResource(t *testing.T) {
 	}
 }
 
+func TestServerAddressFromResource(t *testing.T) {
+	tests := []struct {
+		name     string
+		resource properties.Resource
+		want     string
+		wantErr  error
+	}{
+		{
+			name:     "registry",
+			resource: properties.Resource{Registry: "example.com"},
+			want:     "example.com",
+		},
+		{
+			name:     "repository path",
+			resource: properties.Resource{Registry: "example.com", Path: "team/app"},
+			want:     "example.com/team/app",
+		},
+		{
+			name:     "docker.io",
+			resource: properties.Resource{Registry: "docker.io"},
+			want:     "https://index.docker.io/v1/",
+		},
+		{
+			name:     "docker.io path is rejected",
+			resource: properties.Resource{Registry: "docker.io", Path: "team"},
+			wantErr:  errdef.ErrUnsupported,
+		},
+		{
+			name:     "registry-1.docker.io path is rejected",
+			resource: properties.Resource{Registry: "registry-1.docker.io", Path: "team"},
+			wantErr:  errdef.ErrUnsupported,
+		},
+		{
+			name:     "invalid path is rejected",
+			resource: properties.Resource{Registry: "example.com", Path: "Team/App"},
+			wantErr:  errdef.ErrInvalidReference,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ServerAddressFromResource(tt.resource)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("ServerAddressFromResource() error = %v, want %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("ServerAddressFromResource() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func Test_mapHostname(t *testing.T) {
 	tests := []struct {
 		name string
