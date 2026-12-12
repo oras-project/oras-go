@@ -93,6 +93,8 @@ type Mirror struct {
 	// Insecure allows HTTP or unverified HTTPS for this mirror.
 	Insecure bool `toml:"insecure"`
 	// PullFromMirror controls when to use this mirror: "all", "digest-only", or "tag-only".
+	// If unset, "all" is used, or "digest-only" if MirrorByDigestOnly is set.
+	// Any other value is rejected.
 	PullFromMirror string `toml:"pull-from-mirror"`
 }
 
