@@ -93,10 +93,11 @@ type Reference struct {
 // The registry host is case-insensitive (DNS), so it is lower-cased during
 // parsing. Repository, tag and digest are preserved as written.
 func NewReference(artifact string) (Reference, error) {
-	// Strip URI schemes if present
-	artifact = strings.TrimPrefix(artifact, "oci://")
-	artifact = strings.TrimPrefix(artifact, "http://")
-	artifact = strings.TrimPrefix(artifact, "https://")
+	// Strip at most one URI scheme if present.
+	artifact, err := trimScheme(artifact)
+	if err != nil {
+		return Reference{}, err
+	}
 
 	registry, path := splitRegistry(artifact)
 	if path == "" {
@@ -153,10 +154,11 @@ func NewReference(artifact string) (Reference, error) {
 // A single "repository:tag@digest" is returned as one reference with both the tag and
 // the digest, and its tag is trimmed and validated like the tags in a list.
 func NewReferenceList(artifact string) ([]Reference, error) {
-	// Strip URI schemes if present
-	artifact = strings.TrimPrefix(artifact, "oci://")
-	artifact = strings.TrimPrefix(artifact, "http://")
-	artifact = strings.TrimPrefix(artifact, "https://")
+	// Strip at most one URI scheme if present.
+	artifact, err := trimScheme(artifact)
+	if err != nil {
+		return nil, err
+	}
 
 	registry, path := splitRegistry(artifact)
 	if path == "" {
@@ -223,6 +225,29 @@ func NewReferenceList(artifact string) ([]Reference, error) {
 	}
 
 	return refs, nil
+}
+
+// uriSchemes are the URI schemes stripped by NewReference, NewReferenceList
+// and ParseResource. Matching is case-sensitive; see NewReference.
+var uriSchemes = []string{"oci://", "http://", "https://"}
+
+// trimScheme strips at most one URI scheme from s. If another scheme follows
+// the first, the input is rejected instead of silently accepting chained
+// schemes such as "oci://https://localhost:5000/repo".
+func trimScheme(s string) (string, error) {
+	for _, scheme := range uriSchemes {
+		rest, ok := strings.CutPrefix(s, scheme)
+		if !ok {
+			continue
+		}
+		for _, next := range uriSchemes {
+			if strings.HasPrefix(rest, next) {
+				return "", fmt.Errorf("%w: multiple URL schemes are not supported", errdef.ErrInvalidReference)
+			}
+		}
+		return rest, nil
+	}
+	return s, nil
 }
 
 // splitRepository splits the path into repository, digest, and tag.

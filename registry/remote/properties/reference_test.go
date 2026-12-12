@@ -17,6 +17,7 @@ package properties
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/oras-project/oras-go/v3/errdef"
@@ -194,6 +195,35 @@ func TestNewReference_EmptyComponents(t *testing.T) {
 			}
 			if _, err := NewReferenceList(input); !errors.Is(err, errdef.ErrInvalidReference) {
 				t.Errorf("NewReferenceList(%q) error = %v, want ErrInvalidReference", input, err)
+			}
+		})
+	}
+}
+
+func TestMultipleURLSchemesRejected(t *testing.T) {
+	for _, input := range []string{
+		"http://https://localhost:5000/repo:tag",
+		"oci://http://https://localhost:5000/repo:tag",
+		"https://https://localhost:5000/repo:tag",
+		"oci://oci://ghcr.io/repo:tag",
+	} {
+		t.Run(input, func(t *testing.T) {
+			if _, err := NewReference(input); !errors.Is(err, errdef.ErrInvalidReference) || !strings.Contains(err.Error(), "multiple URL schemes") {
+				t.Errorf("NewReference(%q) error = %v, want ErrInvalidReference mentioning multiple URL schemes", input, err)
+			}
+			if _, err := NewReferenceList(input); !errors.Is(err, errdef.ErrInvalidReference) || !strings.Contains(err.Error(), "multiple URL schemes") {
+				t.Errorf("NewReferenceList(%q) error = %v, want ErrInvalidReference mentioning multiple URL schemes", input, err)
+			}
+		})
+	}
+	for _, input := range []string{
+		"http://https://localhost:5000",
+		"oci://http://https://localhost:5000",
+		"https://https://localhost:5000",
+	} {
+		t.Run(input, func(t *testing.T) {
+			if _, err := ParseResource(input); !errors.Is(err, errdef.ErrInvalidReference) || !strings.Contains(err.Error(), "multiple URL schemes") {
+				t.Errorf("ParseResource(%q) error = %v, want ErrInvalidReference mentioning multiple URL schemes", input, err)
 			}
 		})
 	}

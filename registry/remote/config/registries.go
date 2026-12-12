@@ -497,12 +497,16 @@ func extractHost(ref string) string {
 	return ref
 }
 
-// trimURIScheme strips the URI schemes accepted by [properties.NewReference]
-// so registries.conf rules match the same reference that parsing produces.
+// trimURIScheme strips at most one URI scheme, as accepted by
+// [properties.NewReference], so registries.conf rules match the same
+// reference that parsing produces. A second scheme is left in place, so a
+// reference with chained schemes does not match (parsing rejects it).
 func trimURIScheme(ref string) string {
-	ref = strings.TrimPrefix(ref, "oci://")
-	ref = strings.TrimPrefix(ref, "http://")
-	ref = strings.TrimPrefix(ref, "https://")
+	for _, scheme := range []string{"oci://", "http://", "https://"} {
+		if rest, ok := strings.CutPrefix(ref, scheme); ok {
+			return rest
+		}
+	}
 	return ref
 }
 

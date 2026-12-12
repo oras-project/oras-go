@@ -771,6 +771,24 @@ func TestMatchesPrefix(t *testing.T) {
 			prefix: "[FE80:AB::1]:5000",
 			want:   true,
 		},
+		{
+			name:   "single scheme stripped",
+			ref:    "https://docker.io/nginx",
+			prefix: "docker.io",
+			want:   true,
+		},
+		{
+			name:   "chained schemes do not match",
+			ref:    "oci://https://docker.io/nginx",
+			prefix: "docker.io",
+			want:   false,
+		},
+		{
+			name:   "repeated scheme does not match",
+			ref:    "https://https://docker.io/nginx",
+			prefix: "docker.io",
+			want:   false,
+		},
 	}
 
 	for _, tt := range tests {
