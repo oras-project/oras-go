@@ -161,7 +161,11 @@ func LoadSystemRegistriesConfig() (*RegistriesConfig, error) {
 	// 3. Load and merge user config.
 	if homeDir, err := configpaths.UserHomeDir(); err == nil {
 		userConfigPath := filepath.Join(homeDir, ".config", "containers", "registries.conf")
-		if cfg, err := LoadRegistriesConfig(userConfigPath); err == nil {
+		if _, err := os.Stat(userConfigPath); err == nil {
+			cfg, err := LoadRegistriesConfig(userConfigPath)
+			if err != nil {
+				return nil, err
+			}
 			if config == nil {
 				config = cfg
 			} else {
