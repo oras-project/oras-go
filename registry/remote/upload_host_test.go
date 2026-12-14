@@ -341,6 +341,35 @@ func TestRepository_Push_ChunkedUploadHostToken(t *testing.T) {
 	}
 }
 
+func TestBlobStore_UnsafePush_ChunkedUploadHostToken(t *testing.T) {
+	blob := []byte("hello") // 3 chunks
+	host := newUploadHost(t, "test", "pull", 0)
+	repo := newUploadHostRepository(t, host.server.URL+uploadHostSessionPath)
+	repo.MaxChunkSize = 2
+
+	// An unknown digest and size skip the existence check and take the
+	// chunked path.
+	expected := ocispec.Descriptor{MediaType: "application/octet-stream", Size: -1}
+	got, err := repo.blobs().UnsafePush(context.Background(), expected, bytes.NewReader(blob))
+	if err != nil {
+		t.Fatalf("UnsafePush() error = %v", err)
+	}
+	if want := digest.FromBytes(blob); got.Digest != want || got.Size != int64(len(blob)) {
+		t.Errorf("UnsafePush() = %+v, want digest %s and size %d", got, want, len(blob))
+	}
+	if !bytes.Equal(host.uploaded, blob) {
+		t.Errorf("uploaded = %q, want %q", host.uploaded, blob)
+	}
+	// The token from the status GET is sent with the first PATCH, so no
+	// chunk is sent twice.
+	if got := host.count(http.MethodPatch); got != 3 {
+		t.Errorf("PATCH count = %d, want 3 (requests %q)", got, host.requests)
+	}
+	if got := host.count(http.MethodPut); got != 1 {
+		t.Errorf("PUT count = %d, want 1 (requests %q)", got, host.requests)
+	}
+}
+
 // TestRepository_Push_ChunkedUploadHostTokenNotForwarded checks that the upload
 // host's token stays on the upload host when the session moves to a third host.
 func TestRepository_Push_ChunkedUploadHostTokenNotForwarded(t *testing.T) {
