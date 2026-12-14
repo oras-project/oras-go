@@ -152,6 +152,15 @@ func NewRegistryProperties(ref string, regConf *RegistriesConfig) (*properties.R
 			props.Mirrors = make([]properties.Mirror, len(origReg.Mirrors))
 			for i, m := range origReg.Mirrors {
 				pullFrom := m.PullFromMirror
+				// Rejected like token-flow: an unrecognized value would
+				// otherwise be treated as "all", so a typo in "digest-only"
+				// would silently let tag pulls go to the mirror.
+				switch pullFrom {
+				case "", "all", "digest-only", "tag-only":
+				default:
+					return nil, fmt.Errorf("invalid pull-from-mirror %q for mirror %q of registry %q: must be %q, %q or %q",
+						pullFrom, m.Location, origReg.Prefix, "all", "digest-only", "tag-only")
+				}
 				if pullFrom == "" && origReg.MirrorByDigestOnly {
 					pullFrom = "digest-only"
 				}

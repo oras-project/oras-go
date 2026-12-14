@@ -461,6 +461,33 @@ func TestNewRegistryProperties_MirrorPullFromMirrorValues(t *testing.T) {
 	}
 }
 
+func TestNewRegistryProperties_MirrorPullFromMirrorInvalid(t *testing.T) {
+	for _, value := range []string{"digest_only", "Digest-Only", "tags-only", "none"} {
+		t.Run(value, func(t *testing.T) {
+			config := &RegistriesConfig{
+				Registries: []Registry{
+					{
+						Prefix: "docker.io",
+						Mirrors: []Mirror{
+							{Location: "m1.example.com", PullFromMirror: value},
+						},
+					},
+				},
+				Aliases: map[string]string{},
+			}
+
+			_, err := NewRegistryProperties("docker.io/library/alpine:latest", config)
+			if err == nil {
+				t.Fatal("NewRegistryProperties() error = nil, want an error")
+			}
+			want := `invalid pull-from-mirror "` + value + `" for mirror "m1.example.com" of registry "docker.io": must be "all", "digest-only" or "tag-only"`
+			if err.Error() != want {
+				t.Errorf("error = %q, want %q", err, want)
+			}
+		})
+	}
+}
+
 func TestNewRegistryProperties_MirrorByDigestOnlyDefault(t *testing.T) {
 	config := &RegistriesConfig{
 		Registries: []Registry{
