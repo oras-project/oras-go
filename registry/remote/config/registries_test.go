@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/configpaths"
@@ -973,6 +974,49 @@ func TestLoadSystemRegistriesConfig_NotFound(t *testing.T) {
 	_, err := LoadSystemRegistriesConfig()
 	if err != ErrRegistriesConfigNotFound {
 		t.Errorf("LoadSystemRegistriesConfig() error = %v, want %v", err, ErrRegistriesConfigNotFound)
+	}
+}
+
+func TestLoadSystemRegistriesConfig_InvalidUserConfig(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// A valid system config, so that the user config is merged on top of it.
+	sysConfigPath := filepath.Join(tmpDir, "registries.conf")
+	sysConfig := `
+[[registry]]
+prefix = "docker.io"
+location = "registry-1.docker.io"
+`
+	if err := os.WriteFile(sysConfigPath, []byte(sysConfig), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	origSysPath := systemRegistriesConfPath
+	origSysDirPath := systemRegistriesConfDirPath
+	defer func() {
+		systemRegistriesConfPath = origSysPath
+		systemRegistriesConfDirPath = origSysDirPath
+	}()
+	systemRegistriesConfPath = sysConfigPath
+	systemRegistriesConfDirPath = filepath.Join(tmpDir, "nonexistent.d")
+
+	homeDir := filepath.Join(tmpDir, "home")
+	userConfigDir := filepath.Join(homeDir, ".config", "containers")
+	if err := os.MkdirAll(userConfigDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	userConfigPath := filepath.Join(userConfigDir, "registries.conf")
+	if err := os.WriteFile(userConfigPath, []byte("[[registry]\nprefix = \"docker.io\"\nblocked = true\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", homeDir)
+
+	_, err := LoadSystemRegistriesConfig()
+	if err == nil {
+		t.Fatal("LoadSystemRegistriesConfig() error = nil, want a parse error for the user registries.conf")
+	}
+	if !strings.Contains(err.Error(), userConfigPath) {
+		t.Errorf("LoadSystemRegistriesConfig() error = %v, want it to name %s", err, userConfigPath)
 	}
 }
 
