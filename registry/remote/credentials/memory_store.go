@@ -23,6 +23,15 @@ import (
 	"sync"
 )
 
+const (
+	// dockerHubHostname is the hostname of the Docker Hub auth key.
+	dockerHubHostname = "index.docker.io"
+	// dockerHubServerAddress is the server address under which the
+	// credentials of Docker Hub are stored and looked up.
+	// Reference: https://github.com/moby/moby/blob/v24.0.2/registry/config.go#L25-L48
+	dockerHubServerAddress = "https://index.docker.io/v1/"
+)
+
 // memoryStore is a store that keeps credentials in memory.
 type memoryStore struct {
 	store sync.Map
@@ -53,6 +62,12 @@ func NewMemoryStoreFromDockerConfig(c []byte) (Store, error) {
 			return nil, err
 		}
 		_, _ = s.store.LoadOrStore(hostname, cred)
+		// Credentials for Docker Hub are looked up by the sentinel server
+		// address, which normalizing to the hostname drops, so keep them
+		// under that key as well.
+		if hostname == dockerHubHostname {
+			_, _ = s.store.LoadOrStore(dockerHubServerAddress, cred)
+		}
 	}
 	return s, nil
 }
