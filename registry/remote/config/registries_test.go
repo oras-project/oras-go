@@ -838,6 +838,24 @@ func TestMatchesPrefix(t *testing.T) {
 			want:   true,
 		},
 		{
+			name:   "chained schemes do not match",
+			ref:    "http://https://docker.io/nginx",
+			prefix: "docker.io",
+			want:   false,
+		},
+		{
+			name:   "repeated scheme does not match",
+			ref:    "https://https://docker.io/nginx",
+			prefix: "docker.io",
+			want:   false,
+		},
+		{
+			name:   "chained schemes do not match a prefix of the second scheme",
+			ref:    "oci://https://docker.io/nginx",
+			prefix: "https://docker.io",
+			want:   false,
+		},
+		{
 			name:   "uppercase scheme with wrong registry - no match",
 			ref:    "OCI://quay.io/image",
 			prefix: "docker.io",
@@ -944,6 +962,22 @@ func TestReplacePrefix(t *testing.T) {
 			prefix:   "docker.io",
 			location: "registry-1.docker.io",
 			want:     "OCI://quay.io/coreos/etcd:v3.4.0",
+			wantOK:   false,
+		},
+		{
+			name:     "chained schemes are not rewritten",
+			ref:      "oci://https://docker.io/library/alpine:latest",
+			prefix:   "docker.io",
+			location: "registry-1.docker.io",
+			want:     "oci://https://docker.io/library/alpine:latest",
+			wantOK:   false,
+		},
+		{
+			name:     "chained schemes are not rewritten onto the second scheme",
+			ref:      "oci://https://docker.io/library/alpine:latest",
+			prefix:   "https://docker.io",
+			location: "mirror.example",
+			want:     "oci://https://docker.io/library/alpine:latest",
 			wantOK:   false,
 		},
 	}

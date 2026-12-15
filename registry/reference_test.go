@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/opencontainers/go-digest"
@@ -765,6 +766,27 @@ func TestParseReferenceWithSchemes(t *testing.T) {
 			}
 			if !tt.wantErr && !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("ParseReference() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseReferenceRejectsMultipleURLSchemes(t *testing.T) {
+	for _, input := range []string{
+		"http://https://localhost:5000/hello-world:v1",
+		"oci://http://https://localhost:5000/hello-world:v1",
+		"HTTPS://HTTPS://localhost:5000/hello-world",
+	} {
+		t.Run(input, func(t *testing.T) {
+			_, err := ParseReference(input)
+			if err == nil {
+				t.Fatal("ParseReference() error = nil, want multiple URL schemes")
+			}
+			if !errors.Is(err, errdef.ErrInvalidReference) {
+				t.Errorf("ParseReference() error = %v, want ErrInvalidReference", err)
+			}
+			if !strings.Contains(err.Error(), "multiple URL schemes are not supported") {
+				t.Errorf("ParseReference() error = %q, want it to name multiple URL schemes", err)
 			}
 		})
 	}

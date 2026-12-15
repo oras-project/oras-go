@@ -70,7 +70,8 @@ type Reference struct {
 //   - http://   (HTTP registry endpoints)
 //   - https://  (HTTPS registry endpoints)
 //
-// Schemes are case-insensitive and must be at the start of the string. Examples:
+// Schemes are case-insensitive and must be at the start of the string.
+// At most one scheme is stripped. A second scheme is rejected. Examples:
 //   - "oci://ghcr.io/repo:tag" → parses as "ghcr.io/repo:tag"
 //   - "https://registry.example.com/repo" → parses as "registry.example.com/repo"
 //
