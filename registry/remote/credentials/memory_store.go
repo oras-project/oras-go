@@ -46,13 +46,14 @@ func NewMemoryStoreFromDockerConfig(c []byte) (Store, error) {
 
 	s := &memoryStore{}
 	for addr, auth := range cfg.Auths {
-		// Normalize the auth key to hostname.
-		hostname := toHostname(addr)
 		cred, err := NewCredential(auth)
 		if err != nil {
 			return nil, err
 		}
-		_, _ = s.store.LoadOrStore(hostname, cred)
+		// Keep the exact key, like FileStore and docker/cli.
+		s.store.Store(addr, cred)
+		// Normalize the auth key to hostname.
+		_, _ = s.store.LoadOrStore(toHostname(addr), cred)
 	}
 	return s, nil
 }
