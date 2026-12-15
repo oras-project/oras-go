@@ -222,12 +222,12 @@ func TestMemoryStore_Get_dockerHubConfigOtherKeys(t *testing.T) {
 				if err != nil {
 					t.Fatalf("NewMemoryStoreFromDockerConfig() error = %v", err)
 				}
-				got, err := store.Get(ctx, dockerHubServerAddress)
+				got, err := store.Get(ctx, "https://index.docker.io/v1/")
 				if err != nil {
 					t.Fatalf("MemoryStore.Get() error = %v", err)
 				}
 				if !reflect.DeepEqual(got, tt.want) {
-					t.Fatalf("MemoryStore.Get(%q) = %v, want %v", dockerHubServerAddress, got, tt.want)
+					t.Fatalf("MemoryStore.Get() = %v, want %v", got, tt.want)
 				}
 			}
 		})
