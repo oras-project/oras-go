@@ -24,6 +24,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/configpaths"
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/scheme"
 )
 
 // RegistriesConfig represents a registries.conf configuration file.
@@ -445,7 +446,12 @@ func (rc *RegistriesConfig) FindRegistry(ref string) *Registry {
 // The host part is compared case-insensitively on both sides, since the
 // prefix comes from user-authored TOML and the reference from the caller.
 func matchesPrefix(ref, prefix string) bool {
-	ref = trimURIScheme(ref)
+	trimmed, err := trimURIScheme(ref)
+	// A chained scheme is invalid, so it must not match a registry rule.
+	if err != nil {
+		return false
+	}
+	ref = trimmed
 	ref, prefix = lowerHost(ref), lowerHost(prefix)
 
 	// Handle wildcard prefix
@@ -503,17 +509,10 @@ func extractHost(ref string) string {
 
 // trimURIScheme strips the URI schemes accepted by [properties.NewReference]
 // so registries.conf rules match the same reference that parsing produces.
-// Schemes are case-insensitive per RFC 3986 §3.1
-func trimURIScheme(ref string) string {
-	// Strip only the scheme prefix, preserve the rest of the reference
-	if len(ref) > 6 && strings.EqualFold(ref[:6], "oci://") {
-		ref = ref[6:]
-	} else if len(ref) > 7 && strings.EqualFold(ref[:7], "http://") {
-		ref = ref[7:]
-	} else if len(ref) > 8 && strings.EqualFold(ref[:8], "https://") {
-		ref = ref[8:]
-	}
-	return ref
+// Schemes are case-insensitive. At most one is removed; a second scheme is
+// an invalid reference.
+func trimURIScheme(ref string) (string, error) {
+	return scheme.Trim(ref)
 }
 
 // lowerHost lower-cases the host part of a reference or prefix, leaving the
@@ -585,7 +584,11 @@ func replacePrefix(ref, prefix, location string) (string, bool) {
 	if location == "" || strings.HasPrefix(prefix, "*.") {
 		return ref, false
 	}
-	if lref, lprefix := lowerHost(trimURIScheme(ref)), lowerHost(prefix); strings.HasPrefix(lref, lprefix) {
+	trimmed, err := trimURIScheme(ref)
+	if err != nil {
+		return ref, false
+	}
+	if lref, lprefix := lowerHost(trimmed), lowerHost(prefix); strings.HasPrefix(lref, lprefix) {
 		return location + lref[len(lprefix):], true
 	}
 	return ref, false

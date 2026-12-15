@@ -43,11 +43,16 @@ func (rc *RegistriesConfig) RegistryProperties(ref string) (*properties.Registry
 // NewRegistryProperties creates a [properties.Registry] from a reference
 // string with optional [RegistriesConfig] for transport settings.
 // If regConf is nil, only reference parsing is performed.
+// A reference with more than one URL scheme is rejected.
 func NewRegistryProperties(ref string, regConf *RegistriesConfig) (*properties.Registry, error) {
 	var origReg *Registry
 	var sourceRef, matchedRef string
 	if regConf != nil {
-		ref = trimURIScheme(ref)
+		trimmed, err := trimURIScheme(ref)
+		if err != nil {
+			return nil, err
+		}
+		ref = trimmed
 
 		// Step 1: Resolve aliases. A tag or digest is not part of a short
 		// name's alias; it is kept and appended to the resolved reference.

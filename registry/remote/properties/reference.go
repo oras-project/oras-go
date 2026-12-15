@@ -23,6 +23,7 @@ import (
 
 	"github.com/opencontainers/go-digest"
 	"github.com/oras-project/oras-go/v3/errdef"
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/scheme"
 )
 
 // regular expressions for components.
@@ -75,7 +76,9 @@ type Reference struct {
 //   - http://   (HTTP registry endpoints)
 //   - https://  (HTTPS registry endpoints)
 //
-// Schemes are case-insensitive and must be at the start of the string. Examples:
+// Schemes are case-insensitive and must be at the start of the string.
+// At most one scheme is stripped. A second scheme is rejected with
+// [errdef.ErrInvalidReference]. Examples:
 //   - "oci://ghcr.io/repo:tag" → parses as "ghcr.io/repo:tag"
 //   - "https://registry.example.com/repo" → parses as "registry.example.com/repo"
 //
@@ -93,15 +96,9 @@ type Reference struct {
 // The registry host is case-insensitive (DNS), so it is lower-cased during
 // parsing. Repository, tag and digest are preserved as written.
 func NewReference(artifact string) (Reference, error) {
-	// Strip URI schemes if present
-	// Schemes are case-insensitive per RFC 3986 §3.1
-	// Strip only the scheme prefix, preserve the rest of the reference
-	if len(artifact) > 6 && strings.EqualFold(artifact[:6], "oci://") {
-		artifact = artifact[6:]
-	} else if len(artifact) > 7 && strings.EqualFold(artifact[:7], "http://") {
-		artifact = artifact[7:]
-	} else if len(artifact) > 8 && strings.EqualFold(artifact[:8], "https://") {
-		artifact = artifact[8:]
+	artifact, err := scheme.Trim(artifact)
+	if err != nil {
+		return Reference{}, err
 	}
 
 	registry, path := splitRegistry(artifact)
@@ -158,16 +155,12 @@ func NewReference(artifact string) (Reference, error) {
 // so a tag list followed by a digest, such as "repository:tag1,tag2@digest", is rejected.
 // A single "repository:tag@digest" is returned as one reference with both the tag and
 // the digest, and its tag is trimmed and validated like the tags in a list.
+// A leading oci://, http://, or https:// scheme is stripped the same way as
+// [NewReference].
 func NewReferenceList(artifact string) ([]Reference, error) {
-	// Strip URI schemes if present
-	// Schemes are case-insensitive per RFC 3986 §3.1
-	// Strip only the scheme prefix, preserve the rest of the reference
-	if len(artifact) > 6 && strings.EqualFold(artifact[:6], "oci://") {
-		artifact = artifact[6:]
-	} else if len(artifact) > 7 && strings.EqualFold(artifact[:7], "http://") {
-		artifact = artifact[7:]
-	} else if len(artifact) > 8 && strings.EqualFold(artifact[:8], "https://") {
-		artifact = artifact[8:]
+	artifact, err := scheme.Trim(artifact)
+	if err != nil {
+		return nil, err
 	}
 
 	registry, path := splitRegistry(artifact)
