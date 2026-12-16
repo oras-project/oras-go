@@ -26,7 +26,7 @@ For each branch, [`scripts/release-pr.sh`](scripts/release-pr.sh):
 - **Opens an issue instead** if any commit is a breaking change (`!:` or a
   `BREAKING CHANGE:` footer), because a major release is the owners' decision.
 - **Opens the PR** from `chore/release-vX.Y.Z` with an empty, Verified commit
-  by `oras-project-release-bot[bot]`, titled `release: vX.Y.Z` and labelled
+  by `oras-project-release-bot[bot]`, titled `release: ORAS Go vX.Y.Z` and labelled
   `release`. The body is draft notes grouped by conventional-commit prefix,
   with Dependabot updates on one line. A comment on the PR lists the commits
   that decided the version.
@@ -94,7 +94,7 @@ Merge the PR. The [release workflow](.github/workflows/release.yml)
 automatically:
 
 1. Finds the release PR that was merged as the pushed commit and extracts the
-   version from its title (`release: v3.0.0` → `v3.0.0`)
+   version from its title (`release: ORAS Go v3.0.0` → `v3.0.0`)
 2. Creates and pushes the annotated git tag as `oras-project-release-bot[bot]`
 3. Publishes the GitHub Release with the PR body as release notes
 
@@ -136,7 +136,7 @@ all prior work on the branch.
 
 ### 2. Open a pull request
 
-Open a PR titled `release: v3.0.0` targeting the `main` branch and add the
+Open a PR titled `release: ORAS Go v3.0.0` targeting the `main` branch and add the
 `release` label **before merging** - the release workflow runs on the push to
 `main` and looks up the merged PR's labels at that moment.
 
@@ -176,7 +176,7 @@ above.
 
 Tags containing `-alpha`, `-beta`, or `-rc` (e.g., `v3.0.0-rc.1`) are
 automatically marked as pre-release on GitHub. Use the corresponding PR title,
-for example `release: v3.0.0-rc.1`.
+for example `release: ORAS Go v3.0.0-rc.1`.
 
 ## Testing the workflow locally
 

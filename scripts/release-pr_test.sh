@@ -178,9 +178,9 @@ assert_not_contains "$out" "version="
 new_repo openpr v3
 tag v3.0.0
 commit "fix: one (#51)"
-FAKE_OPEN_PRS="#99 release: v3.0.1" run main --dry-run
+FAKE_OPEN_PRS="#99 release: ORAS Go v3.0.1" run main --dry-run
 assert_contains "$out" "skip=true"
-assert_contains "$out" "a release PR is already open against main: #99 release: v3.0.1"
+assert_contains "$out" "a release PR is already open against main: #99 release: ORAS Go v3.0.1"
 
 # A "!" subject or BREAKING CHANGE footer means an issue, not a PR.
 new_repo bang v3
@@ -271,7 +271,7 @@ assert_contains "$log" "\"sha\": \"$head\""
 assert_contains "$log" "\"expectedHeadOid\": \"$head\""
 assert_contains "$log" '"headline": "chore: prepare release v3.1.0"'
 assert_contains "$log" 'Signed-off-by: oras-project-release-bot[bot] <362079208+oras-project-release-bot[bot]@users.noreply.github.com>'
-assert_contains "$log" '"title": "release: v3.1.0"'
+assert_contains "$log" '"title": "release: ORAS Go v3.1.0"'
 assert_contains "$log" '"base": "main"'
 assert_contains "$log" "repos/test/repo/issues/42/labels -f labels\\[\\]=release"
 assert_contains "$log" "repos/test/repo/issues/42/comments"
@@ -296,7 +296,7 @@ head=$(git rev-parse HEAD)
 FAKE_REF_SHA=abc FAKE_TIP_SUBJECT="chore: prepare release v3.0.1" FAKE_TIP_PARENTS=$head run main
 log=$(cat "$GH_LOG")
 assert_not_contains "$log" "graphql"
-assert_contains "$log" '"title": "release: v3.0.1"'
+assert_contains "$log" '"title": "release: ORAS Go v3.0.1"'
 
 # Anything else on that branch fails the run.
 new_repo stale v3
