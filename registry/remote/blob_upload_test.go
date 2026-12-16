@@ -565,6 +565,10 @@ func TestRepository_ResumeBlobUpload_LocationValidation(t *testing.T) {
 		{"wrong repo behind double slash", "https://registry.example//v2/other/blobs/uploads/session"},
 		{"wrong repo behind dot segment", "https://registry.example/./v2/other/blobs/uploads/session"},
 		{"root path on same host", "https://registry.example/"},
+		{"wrong repo with singular upload path", "https://registry.example/v2/other/blobs/upload/session"},
+		{"unknown blobs endpoint", "https://registry.example/v2/test/blobs/uploadx/session"},
+		{"empty session id with singular upload path", "https://registry.example/v2/test/blobs/upload/"},
+		{"foreign host empty session id", "https://uploads.example/v2/test/blobs/upload/"},
 		{"empty session id", "https://registry.example/v2/test/blobs/uploads/"},
 		{"foreign host root path", "https://uploads.example/"},
 		{"foreign host /v2 non-upload path", "https://uploads.example/v2/test/manifests/latest"},
@@ -1322,5 +1326,130 @@ func TestBlobUpload_ChunkSize(t *testing.T) {
 	}
 	if err := up.Commit(ctx, ocispec.Descriptor{Digest: digest.FromBytes(blob), Size: int64(len(blob))}); err != nil {
 		t.Fatalf("Commit() error = %v", err)
+	}
+}
+
+func TestRepository_ResumeBlobUpload_SingularUploadPath(t *testing.T) {
+	// GHCR issues session URLs under "/blobs/upload/".
+	ctx := context.Background()
+	blob := []byte("hello world!")
+	for _, foreign := range []bool{false, true} {
+		t.Run(fmt.Sprintf("foreign host %v", foreign), func(t *testing.T) {
+			reg := &resumableTestRegistry{t: t, sessionPath: "/v2/test/blobs/upload/session"}
+			srv := httptest.NewServer(reg.handler())
+			defer srv.Close()
+			up, err := newChunkedTestRepo(t, srv, 4).NewBlobUpload(ctx)
+			if err != nil {
+				t.Fatalf("NewBlobUpload() error = %v", err)
+			}
+			if err := up.Upload(ctx, bytes.NewReader(blob[:8])); err != nil {
+				t.Fatalf("Upload() error = %v", err)
+			}
+
+			repo := newChunkedTestRepo(t, srv, 4)
+			if foreign {
+				other := httptest.NewServer(http.NotFoundHandler())
+				defer other.Close()
+				repo = newChunkedTestRepo(t, other, 4)
+			}
+			resumed, err := repo.ResumeBlobUpload(ctx, up.Location())
+			if err != nil {
+				t.Fatalf("ResumeBlobUpload() error = %v", err)
+			}
+			if err := resumed.UploadFrom(ctx, bytes.NewReader(blob)); err != nil {
+				t.Fatalf("UploadFrom() error = %v", err)
+			}
+			if err := resumed.Commit(ctx, ocispec.Descriptor{Digest: digest.FromBytes(blob), Size: int64(len(blob))}); err != nil {
+				t.Fatalf("Commit() error = %v", err)
+			}
+			if !bytes.Equal(reg.uploaded, blob) {
+				t.Errorf("uploaded = %q, want %q", reg.uploaded, blob)
+			}
+		})
+	}
+}
+
+func TestRepository_BlobUpload_RefreshedTokenKeepsPush(t *testing.T) {
+	// The token expires after the session is opened, and the registry's
+	// challenge names only pull. The refreshed token must still allow push.
+	ctx := context.Background()
+	blob := []byte("abc")
+	ops := map[string]func(*BlobUpload) error{
+		"Upload":     func(up *BlobUpload) error { return up.Upload(ctx, bytes.NewReader(blob)) },
+		"UploadFrom": func(up *BlobUpload) error { return up.UploadFrom(ctx, bytes.NewReader(blob)) },
+		"Commit": func(up *BlobUpload) error {
+			return up.Commit(ctx, ocispec.Descriptor{Digest: digest.FromBytes(nil)})
+		},
+		"Cancel": func(up *BlobUpload) error { return up.Cancel(ctx) },
+	}
+	for name, op := range ops {
+		for _, foreign := range []bool{false, true} {
+			for _, sessionPath := range []string{"/v2/test/blobs/uploads/session", "/v2/test/blobs/upload/session"} {
+				t.Run(fmt.Sprintf("%s foreign=%v %s", name, foreign, sessionPath), func(t *testing.T) {
+					var mu sync.Mutex
+					issued, expired := 0, 0
+					tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						mu.Lock()
+						defer mu.Unlock()
+						issued++
+						access := "pull"
+						if slices.Contains(r.URL.Query()["scope"], "repository:test:pull,push") {
+							access = "push"
+						}
+						if _, err := fmt.Fprintf(w, `{"access_token":"%s-%d"}`, access, issued); err != nil {
+							t.Errorf("token write failed: %v", err)
+						}
+					}))
+					defer tokenSrv.Close()
+
+					reg := &resumableTestRegistry{t: t, sessionPath: sessionPath}
+					next := reg.handler()
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						var access string
+						var n int
+						_, _ = fmt.Sscanf(strings.Replace(r.Header.Get("Authorization"), "-", " ", 1), "Bearer %s %d", &access, &n)
+						mu.Lock()
+						valid := n > expired
+						mu.Unlock()
+						switch {
+						case !valid:
+							w.Header().Set("Www-Authenticate", fmt.Sprintf("Bearer realm=%q,service=%q,scope=%q", tokenSrv.URL, "reg", "repository:test:pull"))
+							w.WriteHeader(http.StatusUnauthorized)
+						case access != "push" && r.Method != http.MethodGet:
+							w.WriteHeader(http.StatusForbidden)
+						default:
+							next(w, r)
+						}
+					}))
+					defer srv.Close()
+
+					repo := newChunkedTestRepo(t, srv, 4)
+					if foreign {
+						front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							w.Header().Set("Location", srv.URL+sessionPath)
+							w.WriteHeader(http.StatusAccepted)
+						}))
+						defer front.Close()
+						repo = newChunkedTestRepo(t, front, 4)
+					}
+					up, err := repo.NewBlobUpload(ctx)
+					if err != nil {
+						t.Fatalf("NewBlobUpload() error = %v", err)
+					}
+					mu.Lock()
+					before := issued
+					expired = issued
+					mu.Unlock()
+					if err := op(up); err != nil {
+						t.Errorf("%s() after token expiry error = %v", name, err)
+					}
+					mu.Lock()
+					defer mu.Unlock()
+					if issued == before {
+						t.Error("token was not refreshed")
+					}
+				})
+			}
+		}
 	}
 }

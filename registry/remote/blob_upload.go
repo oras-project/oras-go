@@ -272,7 +272,7 @@ func (u *BlobUpload) Upload(ctx context.Context, content io.Reader) error {
 	if content == nil {
 		return errors.New("chunked blob upload: nil reader")
 	}
-	return u.store.uploadChunks(ctx, u.up, content, false)
+	return u.store.uploadChunks(u.withPushScope(ctx), u.up, content, false)
 }
 
 // UploadFrom resumes or continues a chunked upload from a full blob source
@@ -315,7 +315,7 @@ func (u *BlobUpload) UploadFrom(ctx context.Context, content io.ReadSeeker) erro
 		}
 	}
 
-	return u.store.uploadChunks(ctx, u.up, content, false)
+	return u.store.uploadChunks(u.withPushScope(ctx), u.up, content, false)
 }
 
 // Commit finalizes the upload session with a PUT carrying expected.Digest and
@@ -360,7 +360,7 @@ func (u *BlobUpload) Commit(ctx context.Context, expected ocispec.Descriptor) er
 		}
 	}
 
-	return u.store.closeUploadSession(ctx, u.up, expected.Digest, false)
+	return u.store.closeUploadSession(u.withPushScope(ctx), u.up, expected.Digest, false)
 }
 
 // Cancel sends a DELETE request to release the upload session on the registry.
@@ -375,6 +375,7 @@ func (u *BlobUpload) Cancel(ctx context.Context) error {
 	if loc == nil {
 		return errors.New("chunked blob upload: missing session location")
 	}
+	ctx = u.withPushScope(ctx)
 	target := loc.String()
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, target, http.NoBody)
 	if err != nil {
@@ -398,6 +399,16 @@ func (u *BlobUpload) Cancel(ctx context.Context) error {
 	default:
 		return fmt.Errorf("chunked blob upload: unexpected DELETE status %d: %w", resp.StatusCode, errutil.ParseErrorResponse(resp))
 	}
+}
+
+// withPushScope hints the scope the session needs. A challenge may name only
+// pull, so without the hint a token fetched mid-session could not push.
+func (u *BlobUpload) withPushScope(ctx context.Context) context.Context {
+	ctx = auth.AppendRepositoryScope(ctx, u.store.repo.reference(), auth.ActionPull, auth.ActionPush)
+	if loc := u.up.currentLocation(); !sameUploadHost(loc, u.up.origin) {
+		ctx = appendUploadHostScope(ctx, loc)
+	}
+	return ctx
 }
 
 func (u *BlobUpload) ensureActive() error {
@@ -485,18 +496,17 @@ func validateResumeLocation(location string, r *Repository) (locURL, originURL *
 	if sameHost {
 		// The session URL is opaque and some registries issue one outside the
 		// distribution API, so only paths under /v2/ are held to this repository.
-		expectedPrefix := "/v2/" + repoRef.Repository + "/blobs/uploads/"
 		if !strings.HasPrefix(path.Clean(locURL.Path)+"/", "/v2/") {
 			return locURL, originURL, sameHost, nil
 		}
-		if !strings.HasPrefix(locURL.Path, expectedPrefix) || len(locURL.Path) == len(expectedPrefix) {
-			return nil, nil, false, fmt.Errorf("resumable blob upload: path %q does not match repository upload endpoint %q", locURL.Path, expectedPrefix)
+		session, ok := strings.CutPrefix(locURL.Path, "/v2/"+repoRef.Repository+"/blobs/")
+		kind, id, _ := strings.Cut(session, "/")
+		if !ok || id == "" || (kind != "uploads" && kind != "upload") {
+			return nil, nil, false, fmt.Errorf("resumable blob upload: path %q is not a blob upload session of repository %q", locURL.Path, repoRef.Repository)
 		}
 	} else {
 		if strings.Contains(locURL.Path, "/v2/") {
-			_, afterV2, _ := strings.Cut(locURL.Path, "/v2/")
-			i := strings.LastIndex(afterV2, "/blobs/uploads/")
-			if i <= 0 || i+len("/blobs/uploads/") >= len(afterV2) {
+			if _, id, ok := cutUploadPath(locURL.Path); !ok || id == "" {
 				return nil, nil, false, fmt.Errorf("resumable blob upload: path %q is not an OCI blob upload session", locURL.Path)
 			}
 		}
@@ -523,14 +533,32 @@ func hasDotDotSegment(p string) bool {
 	return false
 }
 
-func appendUploadHostScope(ctx context.Context, location *url.URL) context.Context {
-	if _, path, ok := strings.Cut(location.Path, "/v2/"); ok {
-		if i := strings.LastIndex(path, "/blobs/uploads/"); i > 0 {
-			scope := auth.ScopeRepository(path[:i], auth.ActionPull, auth.ActionPush)
-			return auth.AppendScopesForResource(ctx, properties.Resource{Registry: location.Host}, scope)
+// cutUploadPath splits an upload session path into its repository and session
+// ID. The path may sit under a proxy's path prefix. Besides the "/blobs/uploads/"
+// of the distribution spec it accepts "/blobs/upload/", which GHCR issues.
+func cutUploadPath(p string) (repository, id string, ok bool) {
+	_, p, ok = strings.Cut(p, "/v2/")
+	if !ok {
+		return "", "", false
+	}
+	for _, sep := range []string{"/blobs/uploads/", "/blobs/upload/"} {
+		if i := strings.LastIndex(p, sep); i > 0 {
+			return p[:i], p[i+len(sep):], true
 		}
 	}
-	return ctx
+	return "", "", false
+}
+
+// appendUploadHostScope hints the pull and push scope for an upload session on
+// another host than the registry. The hint is for the whole upload host, so it
+// applies whatever repository the auth client reads from the path.
+func appendUploadHostScope(ctx context.Context, location *url.URL) context.Context {
+	repository, _, ok := cutUploadPath(location.Path)
+	if !ok {
+		return ctx
+	}
+	scope := auth.ScopeRepository(repository, auth.ActionPull, auth.ActionPush)
+	return auth.AppendScopesForResource(ctx, properties.Resource{Registry: location.Host}, scope)
 }
 
 func cloneURL(u *url.URL) *url.URL {
