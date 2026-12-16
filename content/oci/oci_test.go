@@ -2513,6 +2513,70 @@ func TestStore_DeleteWithAutoGCAfterRetag(t *testing.T) {
 	}
 }
 
+// A referrer of the deleted manifest that is also left dangling by another
+// deleted referrer is queued twice. Delete with AutoGC must delete it once and
+// not fail with ErrNotFound on the second attempt.
+func TestStore_DeleteWithAutoGCReferrerQueuedTwice(t *testing.T) {
+	var blobs [][]byte
+	var descs []ocispec.Descriptor
+	appendBlob := func(mediaType string, blob []byte) {
+		blobs = append(blobs, blob)
+		descs = append(descs, ocispec.Descriptor{
+			MediaType: mediaType,
+			Digest:    digest.FromBytes(blob),
+			Size:      int64(len(blob)),
+		})
+	}
+	appendJSON := func(mediaType string, v any) {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		appendBlob(mediaType, b)
+	}
+
+	appendBlob(ocispec.MediaTypeImageConfig, []byte("config")) // Blob 0
+	appendBlob(ocispec.MediaTypeImageLayer, []byte("foo"))     // Blob 1
+	appendBlob(ocispec.MediaTypeImageLayer, []byte("bar"))     // Blob 2
+	appendJSON(ocispec.MediaTypeImageManifest, ocispec.Manifest{
+		Config: descs[0],
+		Layers: []ocispec.Descriptor{descs[1]},
+	}) // Blob 3: the subject
+	appendJSON(ocispec.MediaTypeImageManifest, ocispec.Manifest{
+		Config:  descs[0],
+		Subject: &descs[3],
+		Layers:  []ocispec.Descriptor{descs[2]},
+	}) // Blob 4: a referrer of blob 3
+	appendJSON(ocispec.MediaTypeImageIndex, ocispec.Index{
+		Subject:   &descs[3],
+		Manifests: []ocispec.Descriptor{descs[4]},
+	}) // Blob 5: a referrer of blob 3 that holds blob 4
+
+	// The referrers of blob 3 are listed in map order, so repeat to cover the
+	// order in which blob 5 is deleted before blob 4.
+	for range 20 {
+		ctx := t.Context()
+		s, err := New(t.TempDir())
+		if err != nil {
+			t.Fatal("New() error =", err)
+		}
+		for i := range blobs {
+			if err := s.Push(ctx, descs[i], bytes.NewReader(blobs[i])); err != nil {
+				t.Fatalf("failed to push test content: %d: %v", i, err)
+			}
+		}
+
+		if err := s.Delete(ctx, descs[3]); err != nil {
+			t.Fatalf("Store.Delete() error = %v", err)
+		}
+		for i, node := range descs {
+			if exists, _ := s.Exists(ctx, node); exists {
+				t.Errorf("blob %d should not exist in store", i)
+			}
+		}
+	}
+}
+
 func TestStore_DeleteWithMismatchedMediaType(t *testing.T) {
 	s, err := New(t.TempDir())
 	if err != nil {
