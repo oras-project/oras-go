@@ -306,9 +306,16 @@ func (s *Store) Delete(ctx context.Context, target ocispec.Descriptor) error {
 	defer s.sync.Unlock()
 
 	deleteQueue := []ocispec.Descriptor{target}
+	deleted := set.New[digest.Digest]()
 	for len(deleteQueue) > 0 {
 		head := deleteQueue[0]
 		deleteQueue = deleteQueue[1:]
+		// A node can be queued twice, for example a referrer of a deleted
+		// manifest that is also left dangling by another deleted node.
+		if deleted.Contains(head.Digest) {
+			continue
+		}
+		deleted.Add(head.Digest)
 
 		// get referrers if applicable
 		if s.AutoGC && descriptor.IsManifest(head) {
