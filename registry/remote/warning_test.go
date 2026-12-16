@@ -51,6 +51,36 @@ func Test_parseWarningHeader(t *testing.T) {
 			},
 		},
 		{
+			name:   "Warning with quoted-pairs",
+			header: `299 - "Use \"v2\" at C:\\oras\/bin"`,
+			want: WarningValue{
+				Code:  299,
+				Agent: "-",
+				Text:  `Use "v2" at C:\oras/bin`,
+			},
+		},
+		{
+			name:   "Warning with a backslash-escaped letter",
+			header: `299 - "see \n\x41"`,
+			want: WarningValue{
+				Code:  299,
+				Agent: "-",
+				Text:  "see nx41",
+			},
+		},
+		{
+			name:    "Unescaped quote in warning text",
+			header:  `299 - "This is "a" warning."`,
+			want:    WarningValue{},
+			wantErr: errUnexpectedWarningFormat,
+		},
+		{
+			name:    "Escaped closing quote",
+			header:  `299 - "This is a warning.\"`,
+			want:    WarningValue{},
+			wantErr: errUnexpectedWarningFormat,
+		},
+		{
 			name:    "Multiple spaces in warning",
 			header:  `299  -   "This is a warning."`,
 			want:    WarningValue{},
