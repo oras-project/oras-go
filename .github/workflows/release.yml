@@ -68,7 +68,7 @@ jobs:
 
           number=$(jq -r .number <<<"$pr")
           title=$(jq -r .title <<<"$pr")
-          if [[ ! "$title" =~ ^release:[[:space:]]+ORAS Go[[:space:]]+(v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.[0-9]+)?)[[:space:]]*$ ]]; then
+          if [[ ! "$title" =~ ^release:[[:space:]]+ORAS[[:space:]]+Go[[:space:]]+(v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.[0-9]+)?)[[:space:]]*$ ]]; then
             echo "Error: PR #${number} is labelled 'release' but its title is not 'release: ORAS Go vX.Y.Z'"
             echo "Title was: $title"
             exit 1
