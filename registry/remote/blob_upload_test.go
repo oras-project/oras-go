@@ -562,6 +562,9 @@ func TestRepository_ResumeBlobUpload_LocationValidation(t *testing.T) {
 		{"encoded path traversal", "https://registry.example/v2/test/blobs/uploads/%2e%2e/other"},
 		{"wrong repo on same host", "https://registry.example/v2/other/blobs/uploads/session"},
 		{"manifest endpoint on same host", "https://registry.example/v2/test/manifests/latest"},
+		{"wrong repo behind double slash", "https://registry.example//v2/other/blobs/uploads/session"},
+		{"wrong repo behind dot segment", "https://registry.example/./v2/other/blobs/uploads/session"},
+		{"root path on same host", "https://registry.example/"},
 		{"empty session id", "https://registry.example/v2/test/blobs/uploads/"},
 		{"foreign host root path", "https://uploads.example/"},
 		{"foreign host /v2 non-upload path", "https://uploads.example/v2/test/manifests/latest"},
@@ -1068,6 +1071,9 @@ func TestRepository_BlobUpload_PolicyAndValidation(t *testing.T) {
 }
 
 func TestParseResumeOffset(t *testing.T) {
+	if got := parseResumeOffset("0-9223372036854775807"); got != 0 {
+		t.Errorf("parseResumeOffset(max int64) = %d, want 0", got)
+	}
 	tests := []struct {
 		header string
 		want   int64
@@ -1232,5 +1238,89 @@ func TestRepository_BlobUpload_ResyncAfterFailedPATCH(t *testing.T) {
 				t.Errorf("uploaded = %q, want %q", reg.uploaded, blob)
 			}
 		})
+	}
+}
+
+func TestRepository_ResumeBlobUpload_OpaqueSameHostLocation(t *testing.T) {
+	// A registry may issue session URLs outside /v2/ on its own host. The
+	// Location of such a session must be accepted when resuming it.
+	ctx := context.Background()
+	reg := &resumableTestRegistry{t: t, sessionPath: "/artifacts-uploads/namespaces/p/uploads/session"}
+	srv := httptest.NewServer(reg.handler())
+	defer srv.Close()
+
+	blob := []byte("hello world!")
+	repo := newChunkedTestRepo(t, srv, 4)
+	up, err := repo.NewBlobUpload(ctx)
+	if err != nil {
+		t.Fatalf("NewBlobUpload() error = %v", err)
+	}
+	if err := up.Upload(ctx, bytes.NewReader(blob[:8])); err != nil {
+		t.Fatalf("Upload() error = %v", err)
+	}
+	resumed, err := repo.ResumeBlobUpload(ctx, up.Location())
+	if err != nil {
+		t.Fatalf("ResumeBlobUpload() error = %v", err)
+	}
+	if err := resumed.UploadFrom(ctx, bytes.NewReader(blob)); err != nil {
+		t.Fatalf("UploadFrom() error = %v", err)
+	}
+	if err := resumed.Commit(ctx, ocispec.Descriptor{Digest: digest.FromBytes(blob), Size: int64(len(blob))}); err != nil {
+		t.Fatalf("Commit() error = %v", err)
+	}
+	if !bytes.Equal(reg.uploaded, blob) {
+		t.Errorf("uploaded = %q, want %q", reg.uploaded, blob)
+	}
+}
+
+func TestRepository_ResumeBlobUpload_InvalidLocationNotInError(t *testing.T) {
+	repo, err := NewRepository("registry.example/test")
+	if err != nil {
+		t.Fatalf("NewRepository() error = %v", err)
+	}
+	for _, loc := range []string{
+		"/v2/test/blobs/uploads/session?_state=secret",
+		"https://registry.example/%zz?_state=secret",
+		"https://uploads.example/?_state=secret",
+	} {
+		_, err := repo.ResumeBlobUpload(context.Background(), loc)
+		if err == nil {
+			t.Errorf("ResumeBlobUpload(%q) error = nil, want rejection", loc)
+		} else if strings.Contains(err.Error(), "secret") {
+			t.Errorf("ResumeBlobUpload(%q) error exposes session state: %v", loc, err)
+		}
+	}
+}
+
+func TestBlobUpload_ChunkSize(t *testing.T) {
+	var nilUp *BlobUpload
+	if got := nilUp.ChunkSize(); got != 0 {
+		t.Errorf("nil ChunkSize() = %d, want 0", got)
+	}
+
+	ctx := context.Background()
+	reg := &resumableTestRegistry{t: t, minChunkLength: 8}
+	srv := httptest.NewServer(reg.handler())
+	defer srv.Close()
+	up, err := newChunkedTestRepo(t, srv, 4).NewBlobUpload(ctx)
+	if err != nil {
+		t.Fatalf("NewBlobUpload() error = %v", err)
+	}
+	if got := up.ChunkSize(); got != 8 {
+		t.Fatalf("ChunkSize() = %d, want the advertised minimum 8", got)
+	}
+
+	// Parts sized by ChunkSize leave only the last chunk short.
+	blob := []byte("0123456789abcdefghij")
+	for part := range slices.Chunk(blob, int(up.ChunkSize())) {
+		if err := up.Upload(ctx, bytes.NewReader(part)); err != nil {
+			t.Fatalf("Upload() error = %v", err)
+		}
+	}
+	if got, want := reg.rangeList(), []string{"0-7", "8-15", "16-19"}; !slices.Equal(got, want) {
+		t.Errorf("Content-Range sequence = %v, want %v", got, want)
+	}
+	if err := up.Commit(ctx, ocispec.Descriptor{Digest: digest.FromBytes(blob), Size: int64(len(blob))}); err != nil {
+		t.Fatalf("Commit() error = %v", err)
 	}
 }

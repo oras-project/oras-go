@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -76,6 +77,9 @@ type chunkedUpload struct {
 	// committed is set once the closing PUT returns 201 Created. The session no
 	// longer exists on the registry after that, whatever the response headers say.
 	committed bool
+	// buf is the chunk buffer kept between uploadChunks calls. It is dropped
+	// when a call fails, as the transport may still be reading from it.
+	buf []byte
 }
 
 func (up *chunkedUpload) currentLocation() *url.URL {
@@ -228,7 +232,11 @@ func (s *blobStore) uploadChunks(ctx context.Context, up *chunkedUpload, content
 		}
 		s.resyncUpload(ctx, up, loc, sent)
 	}
-	buf := make([]byte, up.chunk)
+	buf := up.buf
+	up.buf = nil
+	if buf == nil {
+		buf = make([]byte, up.chunk)
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			cancelAt(up.location)
@@ -237,6 +245,7 @@ func (s *blobStore) uploadChunks(ctx context.Context, up *chunkedUpload, content
 		n, readErr := io.ReadFull(content, buf)
 		if readErr == io.EOF {
 			// Clean end of stream on a chunk boundary.
+			up.buf = buf
 			return nil
 		}
 		if readErr != nil && readErr != io.ErrUnexpectedEOF {
@@ -244,6 +253,7 @@ func (s *blobStore) uploadChunks(ctx context.Context, up *chunkedUpload, content
 			return fmt.Errorf("chunked blob push: failed to read content after %d bytes: %w", up.offset, readErr)
 		}
 		if n == 0 {
+			up.buf = buf
 			return nil
 		}
 
@@ -533,7 +543,7 @@ func parseResumeOffset(v string) int64 {
 		return 0
 	}
 	end, err := strconv.ParseInt(strings.TrimSpace(v[dash+1:]), 10, 64)
-	if err != nil || end <= 0 {
+	if err != nil || end <= 0 || end == math.MaxInt64 {
 		return 0
 	}
 	return end + 1

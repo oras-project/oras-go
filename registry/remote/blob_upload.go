@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 
 	"github.com/opencontainers/go-digest"
@@ -53,7 +54,9 @@ var supportedUploadAlgorithms = []digest.Algorithm{
 // Callers may persist [BlobUpload.Location] across errors or process restarts
 // and reopen the session with [Repository.ResumeBlobUpload]. Because upload
 // URLs can carry signed registry state (such as "_state"), callers should treat
-// saved locations as secrets.
+// saved locations as secrets. Errors returned by the methods of BlobUpload and
+// by [Repository.ResumeBlobUpload] can contain the upload URL, so treat them the
+// same way when logging.
 //
 // Upload failures preserve the session rather than cancelling it so callers can
 // inspect [BlobUpload.Location] and [BlobUpload.Offset] or resume later. Call
@@ -232,8 +235,23 @@ func (u *BlobUpload) Offset() int64 {
 	return u.up.currentOffset()
 }
 
+// ChunkSize returns the maximum number of bytes sent in one request: the
+// configured [Repository.MaxChunkSize] or its default, raised to the minimum
+// the registry advertised when the session was opened.
+func (u *BlobUpload) ChunkSize() int64 {
+	if u == nil || u.up == nil {
+		return 0
+	}
+	return u.up.chunk
+}
+
 // Upload streams bytes from content to the upload session starting at the
 // current [BlobUpload.Offset].
+//
+// Upload may be called repeatedly to send a blob in parts. Each call sends all
+// of content, so its last chunk may be shorter than [BlobUpload.ChunkSize].
+// Registries can reject a short chunk that is not the last one of the blob, so
+// the length of every part but the last should be a multiple of ChunkSize.
 //
 // Callers resuming an interrupted upload from a non-zero offset with Upload
 // must position content at [BlobUpload.Offset]; for random-access sources,
@@ -310,6 +328,10 @@ func (u *BlobUpload) UploadFrom(ctx context.Context, content io.ReadSeeker) erro
 // Once the registry answers the PUT with 201 Created the session is finished,
 // even if Commit then returns an error because the reported
 // Docker-Content-Digest does not match; the session cannot be used again.
+//
+// If the response to the PUT is lost, the registry may have stored the blob and
+// a retried Commit fails because the session no longer exists. Callers can check
+// for the blob with the Exists method of [Repository.Blobs].
 func (u *BlobUpload) Commit(ctx context.Context, expected ocispec.Descriptor) error {
 	if err := u.ensureActive(); err != nil {
 		return err
@@ -421,10 +443,15 @@ func validateResumeLocation(location string, r *Repository) (locURL, originURL *
 	}
 	locURL, err = url.Parse(location)
 	if err != nil {
+		// url.Error repeats the location, which may hold a secret.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
 		return nil, nil, false, fmt.Errorf("resumable blob upload: invalid location: %w", err)
 	}
 	if !locURL.IsAbs() || locURL.Host == "" {
-		return nil, nil, false, fmt.Errorf("resumable blob upload: location %q must be an absolute URL", location)
+		return nil, nil, false, errors.New("resumable blob upload: location must be an absolute URL")
 	}
 	if locURL.User != nil {
 		return nil, nil, false, errors.New("resumable blob upload: location must not contain userinfo")
@@ -452,15 +479,20 @@ func validateResumeLocation(location string, r *Repository) (locURL, originURL *
 	}
 	sameHost = sameUploadHost(locURL, originURL)
 
+	if locURL.Path == "" || locURL.Path == "/" {
+		return nil, nil, false, fmt.Errorf("resumable blob upload: location on host %q is missing the upload path", locURL.Host)
+	}
 	if sameHost {
+		// The session URL is opaque and some registries issue one outside the
+		// distribution API, so only paths under /v2/ are held to this repository.
 		expectedPrefix := "/v2/" + repoRef.Repository + "/blobs/uploads/"
+		if !strings.HasPrefix(path.Clean(locURL.Path)+"/", "/v2/") {
+			return locURL, originURL, sameHost, nil
+		}
 		if !strings.HasPrefix(locURL.Path, expectedPrefix) || len(locURL.Path) == len(expectedPrefix) {
 			return nil, nil, false, fmt.Errorf("resumable blob upload: path %q does not match repository upload endpoint %q", locURL.Path, expectedPrefix)
 		}
 	} else {
-		if locURL.Path == "" || locURL.Path == "/" {
-			return nil, nil, false, fmt.Errorf("resumable blob upload: location %q missing upload path", location)
-		}
 		if strings.Contains(locURL.Path, "/v2/") {
 			_, afterV2, _ := strings.Cut(locURL.Path, "/v2/")
 			i := strings.LastIndex(afterV2, "/blobs/uploads/")
