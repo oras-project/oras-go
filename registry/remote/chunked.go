@@ -73,6 +73,9 @@ type chunkedUpload struct {
 	// to that host, so the registry's credential is never reused there.
 	uploadAuth string
 	uploadHost *url.URL
+	// committed is set once the closing PUT returns 201 Created. The session no
+	// longer exists on the registry after that, whatever the response headers say.
+	committed bool
 }
 
 func (up *chunkedUpload) currentLocation() *url.URL {
@@ -207,12 +210,23 @@ func (s *blobStore) openUploadSession(ctx context.Context, chunkSize int64) (*ch
 // uploadChunks streams content in PATCH requests of up.chunk bytes, updating
 // the byte offset, push location, and hashWriter only as each chunk is
 // accepted by the registry. When cancelOnError is true, failures issue a
-// best-effort DELETE to release the upload session.
+// best-effort DELETE to release the upload session. Otherwise the session is
+// kept, and a failed PATCH is followed by a best-effort status request that
+// brings up in line with what the registry stored.
 func (s *blobStore) uploadChunks(ctx context.Context, up *chunkedUpload, content io.Reader, cancelOnError bool) error {
 	cancelAt := func(loc *url.URL) {
 		if cancelOnError {
 			s.cancelUpload(ctx, loc)
 		}
+	}
+	// abandon handles a failure after a PATCH carrying sent was issued, when the
+	// registry may have stored some or all of sent.
+	abandon := func(loc *url.URL, sent []byte) {
+		if cancelOnError {
+			s.cancelUpload(ctx, loc)
+			return
+		}
+		s.resyncUpload(ctx, up, loc, sent)
 	}
 	buf := make([]byte, up.chunk)
 	for {
@@ -251,22 +265,23 @@ func (s *blobStore) uploadChunks(ctx context.Context, up *chunkedUpload, content
 			retry.ContentLength = int64(n)
 			return retry, nil
 		})
+		start := up.offset
 		if err != nil {
-			cancelAt(up.location)
-			return fmt.Errorf("chunked blob push: PATCH failed after %d bytes: %w", up.offset, err)
+			abandon(up.location, buf[:n])
+			return fmt.Errorf("chunked blob push: PATCH failed after %d bytes: %w", start, err)
 		}
 		if resp.StatusCode != http.StatusAccepted {
 			respErr := errutil.ParseErrorResponse(resp)
 			resp.Body.Close()
-			cancelAt(up.location)
-			return fmt.Errorf("chunked blob push: unexpected PATCH status %d after %d bytes: %w", resp.StatusCode, up.offset, respErr)
+			abandon(up.location, buf[:n])
+			return fmt.Errorf("chunked blob push: unexpected PATCH status %d after %d bytes: %w", resp.StatusCode, start, respErr)
 		}
 		next, err := resolveUploadLocation(resp, req)
 		rangeHeader := resp.Header.Get("Range")
 		resp.Body.Close()
 		if err != nil {
-			cancelAt(up.location)
-			return fmt.Errorf("chunked blob push: invalid PATCH location after %d bytes: %w", up.offset, err)
+			abandon(up.location, buf[:n])
+			return fmt.Errorf("chunked blob push: invalid PATCH location after %d bytes: %w", start, err)
 		}
 		// The registry echoes the total range it has stored so far as
 		// "Range: 0-<end>" (some registries emit the HTTP "bytes=0-<end>"
@@ -276,13 +291,55 @@ func (s *blobStore) uploadChunks(ctx context.Context, up *chunkedUpload, content
 		// naming both offsets. An absent or unparsable header is tolerated,
 		// leaving behavior as it was before this check.
 		if end, ok := parseRangeEnd(rangeHeader); ok {
-			if want := up.offset + int64(n) - 1; end != want {
-				cancelAt(next)
-				return fmt.Errorf("chunked blob push: registry stored up to byte %d, expected %d after %d bytes", end, want, up.offset)
+			if want := start + int64(n) - 1; end != want {
+				abandon(next, buf[:n])
+				return fmt.Errorf("chunked blob push: registry stored up to byte %d, expected %d after %d bytes", end, want, start)
 			}
 		}
 		up.advance(next, buf[:n])
 	}
+}
+
+// resyncUpload asks the registry how much of the session at location it has
+// stored, after a PATCH carrying sent failed or its response was lost, and
+// advances up past the part of sent that was accepted.
+//
+// It is best effort: up is left unchanged if the request fails or if the
+// reported offset is outside the range sent could have reached, which includes
+// an absent or ambiguous "0-0" Range on a session that already holds data.
+//
+// Reference: https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#resuming-a-failed-upload
+func (s *blobStore) resyncUpload(ctx context.Context, up *chunkedUpload, location *url.URL, sent []byte) {
+	// Detach from ctx: cancellation or deadline expiry is a common reason for
+	// the PATCH response to be lost.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	newRequest := func() (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, location.String(), nil)
+	}
+	req, err := newRequest()
+	if err != nil {
+		return
+	}
+	resp, err := s.sendChunkRequest(up, req, newRequest)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		return
+	}
+	accepted := parseResumeOffset(resp.Header.Get("Range")) - up.offset
+	if accepted < 0 || accepted > int64(len(sent)) {
+		return
+	}
+	next := location
+	if resp.Header.Get("Location") != "" {
+		if next, err = resolveUploadLocation(resp, req); err != nil {
+			return
+		}
+	}
+	up.advance(next, sent[:accepted])
 }
 
 // sendChunkRequest sends req, reusing the session Authorization header cached
@@ -394,6 +451,7 @@ func (s *blobStore) closeUploadSession(ctx context.Context, up *chunkedUpload, f
 	}
 	// The blob is committed once the PUT returns 201; the session is gone, so a
 	// digest mismatch here needs no cancellation.
+	up.committed = true
 	return verifyPushContentDigest(resp, finalDigest, nil)
 }
 

@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/opencontainers/go-digest"
@@ -203,6 +204,7 @@ func TestRepository_ResumeBlobUpload_Acceptance(t *testing.T) {
 	reg := &resumableTestRegistry{
 		t:                    t,
 		failPATCHAfterChunks: 2, // first 4 bytes succeed, 2nd PATCH returns 503
+		getLocationOverride:  "/v2/test/blobs/uploads/session?seq=1",
 	}
 	srv := httptest.NewServer(reg.handler())
 	defer srv.Close()
@@ -266,6 +268,7 @@ func TestRepository_ResumeBlobUpload_Acceptance(t *testing.T) {
 		http.MethodPost,
 		http.MethodPatch, // chunk 1 (0-3)
 		http.MethodPatch, // failed chunk 2
+		http.MethodGet,   // resync after the failed PATCH
 		http.MethodGet,   // ResumeBlobUpload status check (no second POST)
 		http.MethodPatch, // chunk 2 (4-7)
 		http.MethodPatch, // chunk 3 (8-11)
@@ -1084,5 +1087,150 @@ func TestParseResumeOffset(t *testing.T) {
 		if got := parseResumeOffset(tt.header); got != tt.want {
 			t.Errorf("parseResumeOffset(%q) = %d, want %d", tt.header, got, tt.want)
 		}
+	}
+}
+
+func TestRepository_BlobUpload_CommitDigestHeaderMismatch(t *testing.T) {
+	ctx := context.Background()
+	blob := []byte("hello")
+	reg := &resumableTestRegistry{
+		t:                 t,
+		putDigestOverride: digest.FromString("other").String(),
+	}
+	srv := httptest.NewServer(reg.handler())
+	defer srv.Close()
+
+	up, err := newChunkedTestRepo(t, srv, 4).NewBlobUpload(ctx)
+	if err != nil {
+		t.Fatalf("NewBlobUpload() error = %v", err)
+	}
+	if err := up.Upload(ctx, bytes.NewReader(blob)); err != nil {
+		t.Fatalf("Upload() error = %v", err)
+	}
+	desc := ocispec.Descriptor{Digest: digest.FromBytes(blob), Size: int64(len(blob))}
+	if err := up.Commit(ctx, desc); err == nil || errors.Is(err, errBlobUploadCommitted) {
+		t.Fatalf("Commit() error = %v, want digest header mismatch", err)
+	}
+
+	// The 201 ended the session, so nothing more may be sent to it.
+	before := len(reg.methodList())
+	if err := up.Commit(ctx, desc); !errors.Is(err, errBlobUploadCommitted) {
+		t.Errorf("second Commit() error = %v, want %v", err, errBlobUploadCommitted)
+	}
+	if err := up.Upload(ctx, bytes.NewReader(blob)); !errors.Is(err, errBlobUploadCommitted) {
+		t.Errorf("Upload() error = %v, want %v", err, errBlobUploadCommitted)
+	}
+	if err := up.Cancel(ctx); !errors.Is(err, errBlobUploadCommitted) {
+		t.Errorf("Cancel() error = %v, want %v", err, errBlobUploadCommitted)
+	}
+	if got := len(reg.methodList()); got != before {
+		t.Errorf("requests after commit = %d, want 0", got-before)
+	}
+}
+
+func TestRepository_BlobUpload_ResyncAfterFailedPATCH(t *testing.T) {
+	const sessionPath = "/v2/test/blobs/uploads/session"
+	blob := []byte("hello world!") // 3 chunks of 4 bytes; the second PATCH fails
+	desc := ocispec.Descriptor{Digest: digest.FromBytes(blob), Size: int64(len(blob))}
+
+	dropConn := func(http.ResponseWriter) { panic(http.ErrAbortHandler) }
+	tests := []struct {
+		name       string
+		stored     int                       // bytes of the failing chunk the registry keeps
+		respond    func(http.ResponseWriter) // response to the failing PATCH
+		cancelCtx  bool                      // cancel the upload's context during the PATCH
+		getStatus  int                       // status GET override
+		getRange   string                    // status GET Range override
+		getLoc     string                    // status GET Location override
+		wantOffset int64
+		wantQuery  string
+	}{
+		{name: "response lost, chunk stored", stored: 4, respond: dropConn, wantOffset: 8, wantQuery: "seq=2"},
+		{name: "response lost, chunk partly stored", stored: 2, respond: dropConn, wantOffset: 6, wantQuery: "seq=2"},
+		{name: "response lost, chunk not stored", stored: 0, respond: dropConn, wantOffset: 4, wantQuery: "seq=2"},
+		{name: "context canceled, chunk stored", stored: 4, respond: dropConn, cancelCtx: true, wantOffset: 8, wantQuery: "seq=2"},
+		{name: "gateway error, chunk stored", stored: 4, respond: func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusBadGateway)
+		}, wantOffset: 8, wantQuery: "seq=2"},
+		{name: "accepted without Location", stored: 4, respond: func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusAccepted)
+		}, wantOffset: 8, wantQuery: "seq=2"},
+		{name: "accepted with short Range", stored: 2, respond: func(w http.ResponseWriter) {
+			w.Header().Set("Location", sessionPath+"?seq=2")
+			w.Header().Set("Range", "0-5")
+			w.WriteHeader(http.StatusAccepted)
+		}, wantOffset: 6, wantQuery: "seq=2"},
+		{name: "status request fails", stored: 4, respond: dropConn, getStatus: http.StatusInternalServerError, wantOffset: 4, wantQuery: "seq=1"},
+		{name: "ambiguous status Range", stored: 4, respond: dropConn, getRange: "0-0", wantOffset: 4, wantQuery: "seq=1"},
+		{name: "status Range beyond sent bytes", stored: 4, respond: dropConn, getRange: "0-99", wantOffset: 4, wantQuery: "seq=1"},
+		{name: "invalid status Location", stored: 4, respond: dropConn, getLoc: "http://%zz", wantOffset: 4, wantQuery: "seq=1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			reg := &resumableTestRegistry{
+				t:                   t,
+				getStatusOverride:   tt.getStatus,
+				getRangeHeader:      tt.getRange,
+				getLocationOverride: sessionPath + "?seq=2",
+			}
+			if tt.getLoc != "" {
+				reg.getLocationOverride = tt.getLoc
+			}
+			next := reg.handler()
+			var patches atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPatch || patches.Add(1) != 2 {
+					next.ServeHTTP(w, r)
+					return
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("failed to read PATCH body: %v", err)
+				}
+				reg.mu.Lock()
+				reg.uploaded = append(reg.uploaded, body[:tt.stored]...)
+				reg.mu.Unlock()
+				if tt.cancelCtx {
+					cancel()
+				}
+				tt.respond(w)
+			}))
+			defer srv.Close()
+
+			up, err := newChunkedTestRepo(t, srv, 4).NewBlobUpload(ctx)
+			if err != nil {
+				t.Fatalf("NewBlobUpload() error = %v", err)
+			}
+			src := bytes.NewReader(blob)
+			if err := up.UploadFrom(ctx, src); err == nil {
+				t.Fatal("UploadFrom() error = nil, want PATCH failure")
+			}
+			if got := up.Offset(); got != tt.wantOffset {
+				t.Errorf("Offset() = %d, want %d", got, tt.wantOffset)
+			}
+			if want := srv.URL + sessionPath + "?" + tt.wantQuery; up.Location() != want {
+				t.Errorf("Location() = %q, want %q", up.Location(), want)
+			}
+			if slices.Contains(reg.methodList(), http.MethodDelete) {
+				t.Error("failed upload cancelled the session")
+			}
+			if tt.wantQuery == "seq=1" {
+				return // not resynced; the state is the last confirmed one
+			}
+
+			// Retrying on the same session neither resends nor skips bytes, and
+			// the local digest covers the bytes confirmed by the resync.
+			if err := up.UploadFrom(context.Background(), src); err != nil {
+				t.Fatalf("retry UploadFrom() error = %v", err)
+			}
+			if err := up.Commit(context.Background(), desc); err != nil {
+				t.Fatalf("Commit() error = %v", err)
+			}
+			if !bytes.Equal(reg.uploaded, blob) {
+				t.Errorf("uploaded = %q, want %q", reg.uploaded, blob)
+			}
+		})
 	}
 }

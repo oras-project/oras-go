@@ -68,7 +68,6 @@ type BlobUpload struct {
 	digesters    map[digest.Algorithm]digest.Digester
 	hashedWriter io.Writer
 	hashValid    bool
-	committed    bool
 	cancelled    bool
 }
 
@@ -242,7 +241,12 @@ func (u *BlobUpload) Offset() int64 {
 // for local digest verification at [BlobUpload.Commit].
 //
 // On error, the session is preserved on the registry so callers may retry or
-// reopen it from [BlobUpload.Location].
+// reopen it from [BlobUpload.Location]. If a PATCH fails, Upload queries the
+// registry, even when ctx is done, and advances [BlobUpload.Offset] past any
+// bytes that were stored although the response was lost. Callers must therefore
+// reposition content at [BlobUpload.Offset] before retrying. If that query also
+// fails, Location and Offset keep their last confirmed values; use
+// [Repository.ResumeBlobUpload] to query the registry again.
 func (u *BlobUpload) Upload(ctx context.Context, content io.Reader) error {
 	if err := u.ensureActive(); err != nil {
 		return err
@@ -302,6 +306,10 @@ func (u *BlobUpload) UploadFrom(ctx context.Context, content io.ReadSeeker) erro
 // When all bytes from offset 0 were observed via [BlobUpload.Upload] or
 // [BlobUpload.UploadFrom], Commit verifies expected.Digest locally before
 // sending the PUT. Failures do not cancel the upload session.
+//
+// Once the registry answers the PUT with 201 Created the session is finished,
+// even if Commit then returns an error because the reported
+// Docker-Content-Digest does not match; the session cannot be used again.
 func (u *BlobUpload) Commit(ctx context.Context, expected ocispec.Descriptor) error {
 	if err := u.ensureActive(); err != nil {
 		return err
@@ -330,11 +338,7 @@ func (u *BlobUpload) Commit(ctx context.Context, expected ocispec.Descriptor) er
 		}
 	}
 
-	if err := u.store.closeUploadSession(ctx, u.up, expected.Digest, false); err != nil {
-		return err
-	}
-	u.committed = true
-	return nil
+	return u.store.closeUploadSession(ctx, u.up, expected.Digest, false)
 }
 
 // Cancel sends a DELETE request to release the upload session on the registry.
@@ -378,7 +382,7 @@ func (u *BlobUpload) ensureActive() error {
 	if u == nil || u.store == nil || u.up == nil {
 		return errBlobUploadNil
 	}
-	if u.committed {
+	if u.up.committed {
 		return errBlobUploadCommitted
 	}
 	if u.cancelled {
