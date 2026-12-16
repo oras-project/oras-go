@@ -29,7 +29,7 @@ all prior work on the branch.
 
 ### 2. Open a pull request
 
-Open a PR titled `release: v2.7.0` targeting the `v2` branch and add the
+Open a PR titled `release: ORAS Go v2.7.0` targeting the `v2` branch and add the
 `release` label **before merging** - the release workflow runs on the push to
 `v2` and looks up the merged PR's labels at that moment.
 
@@ -71,7 +71,7 @@ Merge the PR. The [release workflow](.github/workflows/release.yml)
 automatically:
 
 1. Finds the release PR that was merged as the pushed commit and extracts the
-   version from its title (`release: v2.7.0` → `v2.7.0`)
+   version from its title (`release: ORAS Go v2.7.0` → `v2.7.0`)
 2. Creates and pushes the annotated git tag as `oras-project-release-bot[bot]`
 3. Publishes the GitHub Release with the PR body as release notes
 
@@ -89,7 +89,7 @@ never present in the job that runs GoReleaser.
 
 Tags containing `-alpha`, `-beta`, or `-rc` (e.g., `v2.7.0-rc.1`) are
 automatically marked as pre-release on GitHub. Use the corresponding PR title,
-for example `release: v2.7.0-rc.1`.
+for example `release: ORAS Go v2.7.0-rc.1`.
 
 ## Testing the workflow locally
 
