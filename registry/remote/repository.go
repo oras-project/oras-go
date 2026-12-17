@@ -1426,15 +1426,8 @@ func resolveUploadLocation(resp *http.Response, req *http.Request) (*url.URL, er
 // Reference: https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#pushing-a-blob-in-chunks
 func (s *blobStore) uploadHostAuthorization(ctx context.Context, location *url.URL) string {
 	// The status request may only be challenged for pull, so ask for the
-	// push the upload needs too. The hint is for the whole upload host, so it
-	// applies whatever repository the auth client reads from the path, which
-	// may also sit under a proxy's path prefix.
-	if _, path, ok := strings.Cut(location.Path, "/v2/"); ok {
-		if i := strings.LastIndex(path, "/blobs/uploads/"); i > 0 {
-			scope := auth.ScopeRepository(path[:i], auth.ActionPull, auth.ActionPush)
-			ctx = auth.AppendScopesForResource(ctx, properties.Resource{Registry: location.Host}, scope)
-		}
-	}
+	// push the upload needs too.
+	ctx = appendUploadHostScope(ctx, location)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, location.String(), nil)
 	if err != nil {
 		return ""
