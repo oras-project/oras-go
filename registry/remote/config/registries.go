@@ -24,6 +24,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/configpaths"
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/scheme"
 )
 
 // RegistriesConfig represents a registries.conf configuration file.
@@ -161,7 +162,11 @@ func LoadSystemRegistriesConfig() (*RegistriesConfig, error) {
 	// 3. Load and merge user config.
 	if homeDir, err := configpaths.UserHomeDir(); err == nil {
 		userConfigPath := filepath.Join(homeDir, ".config", "containers", "registries.conf")
-		if cfg, err := LoadRegistriesConfig(userConfigPath); err == nil {
+		if _, err := os.Stat(userConfigPath); err == nil {
+			cfg, err := LoadRegistriesConfig(userConfigPath)
+			if err != nil {
+				return nil, err
+			}
 			if config == nil {
 				config = cfg
 			} else {
@@ -441,7 +446,12 @@ func (rc *RegistriesConfig) FindRegistry(ref string) *Registry {
 // The host part is compared case-insensitively on both sides, since the
 // prefix comes from user-authored TOML and the reference from the caller.
 func matchesPrefix(ref, prefix string) bool {
-	ref = trimURIScheme(ref)
+	trimmed, err := trimURIScheme(ref)
+	// A chained scheme is invalid, so it must not match a registry rule.
+	if err != nil {
+		return false
+	}
+	ref = trimmed
 	ref, prefix = lowerHost(ref), lowerHost(prefix)
 
 	// Handle wildcard prefix
@@ -499,11 +509,10 @@ func extractHost(ref string) string {
 
 // trimURIScheme strips the URI schemes accepted by [properties.NewReference]
 // so registries.conf rules match the same reference that parsing produces.
-func trimURIScheme(ref string) string {
-	ref = strings.TrimPrefix(ref, "oci://")
-	ref = strings.TrimPrefix(ref, "http://")
-	ref = strings.TrimPrefix(ref, "https://")
-	return ref
+// Schemes are case-insensitive. At most one is removed; a second scheme is
+// an invalid reference.
+func trimURIScheme(ref string) (string, error) {
+	return scheme.Trim(ref)
 }
 
 // lowerHost lower-cases the host part of a reference or prefix, leaving the
@@ -575,7 +584,11 @@ func replacePrefix(ref, prefix, location string) (string, bool) {
 	if location == "" || strings.HasPrefix(prefix, "*.") {
 		return ref, false
 	}
-	if lref, lprefix := lowerHost(trimURIScheme(ref)), lowerHost(prefix); strings.HasPrefix(lref, lprefix) {
+	trimmed, err := trimURIScheme(ref)
+	if err != nil {
+		return ref, false
+	}
+	if lref, lprefix := lowerHost(trimmed), lowerHost(prefix); strings.HasPrefix(lref, lprefix) {
 		return location + lref[len(lprefix):], true
 	}
 	return ref, false

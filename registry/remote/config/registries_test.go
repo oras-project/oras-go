@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/configpaths"
@@ -612,6 +613,41 @@ func TestRegistriesConfig_RewriteReference(t *testing.T) {
 			want: "mirror.example.com/team/app@sha256:abc123",
 		},
 		{
+			name: "rewrite with uppercase OCI scheme",
+			ref:  "OCI://docker.io/library/alpine:latest",
+			want: "library-mirror.example.com/alpine:latest",
+		},
+		{
+			name: "rewrite with uppercase HTTP scheme",
+			ref:  "HTTP://docker.io/library/alpine:Latest",
+			want: "library-mirror.example.com/alpine:Latest",
+		},
+		{
+			name: "rewrite with uppercase HTTPS scheme",
+			ref:  "HTTPS://example.com/team/app@sha256:abc123",
+			want: "mirror.example.com/team/app@sha256:abc123",
+		},
+		{
+			name: "rewrite with mixed-case OCI scheme",
+			ref:  "OcI://docker.io/library/alpine:latest",
+			want: "library-mirror.example.com/alpine:latest",
+		},
+		{
+			name: "rewrite with mixed-case HTTP scheme",
+			ref:  "HtTp://docker.io/library/alpine:Latest",
+			want: "library-mirror.example.com/alpine:Latest",
+		},
+		{
+			name: "rewrite with mixed-case HTTPS scheme",
+			ref:  "HtTpS://example.com/team/app@sha256:abc123",
+			want: "mirror.example.com/team/app@sha256:abc123",
+		},
+		{
+			name: "no location with uppercase scheme - unchanged",
+			ref:  "OCI://quay.io/coreos/etcd:v3.4.0",
+			want: "OCI://quay.io/coreos/etcd:v3.4.0",
+		},
+		{
 			name: "no location with oci scheme - unchanged",
 			ref:  "oci://quay.io/coreos/etcd:v3.4.0",
 			want: "oci://quay.io/coreos/etcd:v3.4.0",
@@ -760,6 +796,78 @@ func TestMatchesPrefix(t *testing.T) {
 			want:   false,
 		},
 		{
+			name:   "uppercase OCI scheme",
+			ref:    "OCI://docker.io/nginx",
+			prefix: "docker.io",
+			want:   true,
+		},
+		{
+			name:   "uppercase HTTP scheme",
+			ref:    "HTTP://docker.io/nginx",
+			prefix: "docker.io",
+			want:   true,
+		},
+		{
+			name:   "uppercase HTTPS scheme",
+			ref:    "HTTPS://docker.io/nginx",
+			prefix: "docker.io",
+			want:   true,
+		},
+		{
+			name:   "mixed-case OCI scheme",
+			ref:    "OcI://docker.io/nginx",
+			prefix: "docker.io",
+			want:   true,
+		},
+		{
+			name:   "mixed-case HTTP scheme",
+			ref:    "HtTp://docker.io/nginx",
+			prefix: "docker.io",
+			want:   true,
+		},
+		{
+			name:   "mixed-case HTTPS scheme",
+			ref:    "HtTpS://docker.io/nginx",
+			prefix: "docker.io",
+			want:   true,
+		},
+		{
+			name:   "lowercase oci scheme",
+			ref:    "oci://docker.io/nginx",
+			prefix: "docker.io",
+			want:   true,
+		},
+		{
+			name:   "chained schemes do not match",
+			ref:    "http://https://docker.io/nginx",
+			prefix: "docker.io",
+			want:   false,
+		},
+		{
+			name:   "repeated scheme does not match",
+			ref:    "https://https://docker.io/nginx",
+			prefix: "docker.io",
+			want:   false,
+		},
+		{
+			name:   "chained schemes do not match a prefix of the second scheme",
+			ref:    "oci://https://docker.io/nginx",
+			prefix: "https://docker.io",
+			want:   false,
+		},
+		{
+			name:   "uppercase scheme with wrong registry - no match",
+			ref:    "OCI://quay.io/image",
+			prefix: "docker.io",
+			want:   false,
+		},
+		{
+			name:   "uppercase scheme with wildcard prefix",
+			ref:    "HTTPS://sub.example.com/image",
+			prefix: "*.example.com",
+			want:   true,
+		},
+		{
 			name:   "ipv6 ref mixed-case",
 			ref:    "[FE80:AB::1]:5000/repo",
 			prefix: "[fe80:ab::1]:5000",
@@ -778,6 +886,110 @@ func TestMatchesPrefix(t *testing.T) {
 			got := matchesPrefix(tt.ref, tt.prefix)
 			if got != tt.want {
 				t.Errorf("matchesPrefix(%q, %q) = %v, want %v", tt.ref, tt.prefix, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestReplacePrefix(t *testing.T) {
+	tests := []struct {
+		name     string
+		ref      string
+		prefix   string
+		location string
+		want     string
+		wantOK   bool
+	}{
+		{
+			name:     "lowercase oci scheme",
+			ref:      "oci://docker.io/library/alpine:latest",
+			prefix:   "docker.io",
+			location: "registry-1.docker.io",
+			want:     "registry-1.docker.io/library/alpine:latest",
+			wantOK:   true,
+		},
+		{
+			name:     "uppercase OCI scheme",
+			ref:      "OCI://docker.io/library/alpine:latest",
+			prefix:   "docker.io",
+			location: "registry-1.docker.io",
+			want:     "registry-1.docker.io/library/alpine:latest",
+			wantOK:   true,
+		},
+		{
+			name:     "uppercase HTTP scheme preserves tag case",
+			ref:      "HTTP://docker.io/library/alpine:Latest",
+			prefix:   "docker.io",
+			location: "registry-1.docker.io",
+			want:     "registry-1.docker.io/library/alpine:Latest",
+			wantOK:   true,
+		},
+		{
+			name:     "uppercase HTTPS scheme",
+			ref:      "HTTPS://docker.io/library/alpine:latest",
+			prefix:   "docker.io",
+			location: "registry-1.docker.io",
+			want:     "registry-1.docker.io/library/alpine:latest",
+			wantOK:   true,
+		},
+		{
+			name:     "mixed-case OCI scheme",
+			ref:      "OcI://docker.io/library/alpine:latest",
+			prefix:   "docker.io",
+			location: "registry-1.docker.io",
+			want:     "registry-1.docker.io/library/alpine:latest",
+			wantOK:   true,
+		},
+		{
+			name:     "mixed-case HTTP scheme preserves tag case",
+			ref:      "HtTp://docker.io/library/alpine:Latest",
+			prefix:   "docker.io",
+			location: "registry-1.docker.io",
+			want:     "registry-1.docker.io/library/alpine:Latest",
+			wantOK:   true,
+		},
+		{
+			name:     "mixed-case HTTPS scheme",
+			ref:      "HtTpS://docker.io/library/alpine:latest",
+			prefix:   "docker.io",
+			location: "registry-1.docker.io",
+			want:     "registry-1.docker.io/library/alpine:latest",
+			wantOK:   true,
+		},
+		{
+			name:     "uppercase scheme wrong registry - no replace",
+			ref:      "OCI://quay.io/coreos/etcd:v3.4.0",
+			prefix:   "docker.io",
+			location: "registry-1.docker.io",
+			want:     "OCI://quay.io/coreos/etcd:v3.4.0",
+			wantOK:   false,
+		},
+		{
+			name:     "chained schemes are not rewritten",
+			ref:      "oci://https://docker.io/library/alpine:latest",
+			prefix:   "docker.io",
+			location: "registry-1.docker.io",
+			want:     "oci://https://docker.io/library/alpine:latest",
+			wantOK:   false,
+		},
+		{
+			name:     "chained schemes are not rewritten onto the second scheme",
+			ref:      "oci://https://docker.io/library/alpine:latest",
+			prefix:   "https://docker.io",
+			location: "mirror.example",
+			want:     "oci://https://docker.io/library/alpine:latest",
+			wantOK:   false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := replacePrefix(tt.ref, tt.prefix, tt.location)
+			if ok != tt.wantOK {
+				t.Errorf("replacePrefix(%q, %q, %q) ok = %v, want %v", tt.ref, tt.prefix, tt.location, ok, tt.wantOK)
+			}
+			if got != tt.want {
+				t.Errorf("replacePrefix(%q, %q, %q) = %q, want %q", tt.ref, tt.prefix, tt.location, got, tt.want)
 			}
 		})
 	}
@@ -973,6 +1185,49 @@ func TestLoadSystemRegistriesConfig_NotFound(t *testing.T) {
 	_, err := LoadSystemRegistriesConfig()
 	if err != ErrRegistriesConfigNotFound {
 		t.Errorf("LoadSystemRegistriesConfig() error = %v, want %v", err, ErrRegistriesConfigNotFound)
+	}
+}
+
+func TestLoadSystemRegistriesConfig_InvalidUserConfig(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// A valid system config, so that the user config is merged on top of it.
+	sysConfigPath := filepath.Join(tmpDir, "registries.conf")
+	sysConfig := `
+[[registry]]
+prefix = "docker.io"
+location = "registry-1.docker.io"
+`
+	if err := os.WriteFile(sysConfigPath, []byte(sysConfig), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	origSysPath := systemRegistriesConfPath
+	origSysDirPath := systemRegistriesConfDirPath
+	defer func() {
+		systemRegistriesConfPath = origSysPath
+		systemRegistriesConfDirPath = origSysDirPath
+	}()
+	systemRegistriesConfPath = sysConfigPath
+	systemRegistriesConfDirPath = filepath.Join(tmpDir, "nonexistent.d")
+
+	homeDir := filepath.Join(tmpDir, "home")
+	userConfigDir := filepath.Join(homeDir, ".config", "containers")
+	if err := os.MkdirAll(userConfigDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	userConfigPath := filepath.Join(userConfigDir, "registries.conf")
+	if err := os.WriteFile(userConfigPath, []byte("[[registry]\nprefix = \"docker.io\"\nblocked = true\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", homeDir)
+
+	_, err := LoadSystemRegistriesConfig()
+	if err == nil {
+		t.Fatal("LoadSystemRegistriesConfig() error = nil, want a parse error for the user registries.conf")
+	}
+	if !strings.Contains(err.Error(), userConfigPath) {
+		t.Errorf("LoadSystemRegistriesConfig() error = %v, want it to name %s", err, userConfigPath)
 	}
 }
 

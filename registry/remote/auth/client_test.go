@@ -5568,7 +5568,8 @@ func TestClient_Do_Bearer_InvalidChallengeScope(t *testing.T) {
 	defer as.Close()
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Www-Authenticate", fmt.Sprintf("Bearer realm=%q,service=%q,scope=%q", as.URL, "test", "repository:foo\tbar:pull"))
+		// the scope carries a literal tab, which a quoted-string allows
+		w.Header().Set("Www-Authenticate", fmt.Sprintf("Bearer realm=%q,service=%q,scope=\"%s\"", as.URL, "test", "repository:foo\tbar:pull"))
 		w.WriteHeader(http.StatusUnauthorized)
 	}))
 	defer ts.Close()

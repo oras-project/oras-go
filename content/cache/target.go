@@ -18,12 +18,14 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"io"
 	"sync"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3"
 	"github.com/oras-project/oras-go/v3/content"
+	"github.com/oras-project/oras-go/v3/errdef"
 	"github.com/oras-project/oras-go/v3/internal/ioutil"
 	"github.com/oras-project/oras-go/v3/registry"
 )
@@ -112,6 +114,13 @@ func (t *target) cacheReadCloser(ctx context.Context, rc io.ReadCloser, desc oci
 	go func() {
 		defer wg.Done()
 		pushErr = t.cache.Push(ctx, desc, pr)
+		if errors.Is(pushErr, errdef.ErrAlreadyExists) {
+			// A concurrent fetch of the same content has already cached it.
+			// Keep draining the pipe so that the caller can still read the
+			// content from the source.
+			_, _ = io.Copy(io.Discard, pr)
+			pushErr = nil
+		}
 		if pushErr != nil {
 			pr.CloseWithError(pushErr)
 		}

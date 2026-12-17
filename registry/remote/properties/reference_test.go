@@ -17,6 +17,7 @@ package properties
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/oras-project/oras-go/v3/errdef"
@@ -88,6 +89,67 @@ func TestNewReference(t *testing.T) {
 			wantReg:  "localhost:5000",
 			wantRepo: "repo",
 			wantTag:  "v1",
+		},
+		{
+			name:     "https scheme whose host starts with http",
+			input:    "https://http.example.com/repo:v1",
+			wantReg:  "http.example.com",
+			wantRepo: "repo",
+			wantTag:  "v1",
+		},
+		{
+			name:     "http scheme whose host starts with https",
+			input:    "http://https.example.com/repo:v1",
+			wantReg:  "https.example.com",
+			wantRepo: "repo",
+			wantTag:  "v1",
+		},
+		{
+			name:     "uppercase OCI scheme",
+			input:    "OCI://ghcr.io/myorg/myrepo:latest",
+			wantReg:  "ghcr.io",
+			wantRepo: "myorg/myrepo",
+			wantTag:  "latest",
+		},
+		{
+			name:     "uppercase HTTP scheme",
+			input:    "HTTP://localhost:5000/repo:v1",
+			wantReg:  "localhost:5000",
+			wantRepo: "repo",
+			wantTag:  "v1",
+		},
+		{
+			name:     "uppercase HTTPS scheme",
+			input:    "HTTPS://registry.example.com/repo:v1",
+			wantReg:  "registry.example.com",
+			wantRepo: "repo",
+			wantTag:  "v1",
+		},
+		{
+			name:     "mixed-case OCI scheme",
+			input:    "OcI://ghcr.io/myorg/myrepo:latest",
+			wantReg:  "ghcr.io",
+			wantRepo: "myorg/myrepo",
+			wantTag:  "latest",
+		},
+		{
+			name:     "mixed-case HTTP scheme",
+			input:    "HtTp://localhost:5000/repo:v1",
+			wantReg:  "localhost:5000",
+			wantRepo: "repo",
+			wantTag:  "v1",
+		},
+		{
+			name:     "mixed-case HTTPS scheme",
+			input:    "HtTpS://registry.example.com/repo:v1",
+			wantReg:  "registry.example.com",
+			wantRepo: "repo",
+			wantTag:  "v1",
+		},
+		{
+			name:    "registry without repository",
+			input:   "docker.io",
+			wantErr: true,
 		},
 		{
 			name:     "no reference (Form D)",
@@ -224,6 +286,42 @@ func TestNewReferenceList(t *testing.T) {
 			name:    "empty list",
 			input:   "localhost:5000/repo:",
 			wantErr: true,
+		},
+		{
+			name:      "uppercase OCI scheme",
+			input:     "OCI://localhost:5000/repo:v1,v2,v3",
+			wantCount: 3,
+			wantTags:  []string{"v1", "v2", "v3"},
+		},
+		{
+			name:      "uppercase HTTP scheme",
+			input:     "HTTP://localhost:5000/repo:v1,v2,v3",
+			wantCount: 3,
+			wantTags:  []string{"v1", "v2", "v3"},
+		},
+		{
+			name:      "uppercase HTTPS scheme",
+			input:     "HTTPS://registry.example.com/repo:v1,v2,v3",
+			wantCount: 3,
+			wantTags:  []string{"v1", "v2", "v3"},
+		},
+		{
+			name:      "mixed-case OCI scheme",
+			input:     "OcI://localhost:5000/repo:v1,v2,v3",
+			wantCount: 3,
+			wantTags:  []string{"v1", "v2", "v3"},
+		},
+		{
+			name:      "mixed-case HTTP scheme",
+			input:     "HtTp://localhost:5000/repo:v1,v2,v3",
+			wantCount: 3,
+			wantTags:  []string{"v1", "v2", "v3"},
+		},
+		{
+			name:      "mixed-case HTTPS scheme",
+			input:     "HtTpS://registry.example.com/repo:v1,v2,v3",
+			wantCount: 3,
+			wantTags:  []string{"v1", "v2", "v3"},
 		},
 		{
 			name:    "empty item in list",
@@ -646,5 +744,39 @@ func TestReference_GetDigest(t *testing.T) {
 				t.Errorf("GetDigest() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestMultipleURLSchemesRejected(t *testing.T) {
+	inputs := []string{
+		"http://https://localhost:5000/repo:tag",
+		"oci://http://https://localhost:5000/repo:tag",
+		"https://https://localhost:5000/repo:tag",
+		"oci://oci://ghcr.io/repo:tag",
+		"http://http://localhost:5000/repo:tag",
+		"OCI://HTTPS://localhost:5000/repo:tag",
+		"HtTp://HtTpS://localhost:5000/repo:v1,v2",
+		"oci://http://",
+	}
+	for _, input := range inputs {
+		t.Run(input, func(t *testing.T) {
+			_, err := NewReference(input)
+			assertMultipleURLSchemes(t, err)
+			_, err = NewReferenceList(input)
+			assertMultipleURLSchemes(t, err)
+		})
+	}
+}
+
+func assertMultipleURLSchemes(t *testing.T, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("error = nil, want multiple URL schemes")
+	}
+	if !errors.Is(err, errdef.ErrInvalidReference) {
+		t.Errorf("error = %v, want ErrInvalidReference", err)
+	}
+	if !strings.Contains(err.Error(), "multiple URL schemes are not supported") {
+		t.Errorf("error = %q, want it to name multiple URL schemes", err)
 	}
 }
