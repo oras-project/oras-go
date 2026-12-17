@@ -41,10 +41,10 @@ var errNoLink = errors.New("no Link header in response")
 // parseLink returns the same-origin target URL of the first RFC 8288 "next"
 // link from the response's "Link" header fields, or errNoLink if none is
 // present. For backwards compatibility, when no link-value carries a "rel"
-// parameter, the first link-value is followed as the next link. Malformed
-// link-values are skipped when a valid "next" link appears later; otherwise
-// the first parse error is returned. A cross-origin or unparseable selected
-// target returns an error.
+// parameter, the first link-value is followed as the next link, including
+// when a later entry is malformed. Malformed link-values are skipped when a
+// valid "next" link appears later; otherwise the first parse error is
+// returned. A cross-origin or unparseable selected target returns an error.
 //
 // References:
 //   - https://www.rfc-editor.org/rfc/rfc8288#section-3
@@ -65,7 +65,9 @@ func parseLink(resp *http.Response) (string, error) {
 		if res.sawRel {
 			sawRel = true
 		}
-		if res.firstErr != nil && firstErr == nil {
+		// A link with no rel already chosen must survive a malformed entry
+		// in a later Link header. An error that comes first still stands.
+		if res.firstErr != nil && firstErr == nil && !hasUnlabeled {
 			firstErr = res.firstErr
 		}
 		if res.foundNext {
@@ -115,7 +117,8 @@ type linkScanResult struct {
 func scanLinkHeader(header string) linkScanResult {
 	var res linkScanResult
 	recordErr := func(err error) {
-		if res.firstErr == nil {
+		// Keep a valid link that has no rel when a later entry is malformed.
+		if res.firstErr == nil && !res.hasUnlabeled {
 			res.firstErr = err
 			// Later errors are discarded; avoid formatting the whole header again.
 			header = ""
@@ -209,7 +212,7 @@ func scanLinkHeader(header string) linkScanResult {
 				if quoted {
 					isNext = hasNextRelation(val)
 				} else {
-					isNext = strings.EqualFold(val, "next")
+					isNext = strings.EqualFold(strings.Trim(val, "'"), "next")
 				}
 			}
 		}

@@ -160,6 +160,18 @@ func Test_parseLink(t *testing.T) {
 			want:   "https://localhost:5000/v2/_catalog?last=alpine&n=1",
 		},
 		{
+			name:   "single-quoted rel=next",
+			url:    "https://localhost:5000/v2/_catalog",
+			header: `</v2/_catalog?last=alpine&n=1>; rel='next'`,
+			want:   "https://localhost:5000/v2/_catalog?last=alpine&n=1",
+		},
+		{
+			name:   "unlabeled link followed by garbage",
+			url:    "https://localhost:5000/v2/_catalog",
+			header: `</v2/_catalog?last=alpine&n=1>, garbage`,
+			want:   "https://localhost:5000/v2/_catalog?last=alpine&n=1",
+		},
+		{
 			name:    "invalid header, control character in quoted parameter",
 			url:     "https://localhost:5000/v2/_catalog",
 			header:  "</v2/_catalog?last=alpine&n=1>; rel=\"next\x00\"",
@@ -501,6 +513,19 @@ func Test_parseLink_RFC8288(t *testing.T) {
 			name:    "lone link with empty unrelated parameter follows legacy fallback",
 			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>; title=`},
 			want:    "https://localhost:5000/v2/hello-world/tags/list?last=a&n=1",
+		},
+		{
+			name:    "single-quoted rel=next is case-insensitive",
+			headers: []string{`</v2/hello-world/tags/list?last=c&n=1>; rel='NEXT'`},
+			want:    "https://localhost:5000/v2/hello-world/tags/list?last=c&n=1",
+		},
+		{
+			name: "unlabeled link then malformed Link header follows the first link",
+			headers: []string{
+				`</v2/hello-world/tags/list?last=a&n=1>`,
+				`garbage`,
+			},
+			want: "https://localhost:5000/v2/hello-world/tags/list?last=a&n=1",
 		},
 	}
 	for _, tt := range tests {
