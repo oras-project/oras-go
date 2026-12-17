@@ -49,6 +49,8 @@ This project follows [Semantic Versioning](https://semver.org/) (`MAJOR`.`MINOR`
 
 [![Build Status](https://github.com/oras-project/oras-go/actions/workflows/build.yml/badge.svg?event=push&branch=main)](https://github.com/oras-project/oras-go/actions/workflows/build.yml?query=workflow%3Abuild+event%3Apush+branch%3Amain)
 [![codecov](https://codecov.io/gh/oras-project/oras-go/branch/main/graph/badge.svg)](https://codecov.io/gh/oras-project/oras-go)
+[![Go Report Card](https://goreportcard.com/badge/github.com/oras-project/oras-go/v3)](https://goreportcard.com/report/github.com/oras-project/oras-go/v3)
+[![Go Reference](https://pkg.go.dev/badge/github.com/oras-project/oras-go/v3.svg)](https://pkg.go.dev/github.com/oras-project/oras-go/v3)
 
 The [`main`](https://github.com/oras-project/oras-go/tree/main) branch is under active development for `v3` and may contain breaking changes. **Not recommended for production use.**
 
