@@ -24,6 +24,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2/errdef"
@@ -145,6 +146,18 @@ func Test_parseLink(t *testing.T) {
 			url:     "https://localhost:5000/v2/_catalog",
 			header:  `</v2/_catalog?last=alpine&n=1>; rel=`,
 			wantErr: true,
+		},
+		{
+			name:   "empty unrelated parameter before rel=next",
+			url:    "https://localhost:5000/v2/_catalog",
+			header: `</v2/_catalog?last=alpine&n=1>; title=; rel="next"`,
+			want:   "https://localhost:5000/v2/_catalog?last=alpine&n=1",
+		},
+		{
+			name:   "unterminated parameter after rel=next is still followed",
+			url:    "https://localhost:5000/v2/_catalog",
+			header: `</v2/_catalog?last=alpine&n=1>; rel="next"; title="x`,
+			want:   "https://localhost:5000/v2/_catalog?last=alpine&n=1",
 		},
 		{
 			name:    "invalid header, control character in quoted parameter",
@@ -479,6 +492,16 @@ func Test_parseLink_RFC8288(t *testing.T) {
 			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>; rel="prev" "a, </v2/evil>; rel=\"next\""`},
 			wantErr: errNoLink,
 		},
+		{
+			name:    "empty unrelated parameter before rel=prev returns errNoLink",
+			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>; title=; rel="prev"`},
+			wantErr: errNoLink,
+		},
+		{
+			name:    "lone link with empty unrelated parameter follows legacy fallback",
+			headers: []string{`</v2/hello-world/tags/list?last=a&n=1>; title=`},
+			want:    "https://localhost:5000/v2/hello-world/tags/list?last=a&n=1",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -496,6 +519,48 @@ func Test_parseLink_RFC8288(t *testing.T) {
 			}
 			if got != tt.want {
 				t.Errorf("parseLink() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func Test_parseLink_ManyMalformedEntries(t *testing.T) {
+	const entries = 32_000
+	base, err := url.Parse("https://localhost:5000/v2/_catalog")
+	if err != nil {
+		t.Fatalf("url.Parse() error = %v", err)
+	}
+	next := `</v2/_catalog?n=1>; rel="next"`
+	want := "https://localhost:5000/v2/_catalog?n=1"
+	tests := []struct {
+		name   string
+		prefix string
+	}{
+		{name: "repeated unclosed targets", prefix: "<,"},
+		{name: "repeated tokens missing angle brackets", prefix: "x,"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var b strings.Builder
+			b.Grow(entries*len(tt.prefix) + len(next))
+			for i := 0; i < entries; i++ {
+				b.WriteString(tt.prefix)
+			}
+			b.WriteString(next)
+			resp := &http.Response{
+				Request: &http.Request{URL: base},
+				Header:  http.Header{"Link": []string{b.String()}},
+			}
+			start := time.Now()
+			got, err := parseLink(resp)
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Fatalf("parseLink() took %s", elapsed)
+			}
+			if err != nil {
+				t.Fatalf("parseLink() error = %v", err)
+			}
+			if got != want {
+				t.Errorf("parseLink() = %q, want %q", got, want)
 			}
 		})
 	}

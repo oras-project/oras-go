@@ -117,6 +117,8 @@ func scanLinkHeader(header string) linkScanResult {
 	recordErr := func(err error) {
 		if res.firstErr == nil {
 			res.firstErr = err
+			// Later errors are discarded; avoid formatting the whole header again.
+			header = ""
 		}
 	}
 	rest := trimLinkOWS(header)
@@ -130,18 +132,20 @@ func scanLinkHeader(header string) linkScanResult {
 			rest = skipToNextLinkValue(rest)
 			continue
 		}
-		closeIdx := strings.IndexByte(rest, '>')
-		if closeIdx == -1 {
+		// Stop at the next '<' or '>' so a run of "<,<,…" is not rescanned
+		// to a final '>' for every entry.
+		end := strings.IndexAny(rest[1:], "<>")
+		if end == -1 {
 			recordErr(fmt.Errorf("invalid next link %q: missing '>'", header))
 			break
 		}
-		linkTarget := rest[1:closeIdx]
-		if strings.IndexByte(linkTarget, '<') != -1 {
+		linkTarget, delim := rest[1:end+1], rest[end+1]
+		if delim == '<' {
 			recordErr(fmt.Errorf("invalid next link %q: unexpected '<' in target", header))
 			rest = skipToNextLinkValue(rest[1:])
 			continue
 		}
-		rest = trimLinkOWS(rest[closeIdx+1:])
+		rest = trimLinkOWS(rest[end+2:])
 
 		var relSeen, isNext bool
 		var parseErr error
@@ -191,7 +195,7 @@ func scanLinkHeader(header string) linkScanResult {
 					} else {
 						val, rest = rest[:valEnd], trimLinkOWS(rest[valEnd:])
 					}
-					if val == "" {
+					if val == "" && strings.EqualFold(name, "rel") {
 						parseErr = fmt.Errorf("invalid next link %q: empty parameter value", header)
 						break
 					}
@@ -209,7 +213,9 @@ func scanLinkHeader(header string) linkScanResult {
 				}
 			}
 		}
-		if parseErr != nil {
+		// A parameter error after rel="next" must not reject a link that
+		// listings already followed. Errors before that still skip the entry.
+		if parseErr != nil && !isNext {
 			recordErr(parseErr)
 			rest = skipToNextLinkValue(rest)
 			continue
