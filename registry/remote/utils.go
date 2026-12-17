@@ -41,10 +41,10 @@ var errNoLink = errors.New("no Link header in response")
 // parseLink returns the same-origin target URL of the first RFC 8288 "next"
 // link from the response's "Link" header fields, or errNoLink if none is
 // present. For backwards compatibility, when no link-value carries a "rel"
-// parameter, the first link-value is followed as the next link. Malformed
-// link-values are skipped when a valid "next" link appears later; otherwise
-// the first parse error is returned. A cross-origin or unparseable selected
-// target returns an error.
+// parameter, the first link-value is followed as the next link, including
+// when a later entry is malformed. Malformed link-values are skipped when a
+// valid "next" link appears later; otherwise the first parse error is
+// returned. A cross-origin or unparseable selected target returns an error.
 //
 // References:
 //   - https://www.rfc-editor.org/rfc/rfc8288#section-3
@@ -65,7 +65,9 @@ func parseLink(resp *http.Response) (string, error) {
 		if res.sawRel {
 			sawRel = true
 		}
-		if res.firstErr != nil && firstErr == nil {
+		// A link with no rel already chosen must survive a malformed entry
+		// in a later Link header. An error that comes first still stands.
+		if res.firstErr != nil && firstErr == nil && !hasUnlabeled {
 			firstErr = res.firstErr
 		}
 		if res.foundNext {
@@ -115,11 +117,16 @@ type linkScanResult struct {
 func scanLinkHeader(header string) linkScanResult {
 	var res linkScanResult
 	recordErr := func(err error) {
-		if res.firstErr == nil {
+		// Keep a valid link that has no rel when a later entry is malformed.
+		if res.firstErr == nil && !res.hasUnlabeled {
 			res.firstErr = err
 		}
 	}
 	rest := trimLinkOWS(header)
+	// Bound the header quoted in errors, as it is formatted per malformed entry.
+	if len(header) > 256 {
+		header = header[:256] + "..."
+	}
 	for rest != "" {
 		if rest[0] == ',' {
 			rest = trimLinkOWS(rest[1:])
@@ -130,17 +137,18 @@ func scanLinkHeader(header string) linkScanResult {
 			rest = skipToNextLinkValue(rest)
 			continue
 		}
-		closeIdx := strings.IndexByte(rest, '>')
-		if closeIdx == -1 {
+		// Stop at a stray '<' so that malformed targets are not rescanned.
+		closeIdx := strings.IndexAny(rest[1:], "<>") + 1
+		if closeIdx == 0 {
 			recordErr(fmt.Errorf("invalid next link %q: missing '>'", header))
 			break
 		}
-		linkTarget := rest[1:closeIdx]
-		if strings.IndexByte(linkTarget, '<') != -1 {
+		if rest[closeIdx] == '<' {
 			recordErr(fmt.Errorf("invalid next link %q: unexpected '<' in target", header))
 			rest = skipToNextLinkValue(rest[1:])
 			continue
 		}
+		linkTarget := rest[1:closeIdx]
 		rest = trimLinkOWS(rest[closeIdx+1:])
 
 		var relSeen, isNext bool
@@ -191,7 +199,7 @@ func scanLinkHeader(header string) linkScanResult {
 					} else {
 						val, rest = rest[:valEnd], trimLinkOWS(rest[valEnd:])
 					}
-					if val == "" {
+					if val == "" && strings.EqualFold(name, "rel") {
 						parseErr = fmt.Errorf("invalid next link %q: empty parameter value", header)
 						break
 					}
@@ -205,11 +213,13 @@ func scanLinkHeader(header string) linkScanResult {
 				if quoted {
 					isNext = hasNextRelation(val)
 				} else {
-					isNext = strings.EqualFold(val, "next")
+					isNext = strings.EqualFold(strings.Trim(val, "'"), "next")
 				}
 			}
 		}
-		if parseErr != nil {
+		// A parameter error after rel="next" must not reject a link that
+		// listings already followed. Errors before that still skip the entry.
+		if parseErr != nil && !isNext {
 			recordErr(parseErr)
 			rest = skipToNextLinkValue(rest)
 			continue
