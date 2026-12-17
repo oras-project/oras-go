@@ -25,3 +25,4 @@ release:
   prerelease: auto
   draft: false
   target_commitish: "{{ .Commit }}"
+  make_latest: false
