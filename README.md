@@ -51,6 +51,7 @@ This project follows [Semantic Versioning](https://semver.org/) (`MAJOR`.`MINOR`
 [![codecov](https://codecov.io/gh/oras-project/oras-go/branch/main/graph/badge.svg)](https://codecov.io/gh/oras-project/oras-go)
 [![Go Report Card](https://goreportcard.com/badge/github.com/oras-project/oras-go/v3)](https://goreportcard.com/report/github.com/oras-project/oras-go/v3)
 [![Go Reference](https://pkg.go.dev/badge/github.com/oras-project/oras-go/v3.svg)](https://pkg.go.dev/github.com/oras-project/oras-go/v3)
+[![Latest v3 release](https://img.shields.io/github/v/release/oras-project/oras-go?filter=v3.*&sort=semver&label=release)](https://github.com/oras-project/oras-go/releases?q=v3)
 
 The [`main`](https://github.com/oras-project/oras-go/tree/main) branch is under active development for `v3` and may contain breaking changes. **Not recommended for production use.**
 
@@ -60,6 +61,7 @@ The [`main`](https://github.com/oras-project/oras-go/tree/main) branch is under 
 [![codecov](https://codecov.io/gh/oras-project/oras-go/branch/v2/graph/badge.svg)](https://codecov.io/gh/oras-project/oras-go)
 [![Go Report Card](https://goreportcard.com/badge/oras.land/oras-go/v2)](https://goreportcard.com/report/oras.land/oras-go/v2)
 [![Go Reference](https://pkg.go.dev/badge/oras.land/oras-go/v2.svg)](https://pkg.go.dev/oras.land/oras-go/v2)
+[![Latest v2 release](https://img.shields.io/github/v/release/oras-project/oras-go?filter=v2.*&sort=semver&label=release)](https://github.com/oras-project/oras-go/releases?q=v2)
 
 The [`v2`](https://github.com/oras-project/oras-go/tree/v2) branch contains the latest stable release and is **recommended for production use**.
 
