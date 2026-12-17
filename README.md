@@ -65,13 +65,6 @@ The [`v2`](https://github.com/oras-project/oras-go/tree/v2) branch contains the 
 
 New features and bug fixes from `main` will be backported to `v2` if applicable.
 
-### v1 (end-of-life)
-
-[![Go Report Card](https://goreportcard.com/badge/oras.land/oras-go)](https://goreportcard.com/report/oras.land/oras-go)
-[![Go Reference](https://pkg.go.dev/badge/oras.land/oras-go.svg)](https://pkg.go.dev/oras.land/oras-go)
-
-The [`v1`](https://github.com/oras-project/oras-go/tree/v1) branch has reached end-of-life and is no longer maintained.
-
 ## Community
 
 - Code of Conduct: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
