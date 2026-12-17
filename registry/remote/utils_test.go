@@ -559,15 +559,18 @@ func Test_parseLink_ManyMalformedEntries(t *testing.T) {
 	want := "https://localhost:5000/v2/_catalog?n=1"
 	tests := []struct {
 		name   string
+		once   string
 		prefix string
 	}{
 		{name: "repeated unclosed targets", prefix: "<,"},
 		{name: "repeated tokens missing angle brackets", prefix: "x,"},
+		{name: "unlabeled link then repeated malformed entries", once: `</v2/_catalog?n=0>,`, prefix: "x,"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var b strings.Builder
-			b.Grow(entries*len(tt.prefix) + len(next))
+			b.Grow(len(tt.once) + entries*len(tt.prefix) + len(next))
+			b.WriteString(tt.once)
 			for i := 0; i < entries; i++ {
 				b.WriteString(tt.prefix)
 			}

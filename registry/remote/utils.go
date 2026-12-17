@@ -120,11 +120,14 @@ func scanLinkHeader(header string) linkScanResult {
 		// Keep a valid link that has no rel when a later entry is malformed.
 		if res.firstErr == nil && !res.hasUnlabeled {
 			res.firstErr = err
-			// Later errors are discarded; avoid formatting the whole header again.
-			header = ""
 		}
 	}
 	rest := trimLinkOWS(header)
+	// Bound the header quoted in errors, as it is formatted per malformed entry.
+	// Discarded errors still format it, including after an unlabeled link.
+	if len(header) > 256 {
+		header = header[:256] + "..."
+	}
 	for rest != "" {
 		if rest[0] == ',' {
 			rest = trimLinkOWS(rest[1:])
