@@ -119,8 +119,9 @@ func (s *blobStore) UnsafePush(ctx context.Context, expected ocispec.Descriptor,
 		alg = expected.Digest.Algorithm()
 	}
 	up.digester = alg.Digester()
+	up.hashWriter = up.digester.Hash()
 	src := io.LimitReader(io.MultiReader(bytes.NewReader(head), source), bound)
-	if err := s.uploadChunks(ctx, up, src); err != nil {
+	if err := s.uploadChunks(ctx, up, src, true); err != nil {
 		return ocispec.Descriptor{}, fmt.Errorf("%s: %s: upload failed: %w", expected.Digest, expected.MediaType, err)
 	}
 	if source.err != nil {
@@ -150,7 +151,7 @@ func (s *blobStore) UnsafePush(ctx context.Context, expected ocispec.Descriptor,
 		s.cancelUpload(ctx, up.location)
 		return ocispec.Descriptor{}, fmt.Errorf("%s: %s: %w", expected.Digest, expected.MediaType, content.ErrMismatchedDigest)
 	}
-	if err := s.closeUploadSession(ctx, up, actual); err != nil {
+	if err := s.closeUploadSession(ctx, up, actual, true); err != nil {
 		return ocispec.Descriptor{}, fmt.Errorf("%s: %s: close upload session failed: %w", expected.Digest, expected.MediaType, err)
 	}
 	expected.Digest = actual
