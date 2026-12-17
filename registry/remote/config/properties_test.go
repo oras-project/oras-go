@@ -17,8 +17,10 @@ package config
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
+	"github.com/oras-project/oras-go/v3/errdef"
 	"github.com/oras-project/oras-go/v3/registry/remote/properties"
 )
 
@@ -682,6 +684,40 @@ func TestNewRegistryProperties_URISchemePreservesSettings(t *testing.T) {
 		}
 		if len(props.Attributes.BlockedRealmPrefixes) == 0 {
 			t.Errorf("NewRegistryProperties(%q) BlockedRealmPrefixes is empty, want private prefixes", ref)
+		}
+	}
+}
+
+func TestNewRegistryProperties_RejectsMultipleURLSchemes(t *testing.T) {
+	config := &RegistriesConfig{
+		Registries: []Registry{{Prefix: "localhost:5000"}},
+	}
+	inputs := []string{
+		"oci://https://localhost:5000/repo:tag",
+		"http://https://localhost:5000/repo:tag",
+		"https://https://localhost:5000/repo:tag",
+		"OCI://HTTP://localhost:5000/repo:tag",
+	}
+	for _, input := range inputs {
+		for _, cfg := range []*RegistriesConfig{nil, config} {
+			name := input
+			if cfg == nil {
+				name += " without config"
+			} else {
+				name += " with config"
+			}
+			t.Run(name, func(t *testing.T) {
+				_, err := NewRegistryProperties(input, cfg)
+				if err == nil {
+					t.Fatal("NewRegistryProperties() error = nil, want multiple URL schemes")
+				}
+				if !errors.Is(err, errdef.ErrInvalidReference) {
+					t.Errorf("NewRegistryProperties() error = %v, want ErrInvalidReference", err)
+				}
+				if !strings.Contains(err.Error(), "multiple URL schemes are not supported") {
+					t.Errorf("NewRegistryProperties() error = %q, want it to name multiple URL schemes", err)
+				}
+			})
 		}
 	}
 }

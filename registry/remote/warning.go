@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strconv"
 	"strings"
 	"sync"
 )
@@ -91,9 +90,9 @@ func parseWarningHeader(header string) (WarningValue, error) {
 
 	// validate text only as code and agent are fixed
 	quotedText := header[6:] // behind `299 - `, quoted by "
-	text, err := strconv.Unquote(quotedText)
-	if err != nil {
-		return WarningValue{}, fmt.Errorf("%s: unexpected text: %w: %v", header, errUnexpectedWarningFormat, err)
+	text, ok := unquoteString(quotedText)
+	if !ok {
+		return WarningValue{}, fmt.Errorf("%s: unexpected text: %w", header, errUnexpectedWarningFormat)
 	}
 
 	return WarningValue{
@@ -101,6 +100,36 @@ func parseWarningHeader(header string) (WarningValue, error) {
 		Agent: warnAgentUnknown,
 		Text:  text,
 	}, nil
+}
+
+// unquoteString returns the value of s, which must consist of exactly one
+// quoted-string, with the quoted-pairs unescaped.
+//
+// As defined in RFC 9110 section 5.6.4, we have
+//
+//	quoted-string = DQUOTE *( qdtext / quoted-pair ) DQUOTE
+//	quoted-pair   = "\" ( HTAB / SP / VCHAR / obs-text )
+//
+// so a backslash escapes any following character, unlike in Go string
+// literals.
+func unquoteString(s string) (string, bool) {
+	if s == "" || s[0] != '"' {
+		return "", false
+	}
+	var b strings.Builder
+	for i := 1; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			return b.String(), i == len(s)-1
+		case '\\':
+			i++
+			if i == len(s) {
+				return "", false
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return "", false
 }
 
 // handleWarningHeaders parses the warning headers and handles the parsed

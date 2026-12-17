@@ -24,7 +24,7 @@
 # It picks the next version from the latest stable tag of the branch's major
 # version, drafts release notes, and prints both. Without --dry-run it then
 # creates chore/release-vX.Y.Z with an empty commit and opens the
-# "release: vX.Y.Z" PR with the "release" label. A breaking change opens an
+# "release: ORAS Go vX.Y.Z" PR with the "release" label. A breaking change opens an
 # issue instead, since a major release is a decision for the owners.
 #
 # Environment:
@@ -243,7 +243,7 @@ if [[ -n $breaking ]]; then
 fi
 
 if $dry_run; then
-  echo "Dry run: would open \"release: ${next}\" against $branch from chore/release-${next}."
+  echo "Dry run: would open \"release: ORAS Go ${next}\" against $branch from chore/release-${next}."
   exit 0
 fi
 
@@ -283,7 +283,7 @@ if [[ -z $commit_sha ]]; then
 fi
 echo "Release commit: $commit_sha on $release_branch"
 
-pr=$(jq -n --arg title "release: ${next}" --arg head "$release_branch" --arg base "$branch" --arg body "$notes" \
+pr=$(jq -n --arg title "release: ORAS Go ${next}" --arg head "$release_branch" --arg base "$branch" --arg body "$notes" \
   '{title: $title, head: $head, base: $base, body: $body}' |
   gh api "repos/${repo}/pulls" --input - --jq '[.number, .html_url] | join(" ")')
 number=${pr%% *}

@@ -111,6 +111,9 @@ func (s *blobStore) UnsafePush(ctx context.Context, expected ocispec.Descriptor,
 		s.cancelUpload(ctx, up.location)
 		return ocispec.Descriptor{}, fmt.Errorf("%s: %s: advertised minimum chunk size %d exceeds limit %d", expected.Digest, expected.MediaType, up.chunk, maxChunkMinLength)
 	}
+	if !sameUploadHost(up.location, up.origin) {
+		up.uploadAuth, up.uploadHost = s.uploadHostAuthorization(ctx, up.location), up.location
+	}
 	alg := digest.Canonical
 	if expected.Digest != "" {
 		alg = expected.Digest.Algorithm()

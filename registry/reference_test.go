@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/opencontainers/go-digest"
@@ -735,16 +736,24 @@ func TestParseReferenceWithSchemes(t *testing.T) {
 			wantErr: true,
 		},
 
-		// Case sensitivity - schemes should be lowercase
+		// URL schemes are case-insensitive per RFC 3986 §3.1.
 		{
-			name:    "uppercase OCI scheme not stripped",
-			input:   "OCI://localhost/hello-world",
-			wantErr: true, // "OCI:" will be parsed as invalid registry
+			name:  "uppercase OCI scheme parsed successfully",
+			input: "OCI://localhost/hello-world",
+			want: Reference{
+				Registry:   "localhost",
+				Repository: "hello-world",
+			},
+			wantErr: false,
 		},
 		{
-			name:    "mixed case scheme not stripped",
-			input:   "Oci://localhost/hello-world",
-			wantErr: true,
+			name:  "mixed case scheme parsed successfully",
+			input: "Oci://localhost/hello-world",
+			want: Reference{
+				Registry:   "localhost",
+				Repository: "hello-world",
+			},
+			wantErr: false,
 		},
 	}
 
@@ -757,6 +766,27 @@ func TestParseReferenceWithSchemes(t *testing.T) {
 			}
 			if !tt.wantErr && !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("ParseReference() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseReferenceRejectsMultipleURLSchemes(t *testing.T) {
+	for _, input := range []string{
+		"http://https://localhost:5000/hello-world:v1",
+		"oci://http://https://localhost:5000/hello-world:v1",
+		"HTTPS://HTTPS://localhost:5000/hello-world",
+	} {
+		t.Run(input, func(t *testing.T) {
+			_, err := ParseReference(input)
+			if err == nil {
+				t.Fatal("ParseReference() error = nil, want multiple URL schemes")
+			}
+			if !errors.Is(err, errdef.ErrInvalidReference) {
+				t.Errorf("ParseReference() error = %v, want ErrInvalidReference", err)
+			}
+			if !strings.Contains(err.Error(), "multiple URL schemes are not supported") {
+				t.Errorf("ParseReference() error = %q, want it to name multiple URL schemes", err)
 			}
 		})
 	}

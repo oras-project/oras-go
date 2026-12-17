@@ -36,6 +36,14 @@ func TestParseResource(t *testing.T) {
 		{name: "oci scheme", input: "oci://example.com/ns", want: Resource{Registry: "example.com", Path: "ns"}},
 		{name: "http scheme", input: "http://example.com/ns", want: Resource{Registry: "example.com", Path: "ns"}},
 		{name: "https scheme", input: "https://example.com/ns", want: Resource{Registry: "example.com", Path: "ns"}},
+		{name: "https scheme whose host starts with http", input: "https://http.example.com/ns", want: Resource{Registry: "http.example.com", Path: "ns"}},
+		{name: "http scheme whose host starts with https", input: "http://https.example.com/ns", want: Resource{Registry: "https.example.com", Path: "ns"}},
+		{name: "uppercase OCI scheme", input: "OCI://example.com/ns", want: Resource{Registry: "example.com", Path: "ns"}},
+		{name: "uppercase HTTP scheme", input: "HTTP://example.com/ns", want: Resource{Registry: "example.com", Path: "ns"}},
+		{name: "uppercase HTTPS scheme", input: "HTTPS://example.com/ns", want: Resource{Registry: "example.com", Path: "ns"}},
+		{name: "mixed-case OCI scheme", input: "OcI://example.com/ns", want: Resource{Registry: "example.com", Path: "ns"}},
+		{name: "mixed-case HTTP scheme", input: "HtTp://example.com/ns", want: Resource{Registry: "example.com", Path: "ns"}},
+		{name: "mixed-case HTTPS scheme", input: "HtTpS://example.com/ns", want: Resource{Registry: "example.com", Path: "ns"}},
 		{name: "trailing slash", input: "https://example.com/", want: Resource{Registry: "example.com"}},
 		{name: "trailing slash on path", input: "example.com/myspace/app/", want: Resource{Registry: "example.com", Path: "myspace/app"}},
 		{name: "uppercase registry", input: "EXAMPLE.com/ns/app", want: Resource{Registry: "example.com", Path: "ns/app"}},
@@ -87,6 +95,30 @@ func TestParseResourceTagDigestError(t *testing.T) {
 			}
 			if !errors.Is(err, errdef.ErrInvalidReference) {
 				t.Errorf("ParseResource(%q) error = %v, want errors.Is(err, ErrInvalidReference)", input, err)
+			}
+		})
+	}
+}
+
+func TestParseResourceRejectsMultipleURLSchemes(t *testing.T) {
+	inputs := []string{
+		"http://https://localhost:5000",
+		"oci://http://https://localhost:5000",
+		"https://https://localhost:5000",
+		"OCI://HTTPS://localhost:5000",
+		"oci://http://",
+	}
+	for _, input := range inputs {
+		t.Run(input, func(t *testing.T) {
+			_, err := ParseResource(input)
+			if err == nil {
+				t.Fatal("ParseResource() error = nil, want multiple URL schemes")
+			}
+			if !errors.Is(err, errdef.ErrInvalidReference) {
+				t.Errorf("ParseResource() error = %v, want ErrInvalidReference", err)
+			}
+			if !strings.Contains(err.Error(), "multiple URL schemes are not supported") {
+				t.Errorf("ParseResource() error = %q, want it to name multiple URL schemes", err)
 			}
 		})
 	}

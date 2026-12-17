@@ -161,6 +161,33 @@ func Test_parseChallenge(t *testing.T) {
 				"hello": `"hello world"`,
 			},
 		},
+		{
+			name:       "bearer challenge with quoted-pairs that are not Go escapes",
+			header:     `Bearer realm="https:\/\/auth.example.io\/token",service="registry\.example\.io",scope="repository:\no\tes:pull"`,
+			wantScheme: SchemeBearer,
+			wantParams: map[string]string{
+				"realm":   "https://auth.example.io/token",
+				"service": "registry.example.io",
+				"scope":   "repository:notes:pull",
+			},
+		},
+		{
+			name:       "bearer challenge with escaped backslash",
+			header:     `Bearer realm="https://auth.example.io/token",service="domain\\registry"`,
+			wantScheme: SchemeBearer,
+			wantParams: map[string]string{
+				"realm":   "https://auth.example.io/token",
+				"service": `domain\registry`,
+			},
+		},
+		{
+			name:       "bad bearer challenge (incomplete quoted-pair)",
+			header:     `Bearer realm="https://auth.example.io/token",service="registry\`,
+			wantScheme: SchemeBearer,
+			wantParams: map[string]string{
+				"realm": "https://auth.example.io/token",
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

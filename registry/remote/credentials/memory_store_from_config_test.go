@@ -163,3 +163,73 @@ func TestMemoryStore_Get_emptyConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestMemoryStore_Get_dockerHubConfig(t *testing.T) {
+	ctx := context.Background()
+	config := []byte(`{"auths":{"https://index.docker.io/v1/":{"auth":"dXNlcm5hbWU6cGFzc3dvcmQ="}}}`)
+	store, err := NewMemoryStoreFromDockerConfig(config)
+	if err != nil {
+		t.Fatalf("NewMemoryStoreFromDockerConfig() error = %v", err)
+	}
+	want := Credential{
+		Username: "username",
+		Password: "password",
+	}
+	// "https://index.docker.io/v1/" is the key the credentials of docker.io
+	// are looked up by, and "index.docker.io" is the key they were stored
+	// under before.
+	for _, serverAddress := range []string{"https://index.docker.io/v1/", "index.docker.io"} {
+		got, err := store.Get(ctx, serverAddress)
+		if err != nil {
+			t.Fatalf("MemoryStore.Get(%q) error = %v", serverAddress, err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("MemoryStore.Get(%q) = %v, want %v", serverAddress, got, want)
+		}
+	}
+}
+
+func TestMemoryStore_Get_dockerHubConfigOtherKeys(t *testing.T) {
+	ctx := context.Background()
+	// "dXNlcm5hbWU6cGFzc3dvcmQ=" is "username:password" and
+	// "b3RoZXI6b3RoZXI=" is "other:other".
+	tests := []struct {
+		name   string
+		config string
+		want   Credential
+	}{
+		{
+			name:   "sentinel key and hostname key",
+			config: `{"auths":{"https://index.docker.io/v1/":{"auth":"dXNlcm5hbWU6cGFzc3dvcmQ="},"index.docker.io":{"auth":"b3RoZXI6b3RoZXI="}}}`,
+			want:   Credential{Username: "username", Password: "password"},
+		},
+		{
+			name:   "sentinel key and http key",
+			config: `{"auths":{"https://index.docker.io/v1/":{"auth":"dXNlcm5hbWU6cGFzc3dvcmQ="},"http://index.docker.io/v1/":{"auth":"b3RoZXI6b3RoZXI="}}}`,
+			want:   Credential{Username: "username", Password: "password"},
+		},
+		{
+			name:   "namespace key only",
+			config: `{"auths":{"index.docker.io/team-a":{"auth":"b3RoZXI6b3RoZXI="}}}`,
+			want:   EmptyCredential,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Map iteration order is random, so try several times.
+			for i := 0; i < 50; i++ {
+				store, err := NewMemoryStoreFromDockerConfig([]byte(tt.config))
+				if err != nil {
+					t.Fatalf("NewMemoryStoreFromDockerConfig() error = %v", err)
+				}
+				got, err := store.Get(ctx, "https://index.docker.io/v1/")
+				if err != nil {
+					t.Fatalf("MemoryStore.Get() error = %v", err)
+				}
+				if !reflect.DeepEqual(got, tt.want) {
+					t.Fatalf("MemoryStore.Get() = %v, want %v", got, tt.want)
+				}
+			}
+		})
+	}
+}

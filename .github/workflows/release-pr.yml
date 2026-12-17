@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Opens the monthly "release: vX.Y.Z" PR for main and v2. Merging it still goes
+# Opens the monthly "release: ORAS Go vX.Y.Z" PR for main and v2. Merging it still goes
 # through review and release.yml, see RELEASING.md.
 name: release-pr
 

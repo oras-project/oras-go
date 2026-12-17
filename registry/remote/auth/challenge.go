@@ -16,7 +16,6 @@ limitations under the License.
 package auth
 
 import (
-	"strconv"
 	"strings"
 )
 
@@ -102,15 +101,11 @@ func parseChallenge(header string) (scheme Scheme, params map[string]string) {
 		}
 
 		if rest[0] == '"' {
-			prefix, err := strconv.QuotedPrefix(rest)
-			if err != nil {
+			var ok bool
+			value, rest, ok = parseQuotedString(rest)
+			if !ok {
 				return
 			}
-			value, err = strconv.Unquote(prefix)
-			if err != nil {
-				return
-			}
-			rest = rest[len(prefix):]
 		} else {
 			value, rest = parseToken(rest)
 			if value == "" {
@@ -142,6 +137,37 @@ func isNotTokenChar(r rune) bool {
 	//       ; any VCHAR, except delimiters
 	return (r < 'A' || r > 'Z') && (r < 'a' || r > 'z') &&
 		(r < '0' || r > '9') && !strings.ContainsRune("!#$%&'*+-.^_`|~", r)
+}
+
+// parseQuotedString parses the quoted-string at the start of s, and returns
+// its value with the quoted-pairs unescaped and the rest of s. ok is false if
+// s does not start with a complete quoted-string.
+//
+// As defined in RFC 9110 section 5.6.4, we have
+//
+//	quoted-string = DQUOTE *( qdtext / quoted-pair ) DQUOTE
+//	quoted-pair   = "\" ( HTAB / SP / VCHAR / obs-text )
+//
+// so a backslash escapes any following character, unlike in Go string
+// literals.
+func parseQuotedString(s string) (value, rest string, ok bool) {
+	if s == "" || s[0] != '"' {
+		return "", s, false
+	}
+	var b strings.Builder
+	for i := 1; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			return b.String(), s[i+1:], true
+		case '\\':
+			i++
+			if i == len(s) {
+				return "", s, false
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return "", s, false
 }
 
 // parseToken finds the next token from the given string. If no token found,
