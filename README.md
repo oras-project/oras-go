@@ -50,7 +50,7 @@ This project follows [Semantic Versioning](https://semver.org/) (`MAJOR`.`MINOR`
 [![Build Status](https://github.com/oras-project/oras-go/actions/workflows/build.yml/badge.svg?event=push&branch=main)](https://github.com/oras-project/oras-go/actions/workflows/build.yml?query=workflow%3Abuild+event%3Apush+branch%3Amain)
 [![codecov](https://codecov.io/gh/oras-project/oras-go/branch/main/graph/badge.svg)](https://codecov.io/gh/oras-project/oras-go)
 
-The [`main`](https://github.com/oras-project/oras-go/tree/main) branch contains the latest stable v3 release and is **recommended for production use**.
+The [`main`](https://github.com/oras-project/oras-go/tree/main) branch is the development branch for `v3`, the current stable major version. `v3` releases are **recommended for production use**.
 
 ### v2 (maintenance)
 
