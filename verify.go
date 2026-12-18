@@ -17,6 +17,7 @@ package oras
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -24,12 +25,20 @@ import (
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3/content"
+	"github.com/oras-project/oras-go/v3/errdef"
 	"github.com/oras-project/oras-go/v3/internal/cas"
 	"github.com/oras-project/oras-go/v3/internal/descriptor"
+	"github.com/oras-project/oras-go/v3/internal/docker"
 	"github.com/oras-project/oras-go/v3/internal/status"
 	"github.com/oras-project/oras-go/v3/internal/syncutil"
 	"golang.org/x/sync/semaphore"
 )
+
+// ErrManifestShape is the error recorded for a manifest whose body does not
+// agree with the descriptor that points to it. It is only reported when
+// [VerifyGraphOptions.ValidateManifestShape] is set, and it wraps
+// [errdef.ErrInvalidMediaType].
+var ErrManifestShape = fmt.Errorf("manifest shape mismatch: %w", errdef.ErrInvalidMediaType)
 
 // DefaultVerifyOptions provides the default VerifyOptions.
 // It is the zero value, provided for convenience. Do not modify it: the
@@ -91,6 +100,22 @@ type VerifyGraphOptions struct {
 	// shared between them. KnownVerified is nil by default, so every node is
 	// freshly verified.
 	KnownVerified *VerifiedSet
+	// ValidateManifestShape additionally checks that the body of each
+	// manifest agrees with the descriptor that points to it. It is off by
+	// default. When set, a manifest is recorded as failed with an error
+	// matching ErrManifestShape if:
+	//   - the body has a mediaType that differs from the descriptor's;
+	//   - the descriptor identifies an index (or a Docker manifest list) but
+	//     the body has no manifests field, or has a config, layers or blobs
+	//     field;
+	//   - the descriptor identifies an image manifest (or a Docker manifest,
+	//     or an artifact manifest) but the body has a manifests field, or has
+	//     no mediaType and none of the config, layers and blobs fields.
+	// The check runs after FindSuccessors succeeds, including a custom
+	// FindSuccessors, and reads the manifest through the same cached
+	// fetcher. Copy does not perform this check, so content that Copy
+	// accepts can fail verification when this option is set.
+	ValidateManifestShape bool
 }
 
 // VerifiedSet records digests that have already passed content integrity
@@ -379,6 +404,12 @@ func verifyGraph(ctx context.Context, src content.ReadOnlyStorage, root ocispec.
 			}
 		}
 
+		if verifyErr == nil && isManifest && opts.ValidateManifestShape {
+			if err := validateManifestShape(ctx, proxy, desc); err != nil {
+				verifyErr = fmt.Errorf("failed to validate %s: %w", desc.Digest, err)
+			}
+		}
+
 		if verifyErr == nil {
 			successors = removeForeignLayers(successors)
 			for _, successor := range successors {
@@ -447,4 +478,46 @@ func verifyGraph(ctx context.Context, src content.ReadOnlyStorage, root ocispec.
 		return report.report(), newCopyError("VerifyGraph", CopyErrorOriginSource, root, err)
 	}
 	return report.report(), nil
+}
+
+// manifestShape holds the fields that tell an image manifest from an index.
+// The fields are kept raw since only their presence matters.
+type manifestShape struct {
+	MediaType string          `json:"mediaType"`
+	Manifests json.RawMessage `json:"manifests"`
+	Config    json.RawMessage `json:"config"`
+	Layers    json.RawMessage `json:"layers"`
+	Blobs     json.RawMessage `json:"blobs"`
+}
+
+// validateManifestShape checks that the body of the manifest identified by
+// desc agrees with desc. The mediaType field of a manifest is optional, so
+// when it is absent the shape of the body decides: an index has manifests,
+// while an image manifest has a config, layers or blobs.
+func validateManifestShape(ctx context.Context, fetcher content.Fetcher, desc ocispec.Descriptor) error {
+	body, err := content.FetchAll(ctx, fetcher, desc)
+	if err != nil {
+		return err
+	}
+	var shape manifestShape
+	if err := json.Unmarshal(body, &shape); err != nil {
+		return fmt.Errorf("%w: %w", ErrManifestShape, err)
+	}
+	if shape.MediaType != "" && shape.MediaType != desc.MediaType {
+		return fmt.Errorf("%w: body media type is %s, but it is described as %s", ErrManifestShape, shape.MediaType, desc.MediaType)
+	}
+
+	hasIndexShape := shape.Manifests != nil
+	hasImageShape := shape.Config != nil || shape.Layers != nil || shape.Blobs != nil
+	switch desc.MediaType {
+	case ocispec.MediaTypeImageIndex, docker.MediaTypeManifestList:
+		if !hasIndexShape || hasImageShape {
+			return fmt.Errorf("%w: described as %s, but the body is not an index", ErrManifestShape, desc.MediaType)
+		}
+	default:
+		if hasIndexShape || (!hasImageShape && shape.MediaType == "") {
+			return fmt.Errorf("%w: described as %s, but the body is not a manifest", ErrManifestShape, desc.MediaType)
+		}
+	}
+	return nil
 }
