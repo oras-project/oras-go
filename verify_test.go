@@ -252,6 +252,10 @@ func TestVerifyGraph_FailureClass(t *testing.T) {
 	ctx := context.Background()
 	src := cas.NewMemory()
 	blob := content.NewDescriptorFromBytes(ocispec.MediaTypeImageLayer, []byte("foo"))
+	badDigest := blob
+	badDigest.Digest = "not-a-digest"
+	negativeSize := blob
+	negativeSize.Size = -1
 	manifest := func(data string) ocispec.Descriptor {
 		desc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, []byte(data))
 		if err := src.Push(ctx, desc, strings.NewReader(data)); err != nil {
@@ -306,6 +310,20 @@ func TestVerifyGraph_FailureClass(t *testing.T) {
 			src:       src,
 			root:      manifest(`{"config":1}`),
 			wantClass: oras.FailureInvalid,
+		},
+		{
+			name:      "invalid root digest",
+			src:       &blobStorage{data: "foo"},
+			root:      badDigest,
+			wantClass: oras.FailureInvalid,
+			wantErr:   digest.ErrDigestInvalidFormat,
+		},
+		{
+			name:      "negative root size",
+			src:       &blobStorage{data: "foo"},
+			root:      negativeSize,
+			wantClass: oras.FailureInvalid,
+			wantErr:   content.ErrTrailingData,
 		},
 		{
 			name:      "invalid successor digest",

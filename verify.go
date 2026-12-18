@@ -172,11 +172,12 @@ const (
 	FailureMissing
 	// FailureCorrupt indicates a digest mismatch or trailing data.
 	FailureCorrupt
-	// FailureInvalid indicates a malformed manifest, index, or successor descriptor.
+	// FailureInvalid indicates a malformed manifest, index, or descriptor.
 	FailureInvalid
 	// FailureUnreadable indicates that the content could not be read or
-	// checked. This includes metadata size limits and short reads, which
-	// may be due to an interrupted transfer.
+	// checked, such as on network or authentication errors. This includes
+	// metadata size limits and short reads, which may be due to an
+	// interrupted transfer.
 	FailureUnreadable
 )
 
@@ -464,7 +465,11 @@ func verifyGraph(ctx context.Context, src content.ReadOnlyStorage, root ocispec.
 
 		var class FailureClass
 		if verifyErr != nil {
-			class = classifyFailure(verifyErr)
+			if desc.Digest.Validate() != nil || desc.Size < 0 {
+				class = FailureInvalid
+			} else {
+				class = classifyFailure(verifyErr)
+			}
 		} else {
 			successors = removeForeignLayers(successors)
 			for _, successor := range successors {
