@@ -187,3 +187,33 @@ func Test_Client_RetryOnConnectionReset(t *testing.T) {
 		t.Errorf("expected attempts 2, got %d", n)
 	}
 }
+
+func Test_Client_RetryNoBody(t *testing.T) {
+	count := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		count++
+		if count == 1 {
+			http.Error(w, "error", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer ts.Close()
+
+	// a request made with http.NoBody has no GetBody
+	req, err := http.NewRequest(http.MethodPost, ts.URL, http.NoBody)
+	if err != nil {
+		t.Fatalf("failed to create test request: %v", err)
+	}
+	resp, err := DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("failed to do test request: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Errorf("expected status code %d, got %d", http.StatusAccepted, resp.StatusCode)
+	}
+	if count != 2 {
+		t.Errorf("expected attempts 2, got %d", count)
+	}
+}

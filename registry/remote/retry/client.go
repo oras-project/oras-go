@@ -69,8 +69,9 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return resp, respErr
 		}
 
-		// rewind the body if possible
-		if req.Body != nil {
+		// rewind the body if possible. http.NoBody needs no rewind, and
+		// requests made with it have no GetBody.
+		if req.Body != nil && req.Body != http.NoBody {
 			if req.GetBody == nil {
 				// body can't be rewound, so we can't retry
 				return resp, respErr
