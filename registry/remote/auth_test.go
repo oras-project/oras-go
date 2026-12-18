@@ -149,8 +149,15 @@ func TestLogin_mixedCaseRegistry(t *testing.T) {
 	if err := Login(context.Background(), s, reg, cred); err != nil {
 		t.Fatalf("Login() error = %v, want nil", err)
 	}
-	if got := s.storage["Example.COM"]; !reflect.DeepEqual(got, cred) {
+	if got := s.storage["example.com"]; !reflect.DeepEqual(got, cred) {
 		t.Fatalf("Stored credential = %v, want %v", got, cred)
+	}
+	got, err := NewCredentialFunc(s)(context.Background(), reg.Reference.Resource())
+	if err != nil {
+		t.Fatalf("NewCredentialFunc() error = %v, want nil", err)
+	}
+	if !reflect.DeepEqual(got, cred) {
+		t.Fatalf("NewCredentialFunc() = %v, want %v", got, cred)
 	}
 }
 

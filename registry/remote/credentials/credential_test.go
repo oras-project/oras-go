@@ -163,7 +163,7 @@ func TestStaticCredential_CaseInsensitive(t *testing.T) {
 		t.Fatalf("StaticCredentialFunc() error = %v, want nil", err)
 	}
 	if cred != expectedCred {
-		t.Errorf("StaticCredentialFunc() = %+v, want %+v", cred, EmptyCredential)
+		t.Errorf("StaticCredentialFunc() = %+v, want %+v", cred, expectedCred)
 	}
 }
 
