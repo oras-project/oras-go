@@ -575,6 +575,13 @@ func TestReference_Host(t *testing.T) {
 			want: "registry-1.docker.io",
 		},
 		{
+			name: "upper-case DOCKER.IO returns registry-1.docker.io",
+			ref: Reference{
+				Registry: "DOCKER.IO",
+			},
+			want: "registry-1.docker.io",
+		},
+		{
 			name: "other registry unchanged",
 			ref: Reference{
 				Registry: "ghcr.io",

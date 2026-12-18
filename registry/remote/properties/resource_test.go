@@ -131,6 +131,7 @@ func TestResourceHost(t *testing.T) {
 		want     string
 	}{
 		{name: "docker hub", resource: Resource{Registry: "docker.io"}, want: "registry-1.docker.io"},
+		{name: "docker hub upper case", resource: Resource{Registry: "DOCKER.IO"}, want: "registry-1.docker.io"},
 		{name: "other registry", resource: Resource{Registry: "ghcr.io"}, want: "ghcr.io"},
 		{name: "registry port", resource: Resource{Registry: "localhost:5000"}, want: "localhost:5000"},
 	}

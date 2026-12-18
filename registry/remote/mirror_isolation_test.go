@@ -175,17 +175,19 @@ func Test_buildCredentialFunc_scopedToItsOwnRegistry(t *testing.T) {
 func Test_buildCredentialFunc_dockerIOAlias(t *testing.T) {
 	cred := credentials.Credential{Username: "user", Password: "secret"}
 	builder := NewClientBuilder()
-	props := &properties.Registry{
-		Reference:  properties.Reference{Registry: "docker.io", Repository: "library/alpine"},
-		Credential: cred,
-	}
+	for _, registry := range []string{"docker.io", "DOCKER.IO"} {
+		props := &properties.Registry{
+			Reference:  properties.Reference{Registry: registry, Repository: "library/alpine"},
+			Credential: cred,
+		}
 
-	got, err := builder.buildCredentialFunc(props)(context.Background(), testRegistryResource("registry-1.docker.io"))
-	if err != nil {
-		t.Fatalf("unexpected error %v", err)
-	}
-	if got != cred {
-		t.Errorf("got %v, want the configured credential for the docker.io alias host", got)
+		got, err := builder.buildCredentialFunc(props)(context.Background(), testRegistryResource("registry-1.docker.io"))
+		if err != nil {
+			t.Fatalf("%s: unexpected error %v", registry, err)
+		}
+		if got != cred {
+			t.Errorf("%s: got %v, want the configured credential for the docker.io alias host", registry, got)
+		}
 	}
 }
 
