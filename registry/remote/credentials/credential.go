@@ -48,15 +48,13 @@ type CredentialFunc func(ctx context.Context, resource properties.Resource) (Cre
 // "example.com" name the same registry; the resource host already has the
 // default port of its scheme removed. A non-default port must match exactly.
 func StaticCredentialFunc(registry string, cred Credential) CredentialFunc {
-	registry = urlutil.StripDefaultPorts(registry)
-	if registry == "docker.io" {
-		// it is expected that traffic targeting "docker.io" will be redirected
-		// to "registry-1.docker.io"
-		// reference: https://github.com/moby/moby/blob/v24.0.0-beta.2/registry/config.go#L25-L48
-		registry = "registry-1.docker.io"
-	}
+	// Normalize the configured registry the same way the request resource is
+	// normalized: lower-cased (registry host names are case-insensitive, so
+	// "DOCKER.IO" and "Example.COM" match) with the Docker Hub endpoint
+	// mapped to "docker.io".
+	registry = urlutil.CanonicalRegistry(urlutil.StripDefaultPorts(registry))
 	return func(_ context.Context, resource properties.Resource) (Credential, error) {
-		if resource.Host() == registry {
+		if urlutil.CanonicalRegistry(resource.Registry) == registry {
 			return cred, nil
 		}
 		return EmptyCredential, nil
