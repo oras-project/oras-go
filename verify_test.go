@@ -34,6 +34,8 @@ import (
 	"github.com/oras-project/oras-go/v3/content/memory"
 	"github.com/oras-project/oras-go/v3/errdef"
 	"github.com/oras-project/oras-go/v3/internal/cas"
+	"github.com/oras-project/oras-go/v3/internal/docker"
+	"github.com/oras-project/oras-go/v3/internal/spec"
 )
 
 type storage struct {
@@ -1097,6 +1099,266 @@ func TestVerifyGraph_CorruptManifest(t *testing.T) {
 	if got := len(report.Verified); got != 0 {
 		t.Errorf("len(report.Verified) = %v, want 0", got)
 	}
+}
+
+func TestVerifyGraph_ValidateManifestShape(t *testing.T) {
+	ctx := context.Background()
+	src := cas.NewMemory()
+	push := func(mediaType string, blob []byte) ocispec.Descriptor {
+		t.Helper()
+		desc := ocispec.Descriptor{
+			MediaType: mediaType,
+			Digest:    digest.FromBytes(blob),
+			Size:      int64(len(blob)),
+		}
+		if err := src.Push(ctx, desc, bytes.NewReader(blob)); err != nil && !errors.Is(err, errdef.ErrAlreadyExists) {
+			t.Fatalf("failed to push test content to src: %v", err)
+		}
+		return desc
+	}
+	config := push(ocispec.MediaTypeImageConfig, []byte("config"))
+	layer := push(ocispec.MediaTypeImageLayer, []byte("foo"))
+	layers := []ocispec.Descriptor{layer}
+	child := push(ocispec.MediaTypeImageManifest, []byte(`{"config":`+mustJSON(t, config)+`,"layers":`+mustJSON(t, layers)+`}`))
+	children := []ocispec.Descriptor{child}
+
+	tests := []struct {
+		name      string
+		mediaType string
+		body      map[string]any
+		// wantDefaultOK is the outcome with the option off, which is the
+		// behavior before the option existed.
+		wantDefaultOK bool
+		// wantShapeErr is whether the root fails with ErrManifestShape when
+		// the option is on.
+		wantShapeErr bool
+	}{
+		{
+			name:          "image manifest without body media type",
+			mediaType:     ocispec.MediaTypeImageManifest,
+			body:          map[string]any{"config": config, "layers": layers},
+			wantDefaultOK: true,
+		},
+		{
+			name:          "image manifest with matching body media type",
+			mediaType:     ocispec.MediaTypeImageManifest,
+			body:          map[string]any{"mediaType": ocispec.MediaTypeImageManifest, "config": config, "layers": layers},
+			wantDefaultOK: true,
+		},
+		{
+			name:          "docker manifest without body media type",
+			mediaType:     docker.MediaTypeManifest,
+			body:          map[string]any{"config": config, "layers": layers},
+			wantDefaultOK: true,
+		},
+		{
+			name:          "index",
+			mediaType:     ocispec.MediaTypeImageIndex,
+			body:          map[string]any{"mediaType": ocispec.MediaTypeImageIndex, "manifests": children},
+			wantDefaultOK: true,
+		},
+		{
+			name:          "empty index",
+			mediaType:     ocispec.MediaTypeImageIndex,
+			body:          map[string]any{"manifests": []ocispec.Descriptor{}},
+			wantDefaultOK: true,
+		},
+		{
+			name:          "index with null manifests",
+			mediaType:     ocispec.MediaTypeImageIndex,
+			body:          map[string]any{"manifests": nil},
+			wantDefaultOK: true,
+		},
+		{
+			name:          "docker manifest list",
+			mediaType:     docker.MediaTypeManifestList,
+			body:          map[string]any{"mediaType": docker.MediaTypeManifestList, "manifests": children},
+			wantDefaultOK: true,
+		},
+		{
+			name:          "artifact manifest",
+			mediaType:     spec.MediaTypeArtifactManifest,
+			body:          map[string]any{"mediaType": spec.MediaTypeArtifactManifest, "blobs": layers},
+			wantDefaultOK: true,
+		},
+		{
+			name:          "artifact manifest without blobs",
+			mediaType:     spec.MediaTypeArtifactManifest,
+			body:          map[string]any{"mediaType": spec.MediaTypeArtifactManifest, "artifactType": "application/vnd.test"},
+			wantDefaultOK: true,
+		},
+		{
+			name:          "image manifest behind index descriptor",
+			mediaType:     ocispec.MediaTypeImageIndex,
+			body:          map[string]any{"config": config, "layers": layers},
+			wantDefaultOK: true, // verified with nothing beneath it
+			wantShapeErr:  true,
+		},
+		{
+			name:          "image manifest behind docker manifest list descriptor",
+			mediaType:     docker.MediaTypeManifestList,
+			body:          map[string]any{"config": config, "layers": layers},
+			wantDefaultOK: true,
+			wantShapeErr:  true,
+		},
+		{
+			name:          "index with image manifest fields",
+			mediaType:     ocispec.MediaTypeImageIndex,
+			body:          map[string]any{"manifests": children, "layers": layers},
+			wantDefaultOK: true,
+			wantShapeErr:  true,
+		},
+		{
+			name:          "index behind image manifest descriptor",
+			mediaType:     ocispec.MediaTypeImageManifest,
+			body:          map[string]any{"manifests": children},
+			wantDefaultOK: false, // fails on the zero-value config descriptor
+			wantShapeErr:  true,
+		},
+		{
+			name:          "image manifest with index fields",
+			mediaType:     ocispec.MediaTypeImageManifest,
+			body:          map[string]any{"config": config, "layers": layers, "manifests": children},
+			wantDefaultOK: true,
+			wantShapeErr:  true,
+		},
+		{
+			name:          "body without media type and manifest fields",
+			mediaType:     spec.MediaTypeArtifactManifest,
+			body:          map[string]any{"artifactType": "application/vnd.test"},
+			wantDefaultOK: true,
+			wantShapeErr:  true,
+		},
+		{
+			name:          "docker body media type behind OCI descriptor",
+			mediaType:     ocispec.MediaTypeImageManifest,
+			body:          map[string]any{"mediaType": docker.MediaTypeManifest, "config": config, "layers": layers},
+			wantDefaultOK: true,
+			wantShapeErr:  true,
+		},
+		{
+			name:          "OCI body media type behind docker descriptor",
+			mediaType:     docker.MediaTypeManifestList,
+			body:          map[string]any{"mediaType": ocispec.MediaTypeImageIndex, "manifests": children},
+			wantDefaultOK: true,
+			wantShapeErr:  true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := push(tt.mediaType, []byte(mustJSON(t, tt.body)))
+
+			// the default is unchanged
+			report, err := oras.VerifyGraph(ctx, src, root, oras.DefaultVerifyGraphOptions)
+			if err != nil {
+				t.Fatalf("VerifyGraph() error = %v, wantErr %v", err, false)
+			}
+			if got := report.OK(); got != tt.wantDefaultOK {
+				t.Errorf("default: report.OK() = %v, want %v; Failed = %v", got, tt.wantDefaultOK, report.Failed)
+			}
+			for _, failed := range report.Failed {
+				if errors.Is(failed.Err, oras.ErrManifestShape) {
+					t.Errorf("default: unexpected ErrManifestShape: %v", failed.Err)
+				}
+			}
+
+			// opt in
+			known := oras.NewVerifiedSet()
+			var postVerifyErr error
+			opts := oras.VerifyGraphOptions{
+				ValidateManifestShape: true,
+				KnownVerified:         known,
+				PostVerify: func(ctx context.Context, desc ocispec.Descriptor, verifyErr error) error {
+					if desc.Digest == root.Digest {
+						postVerifyErr = verifyErr
+					}
+					return nil
+				},
+			}
+			report, err = oras.VerifyGraph(ctx, src, root, opts)
+			if err != nil {
+				t.Fatalf("VerifyGraph() error = %v, wantErr %v", err, false)
+			}
+			if !tt.wantShapeErr {
+				if got := report.OK(); got != tt.wantDefaultOK {
+					t.Errorf("report.OK() = %v, want %v; Failed = %v", got, tt.wantDefaultOK, report.Failed)
+				}
+				return
+			}
+			if got, want := len(report.Failed), 1; got != want {
+				t.Fatalf("len(report.Failed) = %v, want %v; Failed = %v", got, want, report.Failed)
+			}
+			failed := report.Failed[0]
+			if !reflect.DeepEqual(failed.Descriptor, root) {
+				t.Errorf("report.Failed[0].Descriptor = %v, want %v", failed.Descriptor, root)
+			}
+			if !errors.Is(failed.Err, oras.ErrManifestShape) {
+				t.Errorf("report.Failed[0].Err = %v, want %v", failed.Err, oras.ErrManifestShape)
+			}
+			if !errors.Is(failed.Err, errdef.ErrInvalidMediaType) {
+				t.Errorf("report.Failed[0].Err = %v, want %v", failed.Err, errdef.ErrInvalidMediaType)
+			}
+			if !errors.Is(postVerifyErr, oras.ErrManifestShape) {
+				t.Errorf("PostVerify verifyErr = %v, want %v", postVerifyErr, oras.ErrManifestShape)
+			}
+			// a rejected manifest is neither verified nor walked further
+			if got := len(report.Verified); got != 0 {
+				t.Errorf("len(report.Verified) = %v, want 0", got)
+			}
+			if known.Contains(root) {
+				t.Error("KnownVerified contains the rejected manifest")
+			}
+		})
+	}
+
+	t.Run("custom FindSuccessors", func(t *testing.T) {
+		// not JSON, so only a custom FindSuccessors gets past reading it
+		invalid := push(ocispec.MediaTypeImageIndex, []byte("not a manifest"))
+		mislabeled := push(ocispec.MediaTypeImageIndex, []byte(mustJSON(t, map[string]any{"config": config, "layers": layers})))
+		for _, root := range []ocispec.Descriptor{invalid, mislabeled} {
+			opts := oras.VerifyGraphOptions{
+				ValidateManifestShape: true,
+				FindSuccessors: func(ctx context.Context, fetcher content.Fetcher, desc ocispec.Descriptor) ([]ocispec.Descriptor, error) {
+					return nil, nil
+				},
+			}
+			report, err := oras.VerifyGraph(ctx, src, root, opts)
+			if err != nil {
+				t.Fatalf("VerifyGraph() error = %v, wantErr %v", err, false)
+			}
+			if got, want := len(report.Failed), 1; got != want {
+				t.Fatalf("len(report.Failed) = %v, want %v", got, want)
+			}
+			if err := report.Failed[0].Err; !errors.Is(err, oras.ErrManifestShape) {
+				t.Errorf("report.Failed[0].Err = %v, want %v", err, oras.ErrManifestShape)
+			}
+		}
+	})
+
+	t.Run("non-manifest is not checked", func(t *testing.T) {
+		// a blob is opaque, even when it looks like a mislabeled manifest
+		root := push(ocispec.MediaTypeImageLayer, []byte(mustJSON(t, map[string]any{
+			"mediaType": ocispec.MediaTypeImageIndex,
+			"manifests": children,
+		})))
+		report, err := oras.VerifyGraph(ctx, src, root, oras.VerifyGraphOptions{ValidateManifestShape: true})
+		if err != nil {
+			t.Fatalf("VerifyGraph() error = %v, wantErr %v", err, false)
+		}
+		if !report.OK() {
+			t.Errorf("report.OK() = false, want true; Failed = %v", report.Failed)
+		}
+	})
+}
+
+// mustJSON returns the JSON encoding of v.
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
 
 func TestVerify_PartialReportOnAbort(t *testing.T) {
