@@ -103,3 +103,15 @@ func StripDefaultPort(host, scheme string) string {
 func StripDefaultPorts(host string) string {
 	return StripDefaultPort(StripDefaultPort(host, "https"), "http")
 }
+
+// CanonicalRegistry returns the canonical name of a registry host:
+// lower-cased, as registry host names are case-insensitive, with the Docker
+// Hub endpoint mapped back to the name it is addressed by. A port, if
+// present, is kept; callers strip default ports separately.
+func CanonicalRegistry(host string) string {
+	host = strings.ToLower(host)
+	if host == "registry-1.docker.io" {
+		return "docker.io"
+	}
+	return host
+}

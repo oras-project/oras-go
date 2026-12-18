@@ -43,10 +43,7 @@ func Login(ctx context.Context, store credentials.Putter, reg *Registry, cred cr
 	if reg.Reference.Tag != "" || reg.Reference.Digest != "" {
 		return fmt.Errorf("%w: login target must not include a tag or digest", errdef.ErrInvalidReference)
 	}
-	resource := properties.Resource{
-		Registry: reg.Reference.Registry,
-		Path:     reg.Reference.Repository,
-	}
+	resource := reg.Reference.Resource()
 	serverAddress, err := ServerAddressFromResource(resource)
 	if err != nil {
 		return err
