@@ -123,6 +123,9 @@ func TestExtendedVerify_ResumeAfterCorruption(t *testing.T) {
 		t.Fatal("report.OK() = true, want false")
 	}
 	checkDescriptors(t, "report.Failed", failedDescriptors(report.Failed), g.descs, []int{8})
+	if len(report.Failed) == 1 && report.Failed[0].Class != oras.FailureCorrupt {
+		t.Errorf("report.Failed[0].Class = %v, want %v", report.Failed[0].Class, oras.FailureCorrupt)
+	}
 	// on error resume next: everything else is still verified
 	checkDescriptors(t, "report.Verified", report.Verified, g.descs, []int{0, 1, 2, 3, 4, 5, 6, 7, 9})
 }

@@ -162,11 +162,63 @@ func (s *VerifiedSet) Len() int {
 	return len(s.sizes)
 }
 
+// FailureClass describes why a node failed content integrity verification.
+type FailureClass int
+
+const (
+	// FailureUnknown indicates that the failure has not been classified.
+	FailureUnknown FailureClass = iota
+	// FailureMissing indicates that the content was not found.
+	FailureMissing
+	// FailureCorrupt indicates a digest mismatch or trailing data.
+	FailureCorrupt
+	// FailureInvalid indicates a malformed manifest, index, or successor descriptor.
+	FailureInvalid
+	// FailureUnreadable indicates that the content could not be read or
+	// checked. This includes metadata size limits and short reads, which
+	// may be due to an interrupted transfer.
+	FailureUnreadable
+)
+
+// String returns the string representation of the FailureClass.
+func (c FailureClass) String() string {
+	switch c {
+	case FailureMissing:
+		return "missing"
+	case FailureCorrupt:
+		return "corrupt"
+	case FailureInvalid:
+		return "invalid"
+	case FailureUnreadable:
+		return "unreadable"
+	default:
+		return "unknown"
+	}
+}
+
+// classifyFailure classifies an error encountered while reading a node.
+func classifyFailure(err error) FailureClass {
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	switch {
+	case errors.Is(err, errdef.ErrNotFound):
+		return FailureMissing
+	case errors.Is(err, content.ErrMismatchedDigest), errors.Is(err, content.ErrTrailingData):
+		return FailureCorrupt
+	case errors.Is(err, errdef.ErrInvalidDigest), errors.Is(err, ErrManifestShape),
+		errors.As(err, &syntaxErr), errors.As(err, &typeErr):
+		return FailureInvalid
+	default:
+		return FailureUnreadable
+	}
+}
+
 // FailedNode describes a descriptor that failed content integrity
-// verification, together with the error encountered.
+// verification. Class categorizes the failure and Err provides the details.
 type FailedNode struct {
 	Descriptor ocispec.Descriptor
 	Err        error
+	Class      FailureClass
 }
 
 // VerifyGraphReport summarizes the outcome of a VerifyGraph call.
@@ -185,7 +237,7 @@ type VerifyGraphReport struct {
 	// Skipped lists the descriptors that were not re-verified.
 	Skipped []ocispec.Descriptor
 	// Failed lists the descriptors that failed content integrity
-	// verification, together with the error encountered for each.
+	// verification, together with the error and its [FailureClass] for each.
 	Failed []FailedNode
 }
 
@@ -232,9 +284,9 @@ func (r *verifyGraphReport) addSkipped(desc ocispec.Descriptor) {
 	r.mu.Unlock()
 }
 
-func (r *verifyGraphReport) addFailed(desc ocispec.Descriptor, err error) {
+func (r *verifyGraphReport) addFailed(desc ocispec.Descriptor, err error, class FailureClass) {
 	r.mu.Lock()
-	r.failed = append(r.failed, FailedNode{Descriptor: desc, Err: err})
+	r.failed = append(r.failed, FailedNode{Descriptor: desc, Err: err, Class: class})
 	r.mu.Unlock()
 }
 
@@ -410,10 +462,14 @@ func verifyGraph(ctx context.Context, src content.ReadOnlyStorage, root ocispec.
 			}
 		}
 
-		if verifyErr == nil {
+		var class FailureClass
+		if verifyErr != nil {
+			class = classifyFailure(verifyErr)
+		} else {
 			successors = removeForeignLayers(successors)
 			for _, successor := range successors {
 				if err := validateSuccessor(successor); err != nil {
+					class = FailureInvalid
 					verifyErr = fmt.Errorf("invalid successor descriptor: successor media type: %s; successor size: %d; successor digest: %s: %w",
 						successor.MediaType, successor.Size, successor.Digest, err)
 					break
@@ -430,7 +486,7 @@ func verifyGraph(ctx context.Context, src content.ReadOnlyStorage, root ocispec.
 		// record the outcome before PostVerify, so that a PostVerify error
 		// aborting the walk does not lose the node from the report.
 		if verifyErr != nil {
-			report.addFailed(desc, verifyErr)
+			report.addFailed(desc, verifyErr, class)
 		} else {
 			report.addVerified(desc)
 			if opts.KnownVerified != nil {
