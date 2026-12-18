@@ -726,20 +726,21 @@ func (b *ClientBuilder) buildHTTPClient(transport http.RoundTripper) *http.Clien
 // unconditionally would hand it to whichever server the client happened to be
 // talking to.
 func (b *ClientBuilder) buildCredentialFunc(props *properties.Registry) credentials.CredentialFunc {
-	// Match what the transport actually dials: Host() maps the "docker.io"
-	// alias onto "registry-1.docker.io", and the credential func is called with
-	// the request host, from which requestResource already stripped the
-	// default port for the request scheme. Strip it here the same way, so a
-	// reference to "example.com:443" still matches.
+	// Normalize the configured registry the same way the request resource is
+	// normalized: lower-cased (registry host names are case-insensitive, so
+	// "DOCKER.IO" and "Example.COM" match), the Docker Hub endpoint mapped to
+	// "docker.io", and the default port for the scheme stripped, as
+	// requestResource already stripped it from the request host. Host() is
+	// deliberately not used here: it decides where requests are dialed.
 	scheme := "https"
 	if props.Transport.PlainHTTP {
 		scheme = "http"
 	}
-	host := urlutil.StripDefaultPort(props.Reference.Host(), scheme)
+	registry := urlutil.CanonicalRegistry(urlutil.StripDefaultPort(props.Reference.Registry, scheme))
 
 	return func(ctx context.Context, resource properties.Resource) (credentials.Credential, error) {
 		// Credential specified in properties, for its own registry only.
-		if props.Credential != credentials.EmptyCredential && strings.EqualFold(resource.Host(), host) {
+		if props.Credential != credentials.EmptyCredential && urlutil.CanonicalRegistry(resource.Registry) == registry {
 			return props.Credential, nil
 		}
 

@@ -137,6 +137,23 @@ func TestLogin(t *testing.T) {
 	}
 }
 
+func TestLogin_mixedCaseRegistry(t *testing.T) {
+	cred := credentials.Credential{Username: testUsername, Password: testPassword}
+	reg := &Registry{
+		Client: &auth.Client{
+			Client: &http.Client{Transport: basicAuthServer(testUsername, testPassword)},
+		},
+		Reference: properties.Reference{Registry: "Example.COM"},
+	}
+	s := &testStore{}
+	if err := Login(context.Background(), s, reg, cred); err != nil {
+		t.Fatalf("Login() error = %v, want nil", err)
+	}
+	if got := s.storage["Example.COM"]; !reflect.DeepEqual(got, cred) {
+		t.Fatalf("Stored credential = %v, want %v", got, cred)
+	}
+}
+
 func TestLogin_InvalidResource(t *testing.T) {
 	tests := []struct {
 		name    string

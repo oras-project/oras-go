@@ -321,7 +321,7 @@ func (r Reference) ValidateDigest() error {
 // Host returns the host name of the registry.
 // For docker.io, it returns registry-1.docker.io.
 func (r Reference) Host() string {
-	if strings.EqualFold(r.Registry, "docker.io") {
+	if r.Registry == "docker.io" {
 		return "registry-1.docker.io"
 	}
 	return r.Registry

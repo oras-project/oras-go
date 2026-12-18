@@ -175,18 +175,30 @@ func Test_buildCredentialFunc_scopedToItsOwnRegistry(t *testing.T) {
 func Test_buildCredentialFunc_dockerIOAlias(t *testing.T) {
 	cred := credentials.Credential{Username: "user", Password: "secret"}
 	builder := NewClientBuilder()
-	for _, registry := range []string{"docker.io", "DOCKER.IO"} {
+	tests := []struct {
+		registry string
+		resource string
+		want     credentials.Credential
+	}{
+		{"docker.io", "docker.io", cred},
+		{"docker.io", "registry-1.docker.io", cred},
+		{"DOCKER.IO", "docker.io", cred},
+		{"Docker.io", "registry-1.docker.io", cred},
+		{"Example.COM", "example.com", cred},
+		{"DOCKER.IO", "ghcr.io", credentials.EmptyCredential},
+		{"Example.COM", "example.com:5000", credentials.EmptyCredential},
+	}
+	for _, tt := range tests {
 		props := &properties.Registry{
-			Reference:  properties.Reference{Registry: registry, Repository: "library/alpine"},
+			Reference:  properties.Reference{Registry: tt.registry, Repository: "library/alpine"},
 			Credential: cred,
 		}
-
-		got, err := builder.buildCredentialFunc(props)(context.Background(), testRegistryResource("registry-1.docker.io"))
+		got, err := builder.buildCredentialFunc(props)(context.Background(), testRegistryResource(tt.resource))
 		if err != nil {
-			t.Fatalf("%s: unexpected error %v", registry, err)
+			t.Fatalf("%s vs %s: unexpected error %v", tt.registry, tt.resource, err)
 		}
-		if got != cred {
-			t.Errorf("%s: got %v, want the configured credential for the docker.io alias host", registry, got)
+		if got != tt.want {
+			t.Errorf("%s vs %s: got %v, want %v", tt.registry, tt.resource, got, tt.want)
 		}
 	}
 }
