@@ -732,11 +732,16 @@ func (b *ClientBuilder) buildCredentialFunc(props *properties.Registry) credenti
 	// "docker.io", and the default port for the scheme stripped, as
 	// requestResource already stripped it from the request host. Host() is
 	// deliberately not used here: it decides where requests are dialed.
-	scheme := "https"
+	scheme, defaultPort := "https", "443"
 	if props.Transport.PlainHTTP {
-		scheme = "http"
+		scheme, defaultPort = "http", "80"
 	}
 	registry := urlutil.CanonicalRegistry(urlutil.StripDefaultPort(props.Reference.Registry, scheme))
+	if strings.EqualFold(props.Reference.Registry, "docker.io:"+defaultPort) {
+		// A port-qualified "docker.io:443" is not the Docker Hub alias
+		// (Host() leaves it unchanged), so it must not match "docker.io".
+		registry = strings.ToLower(props.Reference.Registry)
+	}
 
 	return func(ctx context.Context, resource properties.Resource) (credentials.Credential, error) {
 		// Credential specified in properties, for its own registry only.
