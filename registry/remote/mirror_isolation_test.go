@@ -187,6 +187,8 @@ func Test_buildCredentialFunc_dockerIOAlias(t *testing.T) {
 		{"Example.COM", "example.com", cred},
 		{"DOCKER.IO", "ghcr.io", credentials.EmptyCredential},
 		{"Example.COM", "example.com:5000", credentials.EmptyCredential},
+		{"docker.io:443", "docker.io", credentials.EmptyCredential},
+		{"DOCKER.IO:443", "registry-1.docker.io", credentials.EmptyCredential},
 	}
 	for _, tt := range tests {
 		props := &properties.Registry{
