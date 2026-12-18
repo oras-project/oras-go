@@ -18,6 +18,8 @@ package oras
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3/content"
@@ -76,6 +78,11 @@ type ExtendedVerifyGraphOptions struct {
 	// It may be called concurrently, so it must be safe for concurrent use.
 	// If FindPredecessors is nil, src.Predecessors will be adapted and used.
 	FindPredecessors func(ctx context.Context, src content.ReadOnlyGraphStorage, desc ocispec.Descriptor) ([]ocispec.Descriptor, error)
+	// OnPredecessorRejected is called when a predecessor returned for node
+	// does not reference node among its successors and is dropped from the
+	// verification traversal. It may be called concurrently, so it must be safe
+	// for concurrent use. Returning a non-nil error aborts the walk.
+	OnPredecessorRejected func(ctx context.Context, node, predecessor ocispec.Descriptor, reason error) error
 }
 
 // ExtendedVerify verifies the directed acyclic graph (DAG) that are reachable from
@@ -145,20 +152,50 @@ func extendedVerifyGraph(ctx context.Context, op string, src content.ReadOnlyGra
 	}
 	limiter := semaphore.NewWeighted(int64(opts.Concurrency))
 
-	roots, truncated, err := findRoots(ctx, op, src, nodes, findRootsOptions{
-		Depth:            opts.Depth,
-		MaxNodes:         opts.MaxNodes,
-		FindPredecessors: opts.FindPredecessors,
-	}, limiter)
-	if err != nil {
-		return nil, err
-	}
-
-	// use caching proxy on non-leaf nodes
+	// use caching proxy on non-leaf nodes before finding roots so predecessor
+	// manifests read to confirm edges are cached for verification.
 	if opts.MaxMetadataBytes <= 0 {
 		opts.MaxMetadataBytes = defaultCopyMaxMetadataBytes
 	}
 	proxy := cas.NewProxyWithLimit(src, cas.NewMemory(), opts.MaxMetadataBytes)
+
+	findSuccessors := opts.FindSuccessors
+	if findSuccessors == nil {
+		findSuccessors = content.Successors
+	}
+
+	confirmPredecessor := func(ctx context.Context, node, predecessor ocispec.Descriptor) (bool, error) {
+		successors, err := findSuccessors(ctx, proxy, predecessor)
+		if err != nil {
+			// Keep predecessors that cannot be fetched or parsed so verifyGraph
+			// visits them and reports their failure in Failed.
+			return true, nil
+		}
+		if slices.ContainsFunc(successors, func(s ocispec.Descriptor) bool { return s.Digest == node.Digest }) {
+			return true, nil
+		}
+		if opts.OnPredecessorRejected != nil {
+			reason := fmt.Errorf("predecessor %s does not reference %s", predecessor.Digest, node.Digest)
+			if err := opts.OnPredecessorRejected(ctx, node, predecessor, reason); err != nil {
+				return false, callbackError{err: err}
+			}
+		}
+		return false, nil
+	}
+
+	roots, truncated, err := findRoots(ctx, op, src, nodes, findRootsOptions{
+		Depth:              opts.Depth,
+		MaxNodes:           opts.MaxNodes,
+		FindPredecessors:   opts.FindPredecessors,
+		ConfirmPredecessor: confirmPredecessor,
+	}, limiter)
+	if err != nil {
+		var cbErr callbackError
+		if errors.As(err, &cbErr) {
+			return newVerifyGraphReport().report(), cbErr.err
+		}
+		return nil, err
+	}
 
 	// track content status
 	tracker := status.NewTracker()

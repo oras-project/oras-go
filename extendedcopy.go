@@ -34,6 +34,18 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
+type callbackError struct {
+	err error
+}
+
+func (e callbackError) Error() string {
+	return e.err.Error()
+}
+
+func (e callbackError) Unwrap() error {
+	return e.err
+}
+
 type findRootsOptions struct {
 	Depth            int
 	MaxNodes         int
@@ -42,6 +54,7 @@ type findRootsOptions struct {
 		content.ReadOnlyGraphStorage,
 		ocispec.Descriptor,
 	) ([]ocispec.Descriptor, error)
+	ConfirmPredecessor func(ctx context.Context, node, predecessor ocispec.Descriptor) (bool, error)
 }
 
 // DefaultExtendedCopyOptions provides the default ExtendedCopyOptions.
@@ -266,10 +279,27 @@ discover:
 			if err != nil {
 				return newCopyError("FindPredecessors", CopyErrorOriginSource, level[i], err)
 			}
+			if opts.ConfirmPredecessor != nil {
+				kept := make([]ocispec.Descriptor, 0, len(predecessors))
+				for _, p := range predecessors {
+					ok, err := opts.ConfirmPredecessor(ctx, level[i], p)
+					if err != nil {
+						return err
+					}
+					if ok {
+						kept = append(kept, p)
+					}
+				}
+				predecessors = kept
+			}
 			results[i] = predecessors
 			return nil
 		}, indices...)
 		if err != nil {
+			var cbErr callbackError
+			if errors.As(err, &cbErr) {
+				return nil, false, err
+			}
 			// On cancellation syncutil.Go returns the context cause, which
 			// drops the CopyError built above.
 			var copyErr *CopyError
