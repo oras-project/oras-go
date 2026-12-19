@@ -147,8 +147,13 @@ func extendedVerifyGraph(ctx context.Context, op string, src content.ReadOnlyGra
 	// track content status
 	tracker := status.NewTracker()
 
+	// track how nodes are reached, across all the roots. The start nodes were
+	// asked for, so they are never reached only through a subject.
+	edges := newEdgeTracker()
+	edges.add("", nodes...)
+
 	// verify the sub-DAGs rooted by the root nodes
-	report := newVerifyGraphReport()
+	report := newVerifyGraphReport(edges)
 
 	err = syncutil.Go(ctx, limiter, func(
 		ctx context.Context,
@@ -167,6 +172,7 @@ func extendedVerifyGraph(ctx context.Context, op string, src content.ReadOnlyGra
 			proxy,
 			limiter,
 			tracker,
+			edges,
 			opts.VerifyGraphOptions,
 		)
 		// merge before checking err: on a walk failure subReport still
