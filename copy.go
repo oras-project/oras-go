@@ -46,6 +46,11 @@ const defaultConcurrency int = 8
 // This can be used to signal that a blob has been made available in the target repository by "Mount()" or some other technique.
 var SkipNode = errors.New("skip node")
 
+// ErrMaxNodesExceeded is wrapped in the [CopyError] returned when extended
+// verification would discover more nodes than
+// [ExtendedVerifyGraphOptions.MaxNodes] allows.
+var ErrMaxNodesExceeded = errors.New("maximum number of nodes exceeded")
+
 // DefaultCopyOptions provides the default CopyOptions.
 // It is the zero value, provided for convenience. Do not modify it: the
 // change would apply to every caller in the process that passes it.
