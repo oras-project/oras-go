@@ -57,6 +57,21 @@ type ExtendedVerifyGraphOptions struct {
 	// When several start nodes are given, the depth is measured from the
 	// nearest start node.
 	Depth int
+	// MaxNodes limits the number of distinct nodes discovered while looking
+	// for the roots: the start nodes plus every predecessor that
+	// FindPredecessors returns. The nodes reached by walking down from a root
+	// are not counted.
+	// If MaxNodes is not specified, or the specified value is less than or
+	// equal to 0, the number of nodes is not limited.
+	// If discovering another node would exceed MaxNodes, discovery stops and
+	// the nodes found so far are verified. The partial report is then
+	// returned along with a [CopyError] wrapping [ErrMaxNodesExceeded], unless
+	// verifying stops with an error of its own, which is returned instead.
+	// A graph of exactly MaxNodes nodes is verified without error.
+	// If the start nodes alone exceed MaxNodes, no predecessor is looked up:
+	// only the start nodes are verified, and the error is returned the same
+	// way.
+	MaxNodes int
 	// FindPredecessors finds the predecessors of the current node.
 	// It may be called concurrently, so it must be safe for concurrent use.
 	// If FindPredecessors is nil, src.Predecessors will be adapted and used.
@@ -130,8 +145,9 @@ func extendedVerifyGraph(ctx context.Context, op string, src content.ReadOnlyGra
 	}
 	limiter := semaphore.NewWeighted(int64(opts.Concurrency))
 
-	roots, err := findRoots(ctx, op, src, nodes, findRootsOptions{
+	roots, truncated, err := findRoots(ctx, op, src, nodes, findRootsOptions{
 		Depth:            opts.Depth,
+		MaxNodes:         opts.MaxNodes,
 		FindPredecessors: opts.FindPredecessors,
 	}, limiter)
 	if err != nil {
@@ -182,6 +198,9 @@ func extendedVerifyGraph(ctx context.Context, op string, src content.ReadOnlyGra
 
 	if err != nil {
 		return report.report(), err
+	}
+	if truncated {
+		return report.report(), newCopyError(op, CopyErrorOriginSource, ocispec.Descriptor{}, ErrMaxNodesExceeded)
 	}
 
 	return report.report(), nil
