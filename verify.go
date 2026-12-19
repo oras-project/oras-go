@@ -27,8 +27,10 @@ import (
 	"github.com/oras-project/oras-go/v3/content"
 	"github.com/oras-project/oras-go/v3/errdef"
 	"github.com/oras-project/oras-go/v3/internal/cas"
+	"github.com/oras-project/oras-go/v3/internal/container/set"
 	"github.com/oras-project/oras-go/v3/internal/descriptor"
 	"github.com/oras-project/oras-go/v3/internal/docker"
+	"github.com/oras-project/oras-go/v3/internal/spec"
 	"github.com/oras-project/oras-go/v3/internal/status"
 	"github.com/oras-project/oras-go/v3/internal/syncutil"
 	"golang.org/x/sync/semaphore"
@@ -216,10 +218,23 @@ func classifyFailure(err error) FailureClass {
 
 // FailedNode describes a descriptor that failed content integrity
 // verification. Class categorizes the failure and Err provides the details.
+//
+// ViaSubjectOnly reports that the walk reached the node only through the
+// subject field of referrers, and never through another edge such as a
+// config, a layer or an entry of an index. It says how the node was reached,
+// not what went wrong. A referrer can outlive its subject, so a node with
+// ViaSubjectOnly set and Class [FailureMissing] is most likely the subject of
+// a stale referrer rather than lost content, and a caller may present it as a
+// warning. A subject that is present but corrupt is still a real failure.
+// ViaSubjectOnly is false for the roots and the start nodes of the walk. Only
+// the edges the walk followed count: an edge from a manifest that was skipped
+// or could not be read, or one not reached before the walk stopped with an
+// error, is unknown.
 type FailedNode struct {
-	Descriptor ocispec.Descriptor
-	Err        error
-	Class      FailureClass
+	Descriptor     ocispec.Descriptor
+	Err            error
+	Class          FailureClass
+	ViaSubjectOnly bool
 }
 
 // VerifyGraphReport summarizes the outcome of a VerifyGraph call.
@@ -255,21 +270,28 @@ type verifyGraphReport struct {
 	verified []ocispec.Descriptor
 	skipped  []ocispec.Descriptor
 	failed   []FailedNode
+	edges    *edgeTracker
 }
 
-func newVerifyGraphReport() *verifyGraphReport {
-	return &verifyGraphReport{}
+func newVerifyGraphReport(edges *edgeTracker) *verifyGraphReport {
+	return &verifyGraphReport{edges: edges}
 }
 
-// report returns a snapshot of the accumulated results.
+// report returns a snapshot of the accumulated results. ViaSubjectOnly is
+// set from the edges recorded so far, since an edge to a failed node can be
+// followed after the node failed.
 func (r *verifyGraphReport) report() *VerifyGraphReport {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	failed := append([]FailedNode(nil), r.failed...)
+	for i := range failed {
+		failed[i].ViaSubjectOnly = r.edges.viaSubjectOnly(failed[i].Descriptor.Digest)
+	}
 	return &VerifyGraphReport{
 		Verified: append([]ocispec.Descriptor(nil), r.verified...),
 		Skipped:  append([]ocispec.Descriptor(nil), r.skipped...),
-		Failed:   append([]FailedNode(nil), r.failed...),
+		Failed:   failed,
 	}
 }
 
@@ -303,6 +325,47 @@ func (r *verifyGraphReport) merge(other *VerifyGraphReport) {
 	r.verified = append(r.verified, other.Verified...)
 	r.skipped = append(r.skipped, other.Skipped...)
 	r.failed = append(r.failed, other.Failed...)
+}
+
+// edgeTracker records how the nodes of a graph are reached while it is
+// verified: through the subject field of a referrer, through any other edge,
+// or both. It is safe for concurrent use, and is shared by all the walks
+// whose results are merged into one report.
+type edgeTracker struct {
+	mu        sync.Mutex
+	bySubject set.Set[digest.Digest]
+	byOther   set.Set[digest.Digest]
+}
+
+func newEdgeTracker() *edgeTracker {
+	return &edgeTracker{
+		bySubject: set.New[digest.Digest](),
+		byOther:   set.New[digest.Digest](),
+	}
+}
+
+// add records an edge to each of nodes. The first node whose digest is
+// subject is reached through the subject link, and every other node, a
+// second one with that digest included, through a normal edge. With an
+// empty subject, as for the root, every node is reached normally.
+func (t *edgeTracker) add(subject digest.Digest, nodes ...ocispec.Descriptor) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, node := range nodes {
+		if subject != "" && node.Digest == subject {
+			t.bySubject.Add(node.Digest)
+			subject = ""
+		} else {
+			t.byOther.Add(node.Digest)
+		}
+	}
+}
+
+// viaSubjectOnly reports whether every edge recorded to dgst is a subject link.
+func (t *edgeTracker) viaSubjectOnly(dgst digest.Digest) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.bySubject.Contains(dgst) && !t.byOther.Contains(dgst)
 }
 
 // VerifyReport is the result of Verify. It embeds the VerifyGraphReport for
@@ -355,7 +418,7 @@ func Verify(ctx context.Context, src ReadOnlyTarget, ref string, opts VerifyOpti
 		return ocispec.Descriptor{}, nil, err
 	}
 
-	graphReport, err := verifyGraph(ctx, src, root, proxy, nil, nil, opts.VerifyGraphOptions)
+	graphReport, err := verifyGraph(ctx, src, root, proxy, nil, nil, nil, opts.VerifyGraphOptions)
 
 	// report holds whatever was verified before the walk stopped, so it
 	// is returned along with the error.
@@ -373,16 +436,17 @@ func VerifyGraph(ctx context.Context, src content.ReadOnlyStorage, root ocispec.
 		return nil, newCopyError("VerifyGraph", CopyErrorOriginSource, ocispec.Descriptor{}, errors.New("nil source target"))
 	}
 
-	return verifyGraph(ctx, src, root, nil, nil, nil, opts)
+	return verifyGraph(ctx, src, root, nil, nil, nil, nil, opts)
 }
 
 // verifyGraph does the actual work of VerifyGraph, with specified caching,
-// concurrency limiter and tracker, mirroring copyGraph's structure. proxy,
-// limiter and tracker may each be nil, in which case a fresh one is created;
-// callers that already have a proxy warmed up by resolveRoot (i.e. Verify)
-// pass it through so the root node it cached is not re-fetched.
+// concurrency limiter, tracker and edge tracker, mirroring copyGraph's
+// structure. proxy, limiter, tracker and edges may each be nil, in which case
+// a fresh one is created; callers that already have a proxy warmed up by
+// resolveRoot (i.e. Verify) pass it through so the root node it cached is not
+// re-fetched.
 func verifyGraph(ctx context.Context, src content.ReadOnlyStorage, root ocispec.Descriptor,
-	proxy *cas.Proxy, limiter *semaphore.Weighted, tracker *status.Tracker, opts VerifyGraphOptions) (*VerifyGraphReport, error) {
+	proxy *cas.Proxy, limiter *semaphore.Weighted, tracker *status.Tracker, edges *edgeTracker, opts VerifyGraphOptions) (*VerifyGraphReport, error) {
 	if proxy == nil {
 		// use a caching proxy on non-leaf nodes, exactly as copyGraph does,
 		// so that a manifest fetched to discover its successors is not
@@ -401,7 +465,11 @@ func verifyGraph(ctx context.Context, src content.ReadOnlyStorage, root ocispec.
 	if tracker == nil {
 		tracker = status.NewTracker()
 	}
-	report := newVerifyGraphReport()
+	if edges == nil {
+		edges = newEdgeTracker()
+	}
+	edges.add("", root)
+	report := newVerifyGraphReport(edges)
 
 	if opts.FindSuccessors == nil {
 		opts.FindSuccessors = content.Successors
@@ -516,6 +584,10 @@ func verifyGraph(ctx context.Context, src content.ReadOnlyStorage, root ocispec.
 			return nil
 		}
 
+		// record the edges before dispatching, so that an edge to a node that
+		// another edge reached first still counts.
+		edges.add(subjectOf(ctx, proxy, desc), successors...)
+
 		// process successors and wait for them to complete
 		region.End()
 		if err := syncutil.Go(ctx, limiter, fn, successors...); err != nil {
@@ -539,6 +611,25 @@ func verifyGraph(ctx context.Context, src content.ReadOnlyStorage, root ocispec.
 		return report.report(), newCopyError("VerifyGraph", CopyErrorOriginSource, root, err)
 	}
 	return report.report(), nil
+}
+
+// subjectOf returns the digest of the subject of the manifest identified by
+// desc, or an empty digest if it has none. Only the manifest types whose
+// subject [content.Successors] follows are read. The subject only refines
+// the report, so if the manifest cannot be read, every edge counts as a
+// normal one.
+func subjectOf(ctx context.Context, fetcher content.Fetcher, desc ocispec.Descriptor) digest.Digest {
+	switch desc.MediaType {
+	case ocispec.MediaTypeImageManifest, ocispec.MediaTypeImageIndex, spec.MediaTypeArtifactManifest:
+		var manifest struct {
+			Subject *ocispec.Descriptor `json:"subject"`
+		}
+		body, err := content.FetchAll(ctx, fetcher, desc)
+		if err == nil && json.Unmarshal(body, &manifest) == nil && manifest.Subject != nil {
+			return manifest.Subject.Digest
+		}
+	}
+	return ""
 }
 
 // manifestShape holds the fields that tell an image manifest from an index.
