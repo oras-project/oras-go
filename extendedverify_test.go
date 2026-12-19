@@ -716,6 +716,91 @@ func TestExtendedVerifyGraph_ResumeAfterCorruption(t *testing.T) {
 	})
 }
 
+func TestExtendedVerifyGraph_ViaSubjectOnly(t *testing.T) {
+	ctx := context.Background()
+	missing := content.NewDescriptorFromBytes(ocispec.MediaTypeImageLayer, []byte("missing"))
+	newGraph := func(t *testing.T, layerOwner bool) *extendedVerifyGraph {
+		g := &extendedVerifyGraph{t: t}
+		g.appendBlob(ocispec.MediaTypeImageConfig, []byte("config")) // Blob 0
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("foo"))     // Blob 1
+		g.generateManifest(&missing, g.descs[0], g.descs[1])         // Blob 2 (root)
+		if layerOwner {
+			g.generateManifest(nil, g.descs[0], g.descs[1], missing) // Blob 3 (root)
+		}
+		return g
+	}
+
+	tests := []struct {
+		name        string
+		layerOwner  bool
+		fromMissing bool
+		// blocked is the index of a root that is not verified before the
+		// missing node is, or 0 for none.
+		blocked int
+		want    bool
+	}{
+		{name: "missing subject of a root", want: true},
+		{name: "missing subject that is a layer of another root, subject edge first", layerOwner: true, blocked: 3},
+		{name: "missing subject that is a layer of another root, layer edge first", layerOwner: true, blocked: 2},
+		{name: "missing subject that is the start node", fromMissing: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := newGraph(t, tt.layerOwner)
+			src := g.push()
+			node := g.descs[1]
+			if tt.fromMissing {
+				node = missing
+			}
+			var opts oras.ExtendedVerifyGraphOptions
+			if tt.blocked != 0 {
+				opts.VerifyGraphOptions = verifyAfter(g.descs[tt.blocked], missing)
+			}
+			report, err := oras.ExtendedVerifyGraph(ctx, src, node, opts)
+			if err != nil {
+				t.Fatalf("ExtendedVerifyGraph() error = %v", err)
+			}
+			if report.OK() {
+				t.Error("report.OK() = true, want false")
+			}
+			checkDescriptors(t, "report.Verified", report.Verified, g.descs, makeRange(0, len(g.descs)-1))
+			if got, want := len(report.Failed), 1; got != want {
+				t.Fatalf("len(report.Failed) = %v, want %v; Failed = %v", got, want, report.Failed)
+			}
+			failed := report.Failed[0]
+			if got, want := failed.Descriptor.Digest, missing.Digest; got != want {
+				t.Errorf("report.Failed[0].Descriptor.Digest = %v, want %v", got, want)
+			}
+			if got, want := failed.Class, oras.FailureMissing; got != want {
+				t.Errorf("report.Failed[0].Class = %v, want %v", got, want)
+			}
+			if got := failed.ViaSubjectOnly; got != tt.want {
+				t.Errorf("report.Failed[0].ViaSubjectOnly = %v, want %v", got, tt.want)
+			}
+		})
+	}
+
+	t.Run("root that another root refers to as its subject", func(t *testing.T) {
+		g := &extendedVerifyGraph{t: t}
+		g.appendBlob(ocispec.MediaTypeImageConfig, []byte("config")) // Blob 0
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("foo"))     // Blob 1
+		g.generateManifest(nil, g.descs[0], g.descs[1])              // Blob 2 (root)
+		g.generateManifest(&g.descs[2], g.descs[0], g.descs[1])      // Blob 3 (root)
+		src := &graphTarget{ReadOnlyGraphTarget: g.push(), digest: g.descs[2].Digest}
+		// at depth 1 both predecessors of Blob 1 are roots, although Blob 3
+		// also reaches Blob 2 through its subject
+		opts := oras.ExtendedVerifyGraphOptions{Depth: 1}
+		report, err := oras.ExtendedVerifyGraph(ctx, src, g.descs[1], opts)
+		if err != nil {
+			t.Fatalf("ExtendedVerifyGraph() error = %v", err)
+		}
+		checkDescriptors(t, "report.Failed", failedDescriptors(report.Failed), g.descs, []int{2})
+		if len(report.Failed) == 1 && report.Failed[0].ViaSubjectOnly {
+			t.Error("report.Failed[0].ViaSubjectOnly = true, want false")
+		}
+	})
+}
+
 func TestExtendedVerifyGraph_WithOptions(t *testing.T) {
 	g := newReferrerGraph(t)
 	src := g.push()
