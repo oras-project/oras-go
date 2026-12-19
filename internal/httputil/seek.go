@@ -48,11 +48,20 @@ type readSeekCloser struct {
 // NewReadSeekCloser returns a seeker to make the HTTP response seekable.
 // Callers should ensure that the server supports Range request.
 func NewReadSeekCloser(client Client, req *http.Request, respBody io.ReadCloser, size int64) io.ReadSeekCloser {
+	return NewReadSeekCloserAt(client, req, respBody, size, 0)
+}
+
+// NewReadSeekCloserAt returns a seeker positioned at offset.
+// respBody must already yield the bytes from offset to the end of the content.
+// Callers should ensure that the server supports Range request.
+func NewReadSeekCloserAt(client Client, req *http.Request, respBody io.ReadCloser, size, offset int64) io.ReadSeekCloser {
 	return &readSeekCloser{
-		client: client,
-		req:    req,
-		rc:     respBody,
-		size:   size,
+		client:   client,
+		req:      req,
+		rc:       respBody,
+		size:     size,
+		offset:   offset,
+		rcOffset: offset,
 	}
 }
 
@@ -140,6 +149,15 @@ func checkContentRange(contentRange string, offset, size int64) error {
 		}
 	}
 	return nil
+}
+
+// CheckPartialContentRange checks the Content-Range of a 206 response.
+// Unlike checkContentRange, a missing Content-Range is an error.
+func CheckPartialContentRange(contentRange string, offset, size int64) error {
+	if contentRange == "" {
+		return errors.New("missing Content-Range header")
+	}
+	return checkContentRange(contentRange, offset, size)
 }
 
 // Seek sets the offset for the next Read without sending any request, so
