@@ -36,6 +36,7 @@ import (
 
 type findRootsOptions struct {
 	Depth            int
+	MaxNodes         int
 	FindPredecessors func(
 		context.Context,
 		content.ReadOnlyGraphStorage,
@@ -162,7 +163,7 @@ func extendedCopyGraph(ctx context.Context, op string, src content.ReadOnlyGraph
 	}
 	limiter := semaphore.NewWeighted(int64(opts.Concurrency))
 
-	roots, err := findRoots(ctx, op, src, nodes, findRootsOptions{
+	roots, _, err := findRoots(ctx, op, src, nodes, findRootsOptions{
 		Depth:            opts.Depth,
 		FindPredecessors: opts.FindPredecessors,
 	}, limiter)
@@ -198,9 +199,15 @@ func extendedCopyGraph(ctx context.Context, op string, src content.ReadOnlyGraph
 // All start nodes are at depth 0, duplicates are collapsed, and a start node
 // that is reachable from another start node is still visited only once.
 // It returns an error if nodes is empty.
-func findRoots(ctx context.Context, op string, storage content.ReadOnlyGraphStorage, nodes []ocispec.Descriptor, opts findRootsOptions, limiter *semaphore.Weighted) ([]ocispec.Descriptor, error) {
+//
+// If opts.MaxNodes is positive and discovering another node would exceed
+// it, discovery stops: as at the depth limit, the nodes of the current level
+// and the predecessors queued so far become roots, and the returned bool is
+// true. If the start nodes alone exceed opts.MaxNodes, they are returned as
+// the roots without any lookup.
+func findRoots(ctx context.Context, op string, storage content.ReadOnlyGraphStorage, nodes []ocispec.Descriptor, opts findRootsOptions, limiter *semaphore.Weighted) ([]ocispec.Descriptor, bool, error) {
 	if len(nodes) == 0 {
-		return nil, newCopyError(op, CopyErrorOriginSource, ocispec.Descriptor{}, errors.New("at least one start node is required"))
+		return nil, false, newCopyError(op, CopyErrorOriginSource, ocispec.Descriptor{}, errors.New("at least one start node is required"))
 
 	}
 
@@ -231,7 +238,13 @@ func findRoots(ctx context.Context, op string, storage content.ReadOnlyGraphStor
 			level = append(level, node)
 		}
 	}
+	// the start nodes alone exceed the limit: look up no predecessor
+	if opts.MaxNodes > 0 && len(visited) > opts.MaxNodes {
+		return level, true, nil
+	}
 
+	truncated := false
+discover:
 	for depth := 0; len(level) > 0; depth++ {
 		// stop finding predecessors if the target depth is reached
 		if opts.Depth > 0 && depth == opts.Depth {
@@ -261,9 +274,9 @@ func findRoots(ctx context.Context, op string, storage content.ReadOnlyGraphStor
 			// drops the CopyError built above.
 			var copyErr *CopyError
 			if !errors.As(err, &copyErr) {
-				return nil, newCopyError("FindPredecessors", CopyErrorOriginSource, ocispec.Descriptor{}, err)
+				return nil, false, newCopyError("FindPredecessors", CopyErrorOriginSource, ocispec.Descriptor{}, err)
 			}
-			return nil, err
+			return nil, false, err
 		}
 
 		// Merge the results in order, so the outcome does not depend on which
@@ -280,10 +293,22 @@ func findRoots(ctx context.Context, op string, storage content.ReadOnlyGraphStor
 			// Queue predecessor nodes for the next depth and keep finding.
 			for _, predecessor := range predecessors {
 				predecessorKey := descriptor.FromOCI(predecessor)
-				if !visited.Contains(predecessorKey) {
-					visited.Add(predecessorKey)
-					next = append(next, predecessor)
+				if visited.Contains(predecessorKey) {
+					continue
 				}
+				if opts.MaxNodes > 0 && len(visited) >= opts.MaxNodes {
+					// stop discovering, as at the depth limit
+					for _, root := range level {
+						addRoot(descriptor.FromOCI(root), root)
+					}
+					for _, root := range next {
+						addRoot(descriptor.FromOCI(root), root)
+					}
+					truncated = true
+					break discover
+				}
+				visited.Add(predecessorKey)
+				next = append(next, predecessor)
 			}
 		}
 
@@ -297,7 +322,7 @@ func findRoots(ctx context.Context, op string, storage content.ReadOnlyGraphStor
 	for _, root := range rootMap {
 		roots = append(roots, root)
 	}
-	return roots, nil
+	return roots, truncated, nil
 }
 
 // FilterAnnotation configures opts.FindPredecessors to filter the predecessors
