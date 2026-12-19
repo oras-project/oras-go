@@ -378,3 +378,53 @@ func TestLoadCertsDirFromPaths_HostWithPort(t *testing.T) {
 		t.Errorf("LoadCertsDirFromPaths(localhost) = %+v, want nil", cd)
 	}
 }
+
+func TestLoadCertsDirFromPaths_IPv6Host(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a directory name cannot contain a colon on Windows")
+	}
+	tmpDir := t.TempDir()
+	host := "[::1]:5000"
+	hostDir := filepath.Join(tmpDir, host)
+	if err := os.MkdirAll(hostDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	caCertPath := filepath.Join(hostDir, "ca.crt")
+	certPath := filepath.Join(hostDir, "client.cert")
+	keyPath := filepath.Join(hostDir, "client.key")
+	for _, path := range []string{caCertPath, certPath, keyPath} {
+		if err := os.WriteFile(path, []byte("test data"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := LoadCertsDirFromPaths(host, []string{tmpDir})
+	if err != nil {
+		t.Fatalf("LoadCertsDirFromPaths() error: %v", err)
+	}
+	want := &CertsDir{CACertPaths: []string{caCertPath}, ClientCert: certPath, ClientKey: keyPath}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("LoadCertsDirFromPaths(%q) = %+v, want %+v", host, got, want)
+	}
+}
+
+func TestLoadCertsDirFromPaths_BaseDirWithGlobCharacters(t *testing.T) {
+	baseDir := filepath.Join(t.TempDir(), "certs[1]")
+	hostDir := filepath.Join(baseDir, "example.com")
+	if err := os.MkdirAll(hostDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	caCertPath := filepath.Join(hostDir, "ca.crt")
+	if err := os.WriteFile(caCertPath, []byte("ca-cert-data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := LoadCertsDirFromPaths("example.com", []string{baseDir})
+	if err != nil {
+		t.Fatalf("LoadCertsDirFromPaths() error: %v", err)
+	}
+	want := &CertsDir{CACertPaths: []string{caCertPath}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("LoadCertsDirFromPaths() = %+v, want %+v", got, want)
+	}
+}

@@ -19,7 +19,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/configpaths"
@@ -82,19 +81,9 @@ func LoadCertsDirFromPaths(host string, baseDirs []string) (*CertsDir, error) {
 			continue
 		}
 
-		// Discover .crt files (CA certificates).
-		crtFiles, err := filepath.Glob(filepath.Join(hostDir, "*.crt"))
-		if err != nil {
-			return nil, err
-		}
-		sort.Strings(crtFiles)
-
-		// Discover .cert files (client certificates).
-		certFiles, err := filepath.Glob(filepath.Join(hostDir, "*.cert"))
-		if err != nil {
-			return nil, err
-		}
-		sort.Strings(certFiles)
+		// Discover .crt files (CA certificates) and .cert files (client
+		// certificates).
+		crtFiles, certFiles := listCertFiles(hostDir)
 
 		if len(crtFiles) == 0 && len(certFiles) == 0 {
 			continue
@@ -137,4 +126,27 @@ func (cd *CertsDir) ApplyToTransport(t *properties.Transport) {
 	if cd.ClientKey != "" && t.Key == "" {
 		t.Key = cd.ClientKey
 	}
+}
+
+// listCertFiles returns the paths of the *.crt and *.cert files in dir, each
+// sorted by name. The directory is listed rather than globbed, because a host
+// such as the IPv6 address [::1]:5000 contains characters that a glob pattern
+// would interpret.
+func listCertFiles(dir string) (crtFiles, certFiles []string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		// As with filepath.Glob, an unreadable directory holds no files.
+		return nil, nil
+	}
+	// os.ReadDir returns the entries sorted by file name.
+	for _, entry := range entries {
+		name := entry.Name()
+		switch {
+		case strings.HasSuffix(name, ".crt"):
+			crtFiles = append(crtFiles, filepath.Join(dir, name))
+		case strings.HasSuffix(name, ".cert"):
+			certFiles = append(certFiles, filepath.Join(dir, name))
+		}
+	}
+	return crtFiles, certFiles
 }
