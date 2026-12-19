@@ -18,10 +18,12 @@ package oras_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"sync/atomic"
 	"testing"
 
+	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3"
 	"github.com/oras-project/oras-go/v3/content"
@@ -206,6 +208,33 @@ func TestExtendedVerify_CopyError(t *testing.T) {
 		}
 	})
 
+	t.Run("max nodes exceeded", func(t *testing.T) {
+		g := newReferrerGraph(t)
+		src := g.push()
+		ref := "foobar"
+		if err := src.Tag(ctx, g.descs[3], ref); err != nil {
+			t.Fatal("fail to tag root node", err)
+		}
+
+		opts := oras.ExtendedVerifyOptions{
+			ExtendedVerifyGraphOptions: oras.ExtendedVerifyGraphOptions{MaxNodes: 1},
+		}
+		gotDesc, report, err := oras.ExtendedVerify(ctx, src, ref, opts)
+		if report == nil {
+			t.Fatalf("ExtendedVerify() report = nil, want the partial report; error = %v", err)
+		}
+		// the error is raised by the ExtendedVerifyGraph call inside
+		checkMaxNodesExceeded(t, "ExtendedVerifyGraph", report.VerifyGraphReport, err)
+		if !reflect.DeepEqual(gotDesc, g.descs[3]) {
+			t.Errorf("ExtendedVerify() = %v, want %v", gotDesc, g.descs[3])
+		}
+		if !reflect.DeepEqual(report.Node, g.descs[3]) {
+			t.Errorf("report.Node = %v, want %v", report.Node, g.descs[3])
+		}
+		// the referrers descs[5] and descs[9] are not discovered
+		checkDescriptors(t, "report.Verified", report.Verified, g.descs, makeRange(0, 3))
+	})
+
 	t.Run("walk aborted by PostVerify", func(t *testing.T) {
 		g := newReferrerGraph(t)
 		src := g.push()
@@ -313,6 +342,247 @@ func TestExtendedVerifyGraph_WithDepthOption(t *testing.T) {
 				t.Fatalf("report.OK() = false, want true; Failed = %v", report.Failed)
 			}
 			checkDescriptors(t, "report.Verified", report.Verified, g.descs, tt.wantVerified)
+		})
+	}
+}
+
+// checkMaxNodesExceeded checks that err is a CopyError of op wrapping
+// ErrMaxNodesExceeded, returned along with the partial report.
+func checkMaxNodesExceeded(t *testing.T, op string, report *oras.VerifyGraphReport, err error) {
+	t.Helper()
+	if !errors.Is(err, oras.ErrMaxNodesExceeded) {
+		t.Fatalf("%s() error = %v, wantErr %v", op, err, oras.ErrMaxNodesExceeded)
+	}
+	var copyErr *oras.CopyError
+	if !errors.As(err, &copyErr) {
+		t.Fatalf("%s() error is not a CopyError: %v", op, err)
+	}
+	if copyErr.Op != op {
+		t.Errorf("CopyError op = %v, want %v", copyErr.Op, op)
+	}
+	if want := oras.CopyErrorOriginSource; copyErr.Origin != want {
+		t.Errorf("CopyError origin = %v, want %v", copyErr.Origin, want)
+	}
+	if report == nil {
+		t.Fatalf("%s() report = nil, want the partial report", op)
+	}
+}
+
+// countingFindPredecessors returns a FindPredecessors that counts its calls
+// in calls.
+func countingFindPredecessors(calls *int64) func(context.Context, content.ReadOnlyGraphStorage, ocispec.Descriptor) ([]ocispec.Descriptor, error) {
+	return func(ctx context.Context, src content.ReadOnlyGraphStorage, desc ocispec.Descriptor) ([]ocispec.Descriptor, error) {
+		atomic.AddInt64(calls, 1)
+		return src.Predecessors(ctx, desc)
+	}
+}
+
+func TestExtendedVerifyGraph_WithMaxNodesOption(t *testing.T) {
+	ctx := context.Background()
+	// subject has 5 referrers, so 6 nodes are discovered without a limit.
+	g := newMultiStartGraph(t)
+	subject := g.manifest("subject", nil)
+	referrers := make([]ocispec.Descriptor, 5)
+	for i := range referrers {
+		referrers[i] = g.manifest(fmt.Sprintf("referrer-%d", i), &subject)
+	}
+
+	tests := []struct {
+		name     string
+		maxNodes int
+		wantErr  bool
+		// the store lists the referrers in no fixed order, so only the
+		// number of verified referrers is checked
+		wantReferrers int
+		wantCalls     int64
+	}{
+		{name: "default 0 is unlimited", maxNodes: 0, wantReferrers: 5, wantCalls: 6},
+		{name: "negative is unlimited", maxNodes: -1, wantReferrers: 5, wantCalls: 6},
+		{name: "above the limit", maxNodes: 7, wantReferrers: 5, wantCalls: 6},
+		{name: "exactly at the limit", maxNodes: 6, wantReferrers: 5, wantCalls: 6},
+		{name: "one over the limit", maxNodes: 5, wantErr: true, wantReferrers: 4, wantCalls: 1},
+		{name: "start node only", maxNodes: 1, wantErr: true, wantReferrers: 0, wantCalls: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls int64
+			opts := oras.ExtendedVerifyGraphOptions{
+				MaxNodes:         tt.maxNodes,
+				FindPredecessors: countingFindPredecessors(&calls),
+			}
+			report, err := oras.ExtendedVerifyGraph(ctx, g.store, subject, opts)
+			if tt.wantErr {
+				checkMaxNodesExceeded(t, "ExtendedVerifyGraph", report, err)
+			} else if err != nil {
+				t.Fatalf("ExtendedVerifyGraph() error = %v, wantErr %v", err, false)
+			}
+			checkVerifiedNodes(t, report, []ocispec.Descriptor{subject}, nil)
+			verified := make(map[digest.Digest]bool, len(report.Verified))
+			for _, desc := range report.Verified {
+				verified[desc.Digest] = true
+			}
+			var gotReferrers int
+			for _, r := range referrers {
+				if verified[r.Digest] {
+					gotReferrers++
+				}
+			}
+			if gotReferrers != tt.wantReferrers {
+				t.Errorf("verified %d referrers, want %d", gotReferrers, tt.wantReferrers)
+			}
+			// discovery stops once the limit is reached
+			if got := atomic.LoadInt64(&calls); got != tt.wantCalls {
+				t.Errorf("count(FindPredecessors()) = %v, want %v", got, tt.wantCalls)
+			}
+		})
+	}
+
+	t.Run("walk error takes precedence", func(t *testing.T) {
+		wantErr := errors.New("PostVerify error")
+		opts := oras.ExtendedVerifyGraphOptions{
+			VerifyGraphOptions: oras.VerifyGraphOptions{
+				PostVerify: func(context.Context, ocispec.Descriptor, error) error {
+					return wantErr
+				},
+			},
+			MaxNodes: 1,
+		}
+		report, err := oras.ExtendedVerifyGraph(ctx, g.store, subject, opts)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("ExtendedVerifyGraph() error = %v, wantErr %v", err, wantErr)
+		}
+		if errors.Is(err, oras.ErrMaxNodesExceeded) {
+			t.Errorf("ExtendedVerifyGraph() error = %v, want it not to wrap %v", err, oras.ErrMaxNodesExceeded)
+		}
+		if report == nil {
+			t.Error("ExtendedVerifyGraph() report = nil, want the partial report")
+		}
+	})
+}
+
+func TestExtendedVerifyGraph_WithMaxNodesAndDepthOptions(t *testing.T) {
+	ctx := context.Background()
+	g := newMultiStartGraph(t)
+	// c[i+1] is a referrer of c[i]
+	c := g.chain("c", 6)
+
+	tests := []struct {
+		name     string
+		depth    int
+		maxNodes int
+		wantErr  bool
+		// c[:wantVerified] are verified, the rest are not
+		wantVerified int
+	}{
+		{name: "depth reached at the node limit", depth: 2, maxNodes: 3, wantVerified: 3},
+		{name: "depth reached below the node limit", depth: 3, maxNodes: 10, wantVerified: 4},
+		{name: "node limit reached first", depth: 3, maxNodes: 2, wantErr: true, wantVerified: 2},
+		{name: "node limit without depth", depth: 0, maxNodes: 4, wantErr: true, wantVerified: 4},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := oras.ExtendedVerifyGraphOptions{Depth: tt.depth, MaxNodes: tt.maxNodes}
+			report, err := oras.ExtendedVerifyGraph(ctx, g.store, c[0], opts)
+			if tt.wantErr {
+				checkMaxNodesExceeded(t, "ExtendedVerifyGraph", report, err)
+			} else if err != nil {
+				t.Fatalf("ExtendedVerifyGraph() error = %v, wantErr %v", err, false)
+			}
+			checkVerifiedNodes(t, report, c[:tt.wantVerified], c[tt.wantVerified:])
+		})
+	}
+}
+
+func TestExtendedVerifyGraphNodes_WithMaxNodesOption(t *testing.T) {
+	ctx := context.Background()
+	g := newMultiStartGraph(t)
+	a := g.manifest("a", nil)
+	referrerOfA := g.manifest("referrer-of-a", &a)
+	b := g.manifest("b", nil)
+	referrerOfB := g.manifest("referrer-of-b", &b)
+	c := g.manifest("c", nil)
+	d := g.manifest("d", nil)
+	e := g.manifest("e", nil)
+	f := g.manifest("f", nil)
+	shared := g.index("shared", e, f)
+
+	tests := []struct {
+		name      string
+		nodes     []ocispec.Descriptor
+		maxNodes  int
+		wantErr   bool
+		want      []ocispec.Descriptor
+		unwanted  []ocispec.Descriptor
+		wantCalls int64
+	}{
+		{
+			name:      "within the limit",
+			nodes:     []ocispec.Descriptor{a, b},
+			maxNodes:  4,
+			want:      []ocispec.Descriptor{a, referrerOfA, b, referrerOfB},
+			wantCalls: 4,
+		},
+		{
+			name:      "duplicate start nodes are counted once",
+			nodes:     []ocispec.Descriptor{a, a, b},
+			maxNodes:  4,
+			want:      []ocispec.Descriptor{a, referrerOfA, b, referrerOfB},
+			wantCalls: 4,
+		},
+		{
+			// shared is found from e first, then skipped as visited from f
+			name:      "shared predecessor is counted once",
+			nodes:     []ocispec.Descriptor{e, f},
+			maxNodes:  3,
+			want:      []ocispec.Descriptor{e, f, shared},
+			wantCalls: 3,
+		},
+		{
+			// the predecessors are merged in the order of the start nodes,
+			// so the referrer of a is found first
+			name:      "limit reached between start nodes",
+			nodes:     []ocispec.Descriptor{a, b},
+			maxNodes:  3,
+			wantErr:   true,
+			want:      []ocispec.Descriptor{a, referrerOfA, b},
+			unwanted:  []ocispec.Descriptor{referrerOfB},
+			wantCalls: 2,
+		},
+		{
+			name:      "start nodes alone over the limit",
+			nodes:     []ocispec.Descriptor{a, b, c},
+			maxNodes:  2,
+			wantErr:   true,
+			want:      []ocispec.Descriptor{a, b, c},
+			unwanted:  []ocispec.Descriptor{referrerOfA, referrerOfB},
+			wantCalls: 0,
+		},
+		{
+			name:      "start nodes without predecessors over the limit",
+			nodes:     []ocispec.Descriptor{c, d},
+			maxNodes:  1,
+			wantErr:   true,
+			want:      []ocispec.Descriptor{c, d},
+			wantCalls: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls int64
+			opts := oras.ExtendedVerifyGraphOptions{
+				MaxNodes:         tt.maxNodes,
+				FindPredecessors: countingFindPredecessors(&calls),
+			}
+			report, err := oras.ExtendedVerifyGraphNodes(ctx, g.store, tt.nodes, opts)
+			if tt.wantErr {
+				checkMaxNodesExceeded(t, "ExtendedVerifyGraphNodes", report, err)
+			} else if err != nil {
+				t.Fatalf("ExtendedVerifyGraphNodes() error = %v, wantErr %v", err, false)
+			}
+			checkVerifiedNodes(t, report, tt.want, tt.unwanted)
+			if got := atomic.LoadInt64(&calls); got != tt.wantCalls {
+				t.Errorf("count(FindPredecessors()) = %v, want %v", got, tt.wantCalls)
+			}
 		})
 	}
 }
