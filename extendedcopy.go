@@ -65,6 +65,9 @@ var DefaultExtendedCopyOptions ExtendedCopyOptions = ExtendedCopyOptions{
 }
 
 // ExtendedCopyOptions contains parameters for [oras.ExtendedCopy].
+//
+// Unlike [ExtendedVerify], ExtendedCopy trusts the predecessors returned by
+// FindPredecessors (or src.Predecessors) without confirming back-references.
 type ExtendedCopyOptions struct {
 	ExtendedCopyGraphOptions
 }
@@ -97,6 +100,10 @@ type ExtendedCopyGraphOptions struct {
 // the given tagged node from the source GraphTarget to the destination Target.
 // In other words, it copies a tagged artifact along with its referrers or
 // other predecessor manifests referencing it.
+//
+// Unlike [ExtendedVerify], ExtendedCopy trusts the predecessors returned by
+// FindPredecessors (or src.Predecessors) without confirming that each
+// predecessor references the node among its successors.
 //
 // The tagged node (e.g. a tagged manifest of the artifact) is identified by the
 // source reference.
@@ -279,27 +286,10 @@ discover:
 			if err != nil {
 				return newCopyError("FindPredecessors", CopyErrorOriginSource, level[i], err)
 			}
-			if opts.ConfirmPredecessor != nil {
-				kept := make([]ocispec.Descriptor, 0, len(predecessors))
-				for _, p := range predecessors {
-					ok, err := opts.ConfirmPredecessor(ctx, level[i], p)
-					if err != nil {
-						return err
-					}
-					if ok {
-						kept = append(kept, p)
-					}
-				}
-				predecessors = kept
-			}
 			results[i] = predecessors
 			return nil
 		}, indices...)
 		if err != nil {
-			var cbErr callbackError
-			if errors.As(err, &cbErr) {
-				return nil, false, err
-			}
 			// On cancellation syncutil.Go returns the context cause, which
 			// drops the CopyError built above.
 			var copyErr *CopyError
@@ -307,6 +297,57 @@ discover:
 				return nil, false, newCopyError("FindPredecessors", CopyErrorOriginSource, ocispec.Descriptor{}, err)
 			}
 			return nil, false, err
+		}
+
+		// Confirm predecessors concurrently across all nodes at this depth
+		// after phase 1 has released its limiter slots, so Concurrency == 1
+		// cannot deadlock. Record results by index and filter in order so the
+		// traversal order remains deterministic.
+		if opts.ConfirmPredecessor != nil {
+			type edge struct {
+				nodeIdx int
+				predIdx int
+			}
+			var pairs []edge
+			confirmed := make([][]bool, len(results))
+			for i, predecessors := range results {
+				confirmed[i] = make([]bool, len(predecessors))
+				for j := range predecessors {
+					pairs = append(pairs, edge{nodeIdx: i, predIdx: j})
+				}
+			}
+			if len(pairs) > 0 {
+				err = syncutil.Go(ctx, limiter, func(ctx context.Context, _ *syncutil.LimitedRegion, e edge) error {
+					ok, err := opts.ConfirmPredecessor(ctx, level[e.nodeIdx], results[e.nodeIdx][e.predIdx])
+					if err != nil {
+						return err
+					}
+					confirmed[e.nodeIdx][e.predIdx] = ok
+					return nil
+				}, pairs...)
+				if err != nil {
+					var cbErr callbackError
+					if errors.As(err, &cbErr) {
+						return nil, false, err
+					}
+					// On cancellation syncutil.Go returns the context cause,
+					// which drops the CopyError built above.
+					var copyErr *CopyError
+					if !errors.As(err, &copyErr) {
+						return nil, false, newCopyError("FindPredecessors", CopyErrorOriginSource, ocispec.Descriptor{}, err)
+					}
+					return nil, false, err
+				}
+				for i, predecessors := range results {
+					kept := make([]ocispec.Descriptor, 0, len(predecessors))
+					for j, p := range predecessors {
+						if confirmed[i][j] {
+							kept = append(kept, p)
+						}
+					}
+					results[i] = kept
+				}
+			}
 		}
 
 		// Merge the results in order, so the outcome does not depend on which

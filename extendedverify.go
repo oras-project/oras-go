@@ -80,8 +80,9 @@ type ExtendedVerifyGraphOptions struct {
 	FindPredecessors func(ctx context.Context, src content.ReadOnlyGraphStorage, desc ocispec.Descriptor) ([]ocispec.Descriptor, error)
 	// OnPredecessorRejected is called when a predecessor returned for node
 	// does not reference node among its successors and is dropped from the
-	// verification traversal. It may be called concurrently, so it must be safe
-	// for concurrent use. Returning a non-nil error aborts the walk.
+	// verification traversal. If nil, such predecessors are dropped silently.
+	// It may be called concurrently, so it must be safe for concurrent use.
+	// Returning a non-nil error aborts the walk.
 	OnPredecessorRejected func(ctx context.Context, node, predecessor ocispec.Descriptor, reason error) error
 }
 
@@ -159,13 +160,10 @@ func extendedVerifyGraph(ctx context.Context, op string, src content.ReadOnlyGra
 	}
 	proxy := cas.NewProxyWithLimit(src, cas.NewMemory(), opts.MaxMetadataBytes)
 
-	findSuccessors := opts.FindSuccessors
-	if findSuccessors == nil {
-		findSuccessors = content.Successors
-	}
-
 	confirmPredecessor := func(ctx context.Context, node, predecessor ocispec.Descriptor) (bool, error) {
-		successors, err := findSuccessors(ctx, proxy, predecessor)
+		// Check every edge, not opts.FindSuccessors: callers use it to prune
+		// the walk (e.g. drop subject) and it may have side effects.
+		successors, err := content.Successors(ctx, proxy, predecessor)
 		if err != nil {
 			// Keep predecessors that cannot be fetched or parsed so verifyGraph
 			// visits them and reports their failure in Failed.
