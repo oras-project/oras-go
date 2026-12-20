@@ -190,7 +190,7 @@ func extendedVerifyGraph(ctx context.Context, op string, src content.ReadOnlyGra
 	if err != nil {
 		var cbErr callbackError
 		if errors.As(err, &cbErr) {
-			return newVerifyGraphReport(nil).report(), cbErr.err
+			return newVerifyGraphReport(nil).report(false), cbErr.err
 		}
 		return nil, err
 	}
@@ -238,11 +238,11 @@ func extendedVerifyGraph(ctx context.Context, op string, src content.ReadOnlyGra
 	}, roots...)
 
 	if err != nil {
-		return report.report(), err
+		return report.report(false), err
 	}
 	if truncated {
-		return report.report(), newCopyError(op, CopyErrorOriginSource, ocispec.Descriptor{}, ErrMaxNodesExceeded)
+		return report.report(false), newCopyError(op, CopyErrorOriginSource, ocispec.Descriptor{}, ErrMaxNodesExceeded)
 	}
 
-	return report.report(), nil
+	return report.report(true), nil
 }

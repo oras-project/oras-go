@@ -221,15 +221,17 @@ func classifyFailure(err error) FailureClass {
 //
 // ViaSubjectOnly reports that the walk reached the node only through the
 // subject field of referrers, and never through another edge such as a
-// config, a layer or an entry of an index. It says how the node was reached,
-// not what went wrong. A referrer can outlive its subject, so a node with
-// ViaSubjectOnly set and Class [FailureMissing] is most likely the subject of
-// a stale referrer rather than lost content, and a caller may present it as a
-// warning. A subject that is present but corrupt is still a real failure.
-// ViaSubjectOnly is false for the roots and the start nodes of the walk. Only
-// the edges the walk followed count: an edge from a manifest that was skipped
-// or could not be read, or one not reached before the walk stopped with an
-// error, is unknown.
+// config, a layer or an entry of an index. A subject that its referrer also
+// refers to through another edge is reached normally, even if FindSuccessors
+// drops the subject. It says how the node was reached, not what went wrong.
+// A referrer can outlive its subject, so a node with ViaSubjectOnly set and
+// Class [FailureMissing] is most likely the subject of a stale referrer rather
+// than lost content, and a caller may present it as a warning. A subject that
+// is present but corrupt is still a real failure. ViaSubjectOnly is false for
+// the roots and the start nodes of the walk, and in every report returned
+// with an error, since an edge the walk did not reach can be a normal one.
+// Only the edges the walk followed count: an edge from a manifest that was
+// skipped or could not be read is unknown.
 type FailedNode struct {
 	Descriptor     ocispec.Descriptor
 	Err            error
@@ -277,16 +279,17 @@ func newVerifyGraphReport(edges *edgeTracker) *verifyGraphReport {
 	return &verifyGraphReport{edges: edges}
 }
 
-// report returns a snapshot of the accumulated results. ViaSubjectOnly is
-// set from the edges recorded so far, since an edge to a failed node can be
-// followed after the node failed.
-func (r *verifyGraphReport) report() *VerifyGraphReport {
+// report returns a snapshot of the accumulated results. If the walk is
+// complete, ViaSubjectOnly is set from the recorded edges, since an edge to a
+// failed node can be followed after the node failed. Otherwise it is left
+// false, since an edge the walk did not reach can be a normal one.
+func (r *verifyGraphReport) report(complete bool) *VerifyGraphReport {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	failed := append([]FailedNode(nil), r.failed...)
 	for i := range failed {
-		failed[i].ViaSubjectOnly = r.edges.viaSubjectOnly(failed[i].Descriptor.Digest)
+		failed[i].ViaSubjectOnly = complete && r.edges.viaSubjectOnly(failed[i].Descriptor.Digest)
 	}
 	return &VerifyGraphReport{
 		Verified: append([]ocispec.Descriptor(nil), r.verified...),
@@ -608,26 +611,42 @@ func verifyGraph(ctx context.Context, src content.ReadOnlyStorage, root ocispec.
 	}
 
 	if err := syncutil.Go(ctx, limiter, fn, root); err != nil {
-		return report.report(), newCopyError("VerifyGraph", CopyErrorOriginSource, root, err)
+		return report.report(false), newCopyError("VerifyGraph", CopyErrorOriginSource, root, err)
 	}
-	return report.report(), nil
+	return report.report(true), nil
 }
 
 // subjectOf returns the digest of the subject of the manifest identified by
-// desc, or an empty digest if it has none. Only the manifest types whose
-// subject [content.Successors] follows are read. The subject only refines
-// the report, so if the manifest cannot be read, every edge counts as a
-// normal one.
+// desc, or an empty digest if it has none or also refers to it as its config,
+// a layer, a manifest or a blob. Only the manifest types whose subject
+// [content.Successors] follows are read. The subject only refines the report,
+// so if the manifest cannot be read, every edge counts as a normal one.
 func subjectOf(ctx context.Context, fetcher content.Fetcher, desc ocispec.Descriptor) digest.Digest {
 	switch desc.MediaType {
 	case ocispec.MediaTypeImageManifest, ocispec.MediaTypeImageIndex, spec.MediaTypeArtifactManifest:
 		var manifest struct {
-			Subject *ocispec.Descriptor `json:"subject"`
+			Subject   *ocispec.Descriptor  `json:"subject"`
+			Config    *ocispec.Descriptor  `json:"config"`
+			Layers    []ocispec.Descriptor `json:"layers"`
+			Manifests []ocispec.Descriptor `json:"manifests"`
+			Blobs     []ocispec.Descriptor `json:"blobs"`
 		}
 		body, err := content.FetchAll(ctx, fetcher, desc)
-		if err == nil && json.Unmarshal(body, &manifest) == nil && manifest.Subject != nil {
-			return manifest.Subject.Digest
+		if err != nil || json.Unmarshal(body, &manifest) != nil || manifest.Subject == nil {
+			return ""
 		}
+		// a subject that is also a normal reference of the manifest is reached
+		// normally, whether or not FindSuccessors returns the subject edge.
+		refs := append(append(manifest.Layers, manifest.Manifests...), manifest.Blobs...)
+		if manifest.Config != nil {
+			refs = append(refs, *manifest.Config)
+		}
+		for _, ref := range refs {
+			if ref.Digest == manifest.Subject.Digest {
+				return ""
+			}
+		}
+		return manifest.Subject.Digest
 	}
 	return ""
 }

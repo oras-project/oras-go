@@ -799,6 +799,40 @@ func TestExtendedVerifyGraph_ViaSubjectOnly(t *testing.T) {
 			t.Error("report.Failed[0].ViaSubjectOnly = true, want false")
 		}
 	})
+
+	t.Run("partial report", func(t *testing.T) {
+		g := newGraph(t, false)
+		errAbort := errors.New("abort")
+		opts := oras.ExtendedVerifyGraphOptions{
+			VerifyGraphOptions: oras.VerifyGraphOptions{
+				PostVerify: func(_ context.Context, desc ocispec.Descriptor, _ error) error {
+					if desc.Digest == missing.Digest {
+						return errAbort
+					}
+					return nil
+				},
+			},
+		}
+		report, err := oras.ExtendedVerifyGraph(ctx, g.push(), g.descs[1], opts)
+		if !errors.Is(err, errAbort) {
+			t.Fatalf("ExtendedVerifyGraph() error = %v, want %v", err, errAbort)
+		}
+		if len(report.Failed) != 1 || report.Failed[0].ViaSubjectOnly {
+			t.Errorf("report.Failed = %v, want only the missing subject, with ViaSubjectOnly unset", report.Failed)
+		}
+	})
+
+	t.Run("partial report after MaxNodes", func(t *testing.T) {
+		g := newGraph(t, false)
+		g.generateManifest(&g.descs[2], g.descs[0]) // Blob 3, a referrer of Blob 2
+		// discovery stops before Blob 3, so Blob 2 is verified as a root
+		opts := oras.ExtendedVerifyGraphOptions{MaxNodes: 2}
+		report, err := oras.ExtendedVerifyGraph(ctx, g.push(), g.descs[1], opts)
+		checkMaxNodesExceeded(t, "ExtendedVerifyGraph", report, err)
+		if len(report.Failed) != 1 || report.Failed[0].ViaSubjectOnly {
+			t.Errorf("report.Failed = %v, want only the missing subject, with ViaSubjectOnly unset", report.Failed)
+		}
+	})
 }
 
 func TestExtendedVerifyGraph_WithOptions(t *testing.T) {

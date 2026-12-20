@@ -441,6 +441,7 @@ func TestVerifyGraph_ViaSubjectOnly(t *testing.T) {
 	referrer := manifest(&missingBlob, layer)
 	layerOwner := manifest(nil, missingBlob)
 	both := push(ocispec.MediaTypeImageIndex, mustJSON(t, ocispec.Index{Manifests: []ocispec.Descriptor{referrer, layerOwner}}))
+	selfReferrer := manifest(&missingBlob, missingBlob)
 
 	tests := []struct {
 		name       string
@@ -521,7 +522,23 @@ func TestVerifyGraph_ViaSubjectOnly(t *testing.T) {
 		},
 		{
 			name:       "missing subject that is also a layer of the same manifest",
-			root:       manifest(&missingBlob, missingBlob),
+			root:       selfReferrer,
+			wantFailed: missingBlob,
+			wantClass:  oras.FailureMissing,
+		},
+		{
+			name: "missing subject that is also a layer of the same manifest, FindSuccessors that drops the subject",
+			root: selfReferrer,
+			opts: oras.VerifyGraphOptions{
+				FindSuccessors: func(ctx context.Context, fetcher content.Fetcher, desc ocispec.Descriptor) ([]ocispec.Descriptor, error) {
+					successors, err := content.Successors(ctx, fetcher, desc)
+					if err == nil && desc.Digest == selfReferrer.Digest {
+						// content.Successors puts the subject first
+						successors = successors[1:]
+					}
+					return successors, err
+				},
+			},
 			wantFailed: missingBlob,
 			wantClass:  oras.FailureMissing,
 		},
@@ -581,8 +598,8 @@ func TestVerifyGraph_ViaSubjectOnly(t *testing.T) {
 		if !errors.Is(err, errAbort) {
 			t.Fatalf("VerifyGraph() error = %v, want %v", err, errAbort)
 		}
-		if len(report.Failed) != 1 || !report.Failed[0].ViaSubjectOnly {
-			t.Errorf("report.Failed = %v, want only the missing subject, with ViaSubjectOnly set", report.Failed)
+		if len(report.Failed) != 1 || report.Failed[0].ViaSubjectOnly {
+			t.Errorf("report.Failed = %v, want only the missing subject, with ViaSubjectOnly unset", report.Failed)
 		}
 	})
 }
