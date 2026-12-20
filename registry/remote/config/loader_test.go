@@ -460,6 +460,106 @@ func TestConfigs_RegistryProperties_NoCerts(t *testing.T) {
 	}
 }
 
+func TestConfigs_RegistryProperties_MirrorCerts(t *testing.T) {
+	certsDir := t.TempDir()
+
+	// Root-level certs.d files must never be picked up for an empty location.
+	if err := os.WriteFile(filepath.Join(certsDir, "rogue.crt"), []byte("rogue-ca"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	primaryHostDir := filepath.Join(certsDir, "primary.example.test")
+	if err := os.MkdirAll(primaryHostDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	primaryCA := filepath.Join(primaryHostDir, "ca.crt")
+	if err := os.WriteFile(primaryCA, []byte("primary-ca"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	mirrorHostDir := filepath.Join(certsDir, "mirror.example.test:5000")
+	if err := os.MkdirAll(mirrorHostDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	mirrorCA := filepath.Join(mirrorHostDir, "ca.crt")
+	mirrorCert := filepath.Join(mirrorHostDir, "client.cert")
+	mirrorKey := filepath.Join(mirrorHostDir, "client.key")
+	for p, data := range map[string]string{
+		mirrorCA:   "mirror-ca",
+		mirrorCert: "mirror-cert",
+		mirrorKey:  "mirror-key",
+	} {
+		if err := os.WriteFile(p, []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dockerHubDir := filepath.Join(certsDir, "registry-1.docker.io")
+	if err := os.MkdirAll(dockerHubDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	dockerHubCA := filepath.Join(dockerHubDir, "ca.crt")
+	if err := os.WriteFile(dockerHubCA, []byte("dockerhub-ca"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	configs := &Configs{
+		RegistriesConfig: &RegistriesConfig{
+			Registries: []Registry{
+				{
+					Prefix: "primary.example.test",
+					Mirrors: []Mirror{
+						{Location: "mirror.example.test:5000"},
+						{Location: "docker.io"},
+						{Location: "nocerts.example.test"},
+						{Location: ""},
+					},
+				},
+			},
+			Aliases: map[string]string{},
+		},
+		CertsDirPaths: []string{certsDir},
+	}
+
+	props, err := configs.RegistryProperties("primary.example.test/team/app:v1")
+	if err != nil {
+		t.Fatalf("RegistryProperties() error: %v", err)
+	}
+	if len(props.Transport.CACerts) != 1 || props.Transport.CACerts[0] != primaryCA {
+		t.Fatalf("primary Transport.CACerts = %v, want [%s]", props.Transport.CACerts, primaryCA)
+	}
+	if len(props.Mirrors) != 4 {
+		t.Fatalf("len(props.Mirrors) = %d, want 4", len(props.Mirrors))
+	}
+
+	// Mirror 0: host:port with CA + client cert/key
+	m0 := props.Mirrors[0].Transport
+	if len(m0.CACerts) != 1 || m0.CACerts[0] != mirrorCA {
+		t.Errorf("mirror[0] CACerts = %v, want [%s]", m0.CACerts, mirrorCA)
+	}
+	if m0.Cert != mirrorCert || m0.Key != mirrorKey {
+		t.Errorf("mirror[0] Cert/Key = (%q, %q), want (%q, %q)", m0.Cert, m0.Key, mirrorCert, mirrorKey)
+	}
+
+	// Mirror 1: docker.io alias resolves to registry-1.docker.io certs.d dir
+	m1 := props.Mirrors[1].Transport
+	if len(m1.CACerts) != 1 || m1.CACerts[0] != dockerHubCA {
+		t.Errorf("mirror[1] CACerts = %v, want [%s]", m1.CACerts, dockerHubCA)
+	}
+
+	// Mirror 2: no certs directory -> empty transport TLS fields
+	m2 := props.Mirrors[2].Transport
+	if len(m2.CACerts) != 0 || m2.Cert != "" || m2.Key != "" {
+		t.Errorf("mirror[2] Transport = %+v, want empty TLS fields", m2)
+	}
+
+	// Mirror 3: empty location must not read certsDir root
+	m3 := props.Mirrors[3].Transport
+	if len(m3.CACerts) != 0 || m3.Cert != "" || m3.Key != "" {
+		t.Errorf("mirror[3] Transport = %+v, want empty TLS fields", m3)
+	}
+}
+
 func TestConfigs_CredentialStore(t *testing.T) {
 	dockerCfg := NewConfig()
 	if err := dockerCfg.SetAuthConfig("docker.io", AuthConfig{Auth: "ZG9ja2VyOnBhc3M="}); err != nil {
