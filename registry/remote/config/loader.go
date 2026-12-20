@@ -283,7 +283,7 @@ func loadConfigsWithResolver(opts LoadConfigsOptions, resolver configpaths.PathR
 //  1. Creates base properties from RegistriesConfig (or plain reference parsing
 //     if RegistriesConfig is nil).
 //  2. Loads and applies TLS certificates from CertsDirPaths for the resolved
-//     registry host.
+//     registry host and any configured mirrors.
 func (c *Configs) RegistryProperties(ref string) (*properties.Registry, error) {
 	props, err := NewRegistryProperties(ref, c.RegistriesConfig)
 	if err != nil {
@@ -291,16 +291,32 @@ func (c *Configs) RegistryProperties(ref string) (*properties.Registry, error) {
 	}
 
 	if len(c.CertsDirPaths) > 0 {
-		certs, err := LoadCertsDirFromPaths(props.Reference.Host(), c.CertsDirPaths)
-		if err != nil {
-			return nil, fmt.Errorf("failed to load certs for %s: %w", props.Reference.Host(), err)
+		if err := applyCertsDir(props.Reference.Host(), c.CertsDirPaths, &props.Transport); err != nil {
+			return nil, err
 		}
-		if certs != nil {
-			certs.ApplyToTransport(&props.Transport)
+		for i := range props.Mirrors {
+			mirrorHost := (properties.Reference{Registry: props.Mirrors[i].Location}).Host()
+			if err := applyCertsDir(mirrorHost, c.CertsDirPaths, &props.Mirrors[i].Transport); err != nil {
+				return nil, err
+			}
 		}
 	}
 
 	return props, nil
+}
+
+func applyCertsDir(host string, certsDirPaths []string, transport *properties.Transport) error {
+	if host == "" {
+		return nil
+	}
+	certs, err := LoadCertsDirFromPaths(host, certsDirPaths)
+	if err != nil {
+		return fmt.Errorf("failed to load certs for %s: %w", host, err)
+	}
+	if certs != nil {
+		certs.ApplyToTransport(transport)
+	}
+	return nil
 }
 
 // PolicyEvaluator creates a [policy.Evaluator] from the loaded policy config.
