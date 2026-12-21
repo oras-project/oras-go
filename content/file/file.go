@@ -728,8 +728,10 @@ func (s *Store) resolveWritePath(name string) (string, error) {
 }
 
 // status returns the nameStatus for the given name.
+// It is keyed by the path the name is written to, so names that alias the
+// same file, such as "a.txt" and "./a.txt", share a status.
 func (s *Store) status(name string) *nameStatus {
-	v, _ := s.nameToStatus.LoadOrStore(name, &nameStatus{sync.RWMutex{}, false})
+	v, _ := s.nameToStatus.LoadOrStore(s.absPath(name), &nameStatus{sync.RWMutex{}, false})
 	status := v.(*nameStatus)
 	return status
 }
