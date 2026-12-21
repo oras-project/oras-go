@@ -50,6 +50,7 @@ type referenceEdge struct {
 // that are absent (Missing), and, if every reference could be followed, the
 // verified blobs that are not reachable (Unreferenced). A reference that cannot
 // be followed is recorded as Unverifiable, with the reason.
+// It reports whether reachability from index.json was followed in full.
 //
 // The two come from different traversals on purpose. The graph that
 // gcReachable builds is neither "everything referenced" (it silently
@@ -61,20 +62,20 @@ type referenceEdge struct {
 // present holds the path of every entry the sweep found in a digest directory,
 // and unlisted the algorithm directories that could not be listed, whose
 // content is unknown rather than absent.
-func verifyReachability(ctx context.Context, fsys fs.FS, index *ocispec.Index, present map[string]struct{}, unlisted map[string]error, acc *verifyAccumulator) error {
+func verifyReachability(ctx context.Context, fsys fs.FS, index *ocispec.Index, present map[string]struct{}, unlisted map[string]error, acc *verifyAccumulator) (bool, error) {
 	storage := NewStorageFromFS(fsys)
 
 	incomplete, err := walkIndexReferences(ctx, storage, index, present, unlisted, acc)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if incomplete {
-		return nil
+		return false, nil
 	}
 
 	refMap, ok := resolveIndexReferences(ctx, index, present, unlisted, acc)
 	if !ok {
-		return nil
+		return false, nil
 	}
 
 	return reportUnreferenced(ctx, storage, refMap, acc)
@@ -216,20 +217,20 @@ func resolveIndexReferences(ctx context.Context, index *ocispec.Index, present m
 }
 
 // reportUnreferenced reports verified blobs that are not reachable from the
-// references retained by GC.
-func reportUnreferenced(ctx context.Context, storage content.Fetcher, refMap map[string]ocispec.Descriptor, acc *verifyAccumulator) error {
+// references retained by GC. It reports whether reachability completed in full.
+func reportUnreferenced(ctx context.Context, storage content.Fetcher, refMap map[string]ocispec.Descriptor, acc *verifyAccumulator) (bool, error) {
 	_, graph, err := gcReachable(ctx, storage, refMap)
 	if err != nil {
 		if errors.Is(err, context.Canceled) ||
 			errors.Is(err, context.DeadlineExceeded) {
-			return err
+			return false, err
 		}
 
 		acc.addUnverifiable(
 			ocispec.ImageIndexFile,
 			fmt.Errorf("compute reachability: %w", err),
 		)
-		return nil
+		return false, nil
 	}
 
 	reachable := graph.DigestSet()
@@ -243,7 +244,7 @@ func reportUnreferenced(ctx context.Context, storage content.Fetcher, refMap map
 		}
 	}
 
-	return nil
+	return true, nil
 }
 
 // blobPathOf returns the path in a layout of the blob that dgst names, and its

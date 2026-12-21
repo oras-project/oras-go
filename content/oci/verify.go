@@ -53,6 +53,12 @@ type VerifyOptions struct {
 // Verify runs in "on error resume next" mode: a blob that fails verification
 // does not abort the sweep of the rest of the layout, so a report can describe
 // a layout that is partially intact.
+//
+// Call [VerifyReport.OK] for an overall content verdict: it checks that
+// reachability from index.json was followed in full and that no entries are in
+// Failed or Missing. Structural findings in Layout are reported separately and
+// do not affect OK, except that an absent or unreadable index.json prevents
+// reachability from running (leaving ReachabilityComplete false).
 type VerifyReport struct {
 	// Verified lists blob paths whose content hashes to the digest named by
 	// the path.
@@ -110,6 +116,20 @@ type VerifyReport struct {
 	// not delete based on this list without excluding concurrent writers, for
 	// example by running against a layout no other process has open.
 	Unreferenced []VerifyEntry
+	// ReachabilityComplete reports whether reachability from index.json was
+	// followed in full, so that Missing and Unreferenced are complete. It is
+	// false when index.json could not be read, when a manifest, an index or a
+	// descriptor stopped the walk (see Unverifiable), or when Verify stopped
+	// early due to context cancellation.
+	ReachabilityComplete bool
+}
+
+// OK reports whether the layout's content verified: reachability from
+// index.json was followed in full, and there are no Failed or Missing entries.
+// Layout findings, Unreferenced entries, and Unverifiable entries that did not
+// stop reachability do not affect the result. It returns false for a nil report.
+func (r *VerifyReport) OK() bool {
+	return r != nil && r.ReachabilityComplete && len(r.Failed) == 0 && len(r.Missing) == 0
 }
 
 // VerifyEntry is the result of inspecting a single path under blobs/.
@@ -293,12 +313,17 @@ func Verify(ctx context.Context, fsys fs.FS, opts VerifyOptions) (*VerifyReport,
 		}
 	}
 
+	var reachabilityComplete bool
 	if index != nil {
-		if err := verifyReachability(ctx, fsys, index, present, unlisted, acc); err != nil {
+		var err error
+		reachabilityComplete, err = verifyReachability(ctx, fsys, index, present, unlisted, acc)
+		if err != nil {
 			return acc.report(), err
 		}
 	}
-	return acc.report(), nil
+	report := acc.report()
+	report.ReachabilityComplete = reachabilityComplete
+	return report, nil
 }
 
 func verifyBlob(ctx context.Context, fsys fs.FS, p string, dgst digest.Digest) error {
