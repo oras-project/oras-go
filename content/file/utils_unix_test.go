@@ -453,33 +453,55 @@ func Test_extractTarDirectory_PreservePermissions_SpecialBits(t *testing.T) {
 	}
 }
 
-// Test_extractTarDirectory_DanglingSymlinkEscape checks that a symlink that is
-// dangling when created but resolves outside the extraction root once later
-// archive entries are extracted is rejected and removed.
-func Test_extractTarDirectory_DanglingSymlinkEscape(t *testing.T) {
+// Test_extractTarDirectory_SymlinkRecheckEscape checks that symlinks which
+// resolve inside the extraction root (or are dangling) when created, but
+// resolve outside once later archive entries are extracted or retargeted, are
+// all rejected and removed.
+func Test_extractTarDirectory_SymlinkRecheckEscape(t *testing.T) {
 	tests := []struct {
-		name        string
-		entries     []tarEntry
-		removedLink string
+		name         string
+		entries      []tarEntry
+		removedLinks []string
 	}{
 		{
-			name: "top-level symlink made escaping by dot link",
+			name: "top-level dangling symlink made escaping by dot link",
 			entries: []tarEntry{
 				{name: "base/", mode: os.ModeDir | 0755},
 				{name: "base/inner", linkname: "mid/..", mode: os.ModeSymlink | 0777},
 				{name: "base/mid", linkname: ".", mode: os.ModeSymlink | 0777},
 			},
-			removedLink: "inner",
+			removedLinks: []string{"inner"},
 		},
 		{
-			name: "nested symlink made escaping by parent link",
+			name: "nested dangling symlink made escaping by parent link",
 			entries: []tarEntry{
 				{name: "base/", mode: os.ModeDir | 0755},
 				{name: "base/x/", mode: os.ModeDir | 0755},
 				{name: "base/x/inner", linkname: "mid/..", mode: os.ModeSymlink | 0777},
 				{name: "base/x/mid", linkname: "..", mode: os.ModeSymlink | 0777},
 			},
-			removedLink: "x/inner",
+			removedLinks: []string{"x/inner"},
+		},
+		{
+			name: "non-dangling symlink made escaping when intermediate symlink is retargeted",
+			entries: []tarEntry{
+				{name: "base/", mode: os.ModeDir | 0755},
+				{name: "base/sub/", mode: os.ModeDir | 0755},
+				{name: "base/m", linkname: "sub", mode: os.ModeSymlink | 0777},
+				{name: "base/inner", linkname: "m/..", mode: os.ModeSymlink | 0777},
+				{name: "base/m", linkname: ".", mode: os.ModeSymlink | 0777},
+			},
+			removedLinks: []string{"inner"},
+		},
+		{
+			name: "multiple escaping symlinks are all removed",
+			entries: []tarEntry{
+				{name: "base/", mode: os.ModeDir | 0755},
+				{name: "base/first", linkname: "mid/..", mode: os.ModeSymlink | 0777},
+				{name: "base/second", linkname: "mid/..", mode: os.ModeSymlink | 0777},
+				{name: "base/mid", linkname: ".", mode: os.ModeSymlink | 0777},
+			},
+			removedLinks: []string{"first", "second"},
 		},
 	}
 
@@ -491,8 +513,10 @@ func Test_extractTarDirectory_DanglingSymlinkEscape(t *testing.T) {
 			if !errors.Is(err, ErrPathTraversalDisallowed) {
 				t.Fatalf("extractTarDirectory() error = %v, want %v", err, ErrPathTraversalDisallowed)
 			}
-			if _, statErr := os.Lstat(filepath.Join(dirPath, tt.removedLink)); !os.IsNotExist(statErr) {
-				t.Errorf("Lstat(%q) error = %v, want escaping symlink removed", tt.removedLink, statErr)
+			for _, link := range tt.removedLinks {
+				if _, statErr := os.Lstat(filepath.Join(dirPath, link)); !os.IsNotExist(statErr) {
+					t.Errorf("Lstat(%q) error = %v, want escaping symlink removed", link, statErr)
+				}
 			}
 		})
 	}
@@ -529,8 +553,8 @@ func Test_extractTarDirectory_DanglingSymlinkEscape(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer root.Close()
-		if err := recheckDanglingSymlinks(root, dirPath, []danglingSymlink{{name: "base/missing", target: "mid/.."}}); err != nil {
-			t.Fatalf("recheckDanglingSymlinks() error = %v", err)
+		if err := recheckSymlinks(root, dirPath, []extractedSymlink{{name: "base/missing", target: "mid/.."}}); err != nil {
+			t.Fatalf("recheckSymlinks() error = %v", err)
 		}
 	})
 }
