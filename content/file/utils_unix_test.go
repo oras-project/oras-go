@@ -517,4 +517,20 @@ func Test_extractTarDirectory_DanglingSymlinkEscape(t *testing.T) {
 			t.Errorf("content = %q, want %q", got, "ok")
 		}
 	})
+
+	t.Run("missing symlink entry during recheck is ignored", func(t *testing.T) {
+		tempDir := t.TempDir()
+		dirPath := filepath.Join(tempDir, "base")
+		if err := os.MkdirAll(dirPath, 0755); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(tempDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+		if err := recheckDanglingSymlinks(root, dirPath, []danglingSymlink{{name: "base/missing", target: "mid/.."}}); err != nil {
+			t.Fatalf("recheckDanglingSymlinks() error = %v", err)
+		}
+	})
 }

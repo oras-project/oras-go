@@ -323,7 +323,7 @@ func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.
 				return err
 			}
 			if dangling {
-				danglingLinks = append(danglingLinks, danglingSymlink{name: name, target: target, link: filePath})
+				danglingLinks = append(danglingLinks, danglingSymlink{name: name, target: target})
 			}
 			// os.Chtimes and os.Chmod follow symlinks, so restoring the
 			// metadata of a symlink entry would modify its target, which may
@@ -573,7 +573,6 @@ func makeDirIn(root *os.Root, name string, perm os.FileMode) error {
 type danglingSymlink struct {
 	name   string
 	target string
-	link   string
 }
 
 // recheckDanglingSymlinks re-validates symlinks that were dangling at creation
@@ -592,10 +591,7 @@ func recheckDanglingSymlinks(root *os.Root, dirPath string, links []danglingSyml
 		if fi.Mode()&os.ModeSymlink == 0 {
 			continue
 		}
-		if curTarget, readErr := os.Readlink(l.link); readErr == nil && curTarget != l.target {
-			continue
-		}
-		if _, err := checkLinkEscape(dirPath, l.link); err != nil {
+		if _, err := checkLinkEscape(dirPath, filepath.Join(root.Name(), l.name)); err != nil {
 			_ = root.Remove(l.name)
 			return fmt.Errorf("symlink %q to %q: %w", l.name, l.target, err)
 		}
