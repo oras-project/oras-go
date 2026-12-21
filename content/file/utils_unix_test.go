@@ -452,3 +452,69 @@ func Test_extractTarDirectory_PreservePermissions_SpecialBits(t *testing.T) {
 		}
 	}
 }
+
+// Test_extractTarDirectory_DanglingSymlinkEscape checks that a symlink that is
+// dangling when created but resolves outside the extraction root once later
+// archive entries are extracted is rejected and removed.
+func Test_extractTarDirectory_DanglingSymlinkEscape(t *testing.T) {
+	tests := []struct {
+		name        string
+		entries     []tarEntry
+		removedLink string
+	}{
+		{
+			name: "top-level symlink made escaping by dot link",
+			entries: []tarEntry{
+				{name: "base/", mode: os.ModeDir | 0755},
+				{name: "base/inner", linkname: "mid/..", mode: os.ModeSymlink | 0777},
+				{name: "base/mid", linkname: ".", mode: os.ModeSymlink | 0777},
+			},
+			removedLink: "inner",
+		},
+		{
+			name: "nested symlink made escaping by parent link",
+			entries: []tarEntry{
+				{name: "base/", mode: os.ModeDir | 0755},
+				{name: "base/x/", mode: os.ModeDir | 0755},
+				{name: "base/x/inner", linkname: "mid/..", mode: os.ModeSymlink | 0777},
+				{name: "base/x/mid", linkname: "..", mode: os.ModeSymlink | 0777},
+			},
+			removedLink: "x/inner",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dirPath := filepath.Join(t.TempDir(), "base")
+			tarData := createTar(t, tt.entries)
+			err := extractTarDirectory(dirPath, "base", bytes.NewReader(tarData), make([]byte, 1024), false)
+			if !errors.Is(err, ErrPathTraversalDisallowed) {
+				t.Fatalf("extractTarDirectory() error = %v, want %v", err, ErrPathTraversalDisallowed)
+			}
+			if _, statErr := os.Lstat(filepath.Join(dirPath, tt.removedLink)); !os.IsNotExist(statErr) {
+				t.Errorf("Lstat(%q) error = %v, want escaping symlink removed", tt.removedLink, statErr)
+			}
+		})
+	}
+
+	t.Run("dangling symlink later replaced by regular file is allowed", func(t *testing.T) {
+		dirPath := filepath.Join(t.TempDir(), "base")
+		tarData := createTar(t, []tarEntry{
+			{name: "base/", mode: os.ModeDir | 0755},
+			{name: "base/x/", mode: os.ModeDir | 0755},
+			{name: "base/x/inner", linkname: "mid/..", mode: os.ModeSymlink | 0777},
+			{name: "base/x/inner", content: "ok", mode: 0644},
+			{name: "base/x/mid", linkname: "..", mode: os.ModeSymlink | 0777},
+		})
+		if err := extractTarDirectory(dirPath, "base", bytes.NewReader(tarData), make([]byte, 1024), false); err != nil {
+			t.Fatalf("extractTarDirectory() error = %v", err)
+		}
+		got, err := os.ReadFile(filepath.Join(dirPath, "x", "inner"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "ok" {
+			t.Errorf("content = %q, want %q", got, "ok")
+		}
+	})
+}

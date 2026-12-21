@@ -255,10 +255,14 @@ func (l *unpackLimitReader) Read(p []byte) (int, error) {
 func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.Reader, buf []byte, preservePermissions bool, budget *unpackBudget) error {
 	tr := tar.NewReader(r)
 	var dirModes []dirMode
+	var danglingLinks []danglingSymlink
 	for {
 		header, err := tr.Next()
 		if err != nil {
 			if err == io.EOF {
+				if err := recheckDanglingSymlinks(root, dirPath, danglingLinks); err != nil {
+					return err
+				}
 				return restoreDirModes(root, dirPath, dirModes)
 			}
 			return err
@@ -314,8 +318,12 @@ func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.
 			if err != nil {
 				return err
 			}
-			if err := makeSymlinkIn(root, name, target, dirPath, filePath); err != nil {
+			dangling, err := makeSymlinkIn(root, name, target, dirPath, filePath)
+			if err != nil {
 				return err
+			}
+			if dangling {
+				danglingLinks = append(danglingLinks, danglingSymlink{name: name, target: target, link: filePath})
 			}
 			// os.Chtimes and os.Chmod follow symlinks, so restoring the
 			// metadata of a symlink entry would modify its target, which may
@@ -562,6 +570,39 @@ func makeDirIn(root *os.Root, name string, perm os.FileMode) error {
 	return root.MkdirAll(name, perm.Perm())
 }
 
+type danglingSymlink struct {
+	name   string
+	target string
+	link   string
+}
+
+// recheckDanglingSymlinks re-validates symlinks that were dangling at creation
+// time once the full archive has been extracted. Later archive entries can
+// populate targets that cause an initially dangling link to resolve outside the
+// extraction directory.
+func recheckDanglingSymlinks(root *os.Root, dirPath string, links []danglingSymlink) error {
+	for _, l := range links {
+		fi, err := root.Lstat(l.name)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		if curTarget, readErr := os.Readlink(l.link); readErr == nil && curTarget != l.target {
+			continue
+		}
+		if _, err := checkLinkEscape(dirPath, l.link); err != nil {
+			_ = root.Remove(l.name)
+			return fmt.Errorf("symlink %q to %q: %w", l.name, l.target, err)
+		}
+	}
+	return nil
+}
+
 // makeSymlinkIn creates the symlink name inside root, pointing to target. An
 // existing file or symlink at name is replaced, as tar does. An existing
 // directory is not: replacing a directory with a link would redirect whatever
@@ -569,62 +610,65 @@ func makeDirIn(root *os.Root, name string, perm os.FileMode) error {
 // unpacked below it.
 //
 // link is the absolute path of name, and the symlink must resolve inside
-// dirPath, the directory the lexical check on target bounds it to.
-func makeSymlinkIn(root *os.Root, name, target, dirPath, link string) error {
+// dirPath, the directory the lexical check on target bounds it to. It reports
+// whether the created symlink is dangling at creation time.
+func makeSymlinkIn(root *os.Root, name, target, dirPath, link string) (bool, error) {
 	err := root.Symlink(target, name)
 	if errors.Is(err, fs.ErrExist) {
 		fi, statErr := root.Lstat(name)
 		if statErr != nil {
-			return statErr
+			return false, statErr
 		}
 		if fi.IsDir() {
-			return fmt.Errorf("symlink %q would replace a directory: %w", name, ErrPathTraversalDisallowed)
+			return false, fmt.Errorf("symlink %q would replace a directory: %w", name, ErrPathTraversalDisallowed)
 		}
 		// link already exists, remove the old one and try again
 		if err := root.Remove(name); err != nil {
-			return err
+			return false, err
 		}
 		err = root.Symlink(target, name)
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	// The target was checked lexically, but the kernel resolves ".." after a
 	// symlink from where that symlink points, so a target that is inside the
 	// extraction directory as text can resolve outside of it. root refuses to
 	// follow such a link, so writes through it already fail; remove it as
 	// well, so that it is not left for whoever reads the extracted files.
-	if err := checkLinkEscape(dirPath, link); err != nil {
+	dangling, err := checkLinkEscape(dirPath, link)
+	if err != nil {
 		_ = root.Remove(name)
-		return fmt.Errorf("symlink %q to %q: %w", name, target, err)
+		return false, fmt.Errorf("symlink %q to %q: %w", name, target, err)
 	}
-	return nil
+	return dangling, nil
 }
 
 // checkLinkEscape returns ErrPathTraversalDisallowed if the symlink link,
 // resolved the way the kernel resolves it, points outside base. A dangling
-// link is accepted: it is checked when a write goes through it.
-func checkLinkEscape(base, link string) error {
+// link is accepted (returning true) so it can be re-checked once extraction
+// completes.
+func checkLinkEscape(base, link string) (bool, error) {
 	realLink, err := filepath.EvalSymlinks(link)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil
+			return true, nil
 		}
-		return err
+		return false, err
 	}
 	realBase, err := filepath.EvalSymlinks(base)
 	if err != nil {
-		return err
+		return false, err
 	}
 	rel, err := filepath.Rel(realBase, realLink)
 	if err != nil {
-		return ErrPathTraversalDisallowed
+		return false, ErrPathTraversalDisallowed
 	}
 	rel = filepath.ToSlash(rel)
 	if strings.HasPrefix(rel, "../") || rel == ".." {
-		return ErrPathTraversalDisallowed
+		return false, ErrPathTraversalDisallowed
 	}
-	return nil
+	return false, nil
 }
 
 // removeSymlinkIn removes name inside root if it is a symlink, so that a
