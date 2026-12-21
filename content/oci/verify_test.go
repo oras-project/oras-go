@@ -749,6 +749,67 @@ func TestVerify_OK(t *testing.T) {
 			},
 		},
 		{
+			name: "referenced blob is a directory",
+			build: func(t *testing.T) fs.FS {
+				b := newLayoutBuilder(t)
+				m, _, layer := b.image("a", nil)
+				b.tag(m, "v1")
+				b.files[filePathOf(layer)] = &fstest.MapFile{Mode: fs.ModeDir}
+				return b.fsys()
+			},
+			wantComplete: false,
+			wantOK:       false,
+			check: func(t *testing.T, report *VerifyReport) {
+				if len(report.Failed) != 0 || len(report.Missing) != 0 || len(report.Unreferenced) != 0 {
+					t.Errorf("Failed=%v Missing=%v Unreferenced=%v, want none",
+						entryPaths(report.Failed), entryPaths(report.Missing), entryPaths(report.Unreferenced))
+				}
+			},
+		},
+		{
+			name: "referenced blob is a symlink",
+			build: func(t *testing.T) fs.FS {
+				b := newLayoutBuilder(t)
+				m, _, layer := b.image("a", nil)
+				b.tag(m, "v1")
+				b.files[filePathOf(layer)].Mode = fs.ModeSymlink
+				return b.fsys()
+			},
+			wantComplete: false,
+			wantOK:       false,
+			check: func(t *testing.T, report *VerifyReport) {
+				if len(report.Failed) != 0 || len(report.Missing) != 0 || len(report.Unreferenced) != 0 {
+					t.Errorf("Failed=%v Missing=%v Unreferenced=%v, want none",
+						entryPaths(report.Failed), entryPaths(report.Missing), entryPaths(report.Unreferenced))
+				}
+			},
+		},
+		{
+			name: "referenced unsupported algorithm blob",
+			build: func(t *testing.T) fs.FS {
+				b := newLayoutBuilder(t)
+				blob := []byte("sha1-blob")
+				h := sha1.Sum(blob)
+				dgst := digest.NewDigestFromBytes("sha1", h[:])
+				desc := ocispec.Descriptor{
+					MediaType: ocispec.MediaTypeImageLayer,
+					Digest:    dgst,
+					Size:      int64(len(blob)),
+				}
+				b.files[filePathOf(desc)] = &fstest.MapFile{Data: blob}
+				b.tag(desc, "v1")
+				return b.fsys()
+			},
+			wantComplete: false,
+			wantOK:       false,
+			check: func(t *testing.T, report *VerifyReport) {
+				if len(report.Unverifiable) != 1 || len(report.Failed) != 0 || len(report.Missing) != 0 {
+					t.Errorf("Unverifiable=%v Failed=%v Missing=%v, want 1 unverifiable only",
+						entryPaths(report.Unverifiable), entryPaths(report.Failed), entryPaths(report.Missing))
+				}
+			},
+		},
+		{
 			name: "gcReachable error",
 			build: func(t *testing.T) fs.FS {
 				b := newLayoutBuilder(t)

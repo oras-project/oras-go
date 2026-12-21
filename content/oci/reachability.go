@@ -61,11 +61,12 @@ type referenceEdge struct {
 //
 // present holds the path of every entry the sweep found in a digest directory,
 // and unlisted the algorithm directories that could not be listed, whose
-// content is unknown rather than absent.
-func verifyReachability(ctx context.Context, fsys fs.FS, index *ocispec.Index, present map[string]struct{}, unlisted map[string]error, acc *verifyAccumulator) (bool, error) {
+// content is unknown rather than absent. hashed holds the entries of present
+// that the sweep hashed, so that they are in Verified or Failed.
+func verifyReachability(ctx context.Context, fsys fs.FS, index *ocispec.Index, present, hashed map[string]struct{}, unlisted map[string]error, acc *verifyAccumulator) (bool, error) {
 	storage := NewStorageFromFS(fsys)
 
-	incomplete, err := walkIndexReferences(ctx, storage, index, present, unlisted, acc)
+	incomplete, err := walkIndexReferences(ctx, storage, index, present, hashed, unlisted, acc)
 	if err != nil {
 		return false, err
 	}
@@ -82,8 +83,9 @@ func verifyReachability(ctx context.Context, fsys fs.FS, index *ocispec.Index, p
 }
 
 // walkIndexReferences verifies the references reachable from index.json.
-// It reports whether any reference could not be followed completely.
-func walkIndexReferences(ctx context.Context, storage content.Fetcher, index *ocispec.Index, present map[string]struct{}, unlisted map[string]error, acc *verifyAccumulator) (bool, error) {
+// It reports whether any reference could not be followed completely, which
+// includes a referenced blob that is present but that the sweep did not hash.
+func walkIndexReferences(ctx context.Context, storage content.Fetcher, index *ocispec.Index, present, hashed map[string]struct{}, unlisted map[string]error, acc *verifyAccumulator) (bool, error) {
 	incomplete := reportUnlistedDirectories(unlisted, acc)
 
 	queue := make([]referenceEdge, 0, len(index.Manifests))
@@ -125,6 +127,14 @@ func walkIndexReferences(ctx context.Context, storage content.Fetcher, index *oc
 
 		if _, exists := present[p]; !exists {
 			acc.addMissing(p, fmt.Errorf("referenced by %s: %w", edge.from, errdef.ErrNotFound))
+			continue
+		}
+
+		if _, ok := hashed[p]; !ok {
+			// The sweep already lists p as Unverifiable (a directory, a
+			// symlink, an unsupported algorithm, ...). Its content is
+			// unchecked, so neither it nor what it references can be trusted.
+			incomplete = true
 			continue
 		}
 

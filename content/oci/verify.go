@@ -75,7 +75,8 @@ type VerifyReport struct {
 	// index that is present but cannot be read or parsed (Path is its blob
 	// path), and a descriptor with a malformed digest (Path is the referrer, or
 	// index.json). The Reason says why. Such a blob may also be in Verified or
-	// Failed. Unreferenced is left empty then, because content that only that
+	// Failed. A blob that the sweep lists here and that index.json references,
+	// directly or not, also stops reachability, since its content is unchecked. Unreferenced is left empty then, because content that only that
 	// manifest references would look unreferenced.
 	Unverifiable []VerifyEntry
 	// Layout lists problems with the structure of the layout outside of
@@ -119,8 +120,10 @@ type VerifyReport struct {
 	// ReachabilityComplete reports whether reachability from index.json was
 	// followed in full, so that Missing and Unreferenced are complete. It is
 	// false when index.json could not be read, when a manifest, an index or a
-	// descriptor stopped the walk (see Unverifiable), or when Verify stopped
-	// early due to context cancellation.
+	// descriptor stopped the walk (see Unverifiable), when a referenced blob
+	// is present but was not hashed (it is in Unverifiable, for example a
+	// directory, a symlink, or a blob of an unsupported digest algorithm), or
+	// when Verify stopped early due to context cancellation.
 	ReachabilityComplete bool
 }
 
@@ -251,9 +254,11 @@ func Verify(ctx context.Context, fsys fs.FS, opts VerifyOptions) (*VerifyReport,
 
 	// present holds the path of every entry the sweep found in a digest
 	// directory, whatever its kind, and unlisted the algorithm directories
-	// that could not be listed. Missing is computed against them.
+	// that could not be listed. Missing is computed against them. hashed holds
+	// the entries the sweep hashes, which end up in Verified or Failed.
 	present := make(map[string]struct{})
 	unlisted := make(map[string]error)
+	hashed := make(map[string]struct{})
 
 	var toHash []hashItem
 	for _, algDir := range algDirs {
@@ -292,6 +297,7 @@ func Verify(ctx context.Context, fsys fs.FS, opts VerifyOptions) (*VerifyReport,
 				continue
 			}
 			toHash = append(toHash, hashItem{path: entryPath, dgst: blobDigest})
+			hashed[entryPath] = struct{}{}
 		}
 	}
 
@@ -316,7 +322,7 @@ func Verify(ctx context.Context, fsys fs.FS, opts VerifyOptions) (*VerifyReport,
 	var reachabilityComplete bool
 	if index != nil {
 		var err error
-		reachabilityComplete, err = verifyReachability(ctx, fsys, index, present, unlisted, acc)
+		reachabilityComplete, err = verifyReachability(ctx, fsys, index, present, hashed, unlisted, acc)
 		if err != nil {
 			return acc.report(), err
 		}
