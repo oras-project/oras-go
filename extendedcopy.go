@@ -24,6 +24,7 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"golang.org/x/sync/semaphore"
 	"oras.land/oras-go/v2/content"
+	"oras.land/oras-go/v2/errdef"
 	"oras.land/oras-go/v2/internal/cas"
 	"oras.land/oras-go/v2/internal/container/set"
 	"oras.land/oras-go/v2/internal/copyutil"
@@ -94,11 +95,32 @@ func ExtendedCopy(ctx context.Context, src ReadOnlyGraphTarget, srcRef string, d
 		return ocispec.Descriptor{}, err
 	}
 
+	if refPusher, ok := dst.(registry.ReferencePusher); ok {
+		if err := pushNodeWithReference(ctx, src, refPusher, node, dstRef); err != nil {
+			return ocispec.Descriptor{}, err
+		}
+		return node, nil
+	}
 	if err := dst.Tag(ctx, node, dstRef); err != nil {
 		return ocispec.Descriptor{}, newCopyError("Tag", CopyErrorOriginDestination, err)
 	}
 
 	return node, nil
+}
+
+// pushNodeWithReference pushes the node from the source with the reference,
+// so the destination does not have to read back the node it has just stored.
+func pushNodeWithReference(ctx context.Context, src content.ReadOnlyStorage, dst registry.ReferencePusher, node ocispec.Descriptor, dstRef string) error {
+	rc, err := src.Fetch(ctx, node)
+	if err != nil {
+		return newCopyError("Fetch", CopyErrorOriginSource, err)
+	}
+	defer rc.Close()
+
+	if err := dst.PushReference(ctx, node, rc, dstRef); err != nil && !errors.Is(err, errdef.ErrAlreadyExists) {
+		return newCopyError("PushReference", CopyErrorOriginDestination, err)
+	}
+	return nil
 }
 
 // ExtendedCopyGraph copies the directed acyclic graph (DAG) that are reachable
