@@ -452,3 +452,168 @@ func Test_extractTarDirectory_PreservePermissions_SpecialBits(t *testing.T) {
 		}
 	}
 }
+
+// Test_extractTarDirectory_SymlinkRecheckEscape checks that symlinks which
+// resolve inside the extraction root (or are dangling) when created, but
+// resolve outside once later archive entries are extracted or retargeted, are
+// all rejected and removed.
+func Test_extractTarDirectory_SymlinkRecheckEscape(t *testing.T) {
+	tests := []struct {
+		name         string
+		entries      []tarEntry
+		removedLinks []string
+	}{
+		{
+			name: "top-level dangling symlink made escaping by dot link",
+			entries: []tarEntry{
+				{name: "base/", mode: os.ModeDir | 0755},
+				{name: "base/inner", linkname: "mid/..", mode: os.ModeSymlink | 0777},
+				{name: "base/mid", linkname: ".", mode: os.ModeSymlink | 0777},
+			},
+			removedLinks: []string{"inner"},
+		},
+		{
+			name: "nested dangling symlink made escaping by parent link",
+			entries: []tarEntry{
+				{name: "base/", mode: os.ModeDir | 0755},
+				{name: "base/x/", mode: os.ModeDir | 0755},
+				{name: "base/x/inner", linkname: "mid/..", mode: os.ModeSymlink | 0777},
+				{name: "base/x/mid", linkname: "..", mode: os.ModeSymlink | 0777},
+			},
+			removedLinks: []string{"x/inner"},
+		},
+		{
+			name: "non-dangling symlink made escaping when intermediate symlink is retargeted",
+			entries: []tarEntry{
+				{name: "base/", mode: os.ModeDir | 0755},
+				{name: "base/sub/", mode: os.ModeDir | 0755},
+				{name: "base/m", linkname: "sub", mode: os.ModeSymlink | 0777},
+				{name: "base/inner", linkname: "m/..", mode: os.ModeSymlink | 0777},
+				{name: "base/m", linkname: ".", mode: os.ModeSymlink | 0777},
+			},
+			removedLinks: []string{"inner"},
+		},
+		{
+			name: "multiple escaping symlinks are all removed",
+			entries: []tarEntry{
+				{name: "base/", mode: os.ModeDir | 0755},
+				{name: "base/first", linkname: "mid/..", mode: os.ModeSymlink | 0777},
+				{name: "base/second", linkname: "mid/..", mode: os.ModeSymlink | 0777},
+				{name: "base/mid", linkname: ".", mode: os.ModeSymlink | 0777},
+			},
+			removedLinks: []string{"first", "second"},
+		},
+		{
+			name: "dangling symlink with .. after missing component is rejected",
+			entries: []tarEntry{
+				{name: "base/", mode: os.ModeDir | 0755},
+				{name: "base/mid", linkname: ".", mode: os.ModeSymlink | 0777},
+				{name: "base/inner", linkname: "mid/../q/..", mode: os.ModeSymlink | 0777},
+			},
+			removedLinks: []string{"inner"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dirPath := filepath.Join(t.TempDir(), "base")
+			tarData := createTar(t, tt.entries)
+			err := extractTarDirectory(dirPath, "base", bytes.NewReader(tarData), make([]byte, 1024), false)
+			if !errors.Is(err, ErrPathTraversalDisallowed) {
+				t.Fatalf("extractTarDirectory() error = %v, want %v", err, ErrPathTraversalDisallowed)
+			}
+			for _, link := range tt.removedLinks {
+				if _, statErr := os.Lstat(filepath.Join(dirPath, link)); !os.IsNotExist(statErr) {
+					t.Errorf("Lstat(%q) error = %v, want escaping symlink removed", link, statErr)
+				}
+			}
+		})
+	}
+
+	t.Run("dangling symlink later replaced by regular file is allowed", func(t *testing.T) {
+		dirPath := filepath.Join(t.TempDir(), "base")
+		tarData := createTar(t, []tarEntry{
+			{name: "base/", mode: os.ModeDir | 0755},
+			{name: "base/x/", mode: os.ModeDir | 0755},
+			{name: "base/x/inner", linkname: "mid/..", mode: os.ModeSymlink | 0777},
+			{name: "base/x/inner", content: "ok", mode: 0644},
+			{name: "base/x/mid", linkname: "..", mode: os.ModeSymlink | 0777},
+		})
+		if err := extractTarDirectory(dirPath, "base", bytes.NewReader(tarData), make([]byte, 1024), false); err != nil {
+			t.Fatalf("extractTarDirectory() error = %v", err)
+		}
+		got, err := os.ReadFile(filepath.Join(dirPath, "x", "inner"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "ok" {
+			t.Errorf("content = %q, want %q", got, "ok")
+		}
+	})
+
+	t.Run("escaping symlinks are removed when a later entry fails extraction", func(t *testing.T) {
+		dirPath := filepath.Join(t.TempDir(), "base")
+		tarData := createTar(t, []tarEntry{
+			{name: "base/", mode: os.ModeDir | 0755},
+			{name: "base/inner", linkname: "mid/..", mode: os.ModeSymlink | 0777},
+			{name: "base/mid", linkname: ".", mode: os.ModeSymlink | 0777},
+			{name: "../bad", content: "bad", mode: 0644},
+		})
+		if err := extractTarDirectory(dirPath, "base", bytes.NewReader(tarData), make([]byte, 1024), false); err == nil {
+			t.Fatal("extractTarDirectory() error = nil, want error for ../bad")
+		}
+		if _, statErr := os.Lstat(filepath.Join(dirPath, "inner")); !os.IsNotExist(statErr) {
+			t.Errorf("Lstat(%q) error = %v, want escaping symlink removed", "inner", statErr)
+		}
+	})
+
+	t.Run("dangling symlink inside root without .. after missing component is allowed", func(t *testing.T) {
+		dirPath := filepath.Join(t.TempDir(), "base")
+		tarData := createTar(t, []tarEntry{
+			{name: "base/", mode: os.ModeDir | 0755},
+			{name: "base/dangling", linkname: "missing/file", mode: os.ModeSymlink | 0777},
+		})
+		if err := extractTarDirectory(dirPath, "base", bytes.NewReader(tarData), make([]byte, 1024), false); err != nil {
+			t.Fatalf("extractTarDirectory() error = %v", err)
+		}
+	})
+
+	t.Run("missing symlink entry during recheck is ignored", func(t *testing.T) {
+		tempDir := t.TempDir()
+		dirPath := filepath.Join(tempDir, "base")
+		if err := os.MkdirAll(dirPath, 0755); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(tempDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+		if err := recheckSymlinks(root, dirPath, []extractedSymlink{{name: "base/missing", target: "mid/.."}}); err != nil {
+			t.Fatalf("recheckSymlinks() error = %v", err)
+		}
+	})
+
+	t.Run("sequential symlinks share total hop limit", func(t *testing.T) {
+		dirPath := filepath.Join(t.TempDir(), "base")
+		entries := []tarEntry{
+			{name: "base/", mode: os.ModeDir | 0755},
+			{name: "base/d/", mode: os.ModeDir | 0755},
+			// Create final before d/a24 exists so ensureLinkPath accepts it as dangling.
+			{name: "base/final", linkname: "d/a24/a24", mode: os.ModeSymlink | 0777},
+		}
+		for i := range 25 {
+			name := fmt.Sprintf("base/d/a%02d", i)
+			target := "."
+			if i > 0 {
+				target = fmt.Sprintf("a%02d", i-1)
+			}
+			entries = append(entries, tarEntry{name: name, linkname: target, mode: os.ModeSymlink | 0777})
+		}
+		tarData := createTar(t, entries)
+		err := extractTarDirectory(dirPath, "base", bytes.NewReader(tarData), make([]byte, 1024), false)
+		if !errors.Is(err, ErrPathTraversalDisallowed) {
+			t.Fatalf("extractTarDirectory() error = %v, want %v", err, ErrPathTraversalDisallowed)
+		}
+	})
+}
