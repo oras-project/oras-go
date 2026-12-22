@@ -242,17 +242,13 @@ func (s *blobStore) uploadChunks(ctx context.Context, up *chunkedUpload, content
 			cancelAt(up.location)
 			return err
 		}
-		n, readErr := io.ReadFull(content, buf)
-		if readErr == io.EOF {
-			// Clean end of stream on a chunk boundary.
-			up.buf = buf
-			return nil
-		}
-		if readErr != nil && readErr != io.ErrUnexpectedEOF {
+		n, readErr := readChunk(content, buf)
+		if readErr != nil && readErr != io.EOF {
 			cancelAt(up.location)
 			return fmt.Errorf("chunked blob push: failed to read content after %d bytes: %w", up.offset, readErr)
 		}
 		if n == 0 {
+			// Clean end of stream on a chunk boundary.
 			up.buf = buf
 			return nil
 		}
@@ -308,6 +304,19 @@ func (s *blobStore) uploadChunks(ctx context.Context, up *chunkedUpload, content
 		}
 		up.advance(next, buf[:n])
 	}
+}
+
+// readChunk reads from r until buf is full or r returns an error, which is
+// returned as is. io.ReadFull would report the end of r within a chunk as
+// io.ErrUnexpectedEOF, which is also what a truncated source returns, such as
+// an HTTP response body or a gzip stream that was cut short.
+func readChunk(r io.Reader, buf []byte) (n int, err error) {
+	for n < len(buf) && err == nil {
+		var read int
+		read, err = r.Read(buf[n:])
+		n += read
+	}
+	return n, err
 }
 
 // resyncUpload asks the registry how much of the session at location it has
