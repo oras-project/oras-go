@@ -27,6 +27,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"io"
 	"math/rand/v2"
 	"os"
@@ -536,5 +537,38 @@ func TestStore_File_AbsoluteTitleDotDotAfterSymlink(t *testing.T) {
 				t.Errorf("content = %q, want %q", got, payload)
 			}
 		})
+	}
+}
+
+func TestStore_File_Push_DanglingSymlinkEscape(t *testing.T) {
+	workingDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newTestStore(t, workingDir)
+
+	orig := []byte("original")
+	origDesc := ocispec.Descriptor{
+		MediaType:   "test",
+		Digest:      digest.FromBytes(orig),
+		Size:        int64(len(orig)),
+		Annotations: map[string]string{ocispec.AnnotationTitle: "a.txt"},
+	}
+	if err := s.Push(t.Context(), origDesc, bytes.NewReader(orig)); err != nil {
+		t.Fatalf("Push(a.txt) error = %v", err)
+	}
+
+	layer := newUnpackLayer(t, "base",
+		&tar.Header{Typeflag: tar.TypeDir, Name: "base/", Mode: 0o755},
+		&tar.Header{Typeflag: tar.TypeDir, Name: "base/x/", Mode: 0o755},
+		symlinkHeader("base/x/inner", "mid/.."),
+		symlinkHeader("base/x/mid", ".."),
+	)
+	err = s.Push(t.Context(), layer.desc, bytes.NewReader(layer.blob))
+	if !errors.Is(err, ErrPathTraversalDisallowed) {
+		t.Fatalf("Push(layer) error = %v, want %v", err, ErrPathTraversalDisallowed)
+	}
+	if _, statErr := os.Lstat(filepath.Join(workingDir, "base", "x", "inner")); !os.IsNotExist(statErr) {
+		t.Errorf("Lstat(base/x/inner) error = %v, want escaping symlink removed", statErr)
 	}
 }
