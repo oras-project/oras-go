@@ -492,3 +492,447 @@ func (f *stallFile) Read(p []byte) (int, error) {
 	<-f.ctx.Done()
 	return 0, f.ctx.Err()
 }
+
+func TestVerifyReport_OK(t *testing.T) {
+	tests := []struct {
+		name   string
+		report *VerifyReport
+		want   bool
+	}{
+		{
+			name:   "nil report",
+			report: nil,
+			want:   false,
+		},
+		{
+			name:   "zero value",
+			report: &VerifyReport{},
+			want:   false,
+		},
+		{
+			name:   "clean complete",
+			report: &VerifyReport{ReachabilityComplete: true},
+			want:   true,
+		},
+		{
+			name: "failed entry",
+			report: &VerifyReport{
+				ReachabilityComplete: true,
+				Failed:               []VerifyEntry{{Path: "blobs/sha256/abc", Reason: content.ErrMismatchedDigest}},
+			},
+			want: false,
+		},
+		{
+			name: "missing entry",
+			report: &VerifyReport{
+				ReachabilityComplete: true,
+				Missing:              []VerifyEntry{{Path: "blobs/sha256/abc", Reason: errdef.ErrNotFound}},
+			},
+			want: false,
+		},
+		{
+			name: "layout finding only",
+			report: &VerifyReport{
+				ReachabilityComplete: true,
+				Layout:               []LayoutFinding{{Path: "ingest/partial", Reason: errInterruptedWrite}},
+			},
+			want: true,
+		},
+		{
+			name: "unreferenced only",
+			report: &VerifyReport{
+				ReachabilityComplete: true,
+				Unreferenced:         []VerifyEntry{{Path: "blobs/sha256/abc"}},
+			},
+			want: true,
+		},
+		{
+			name: "unverifiable only",
+			report: &VerifyReport{
+				ReachabilityComplete: true,
+				Unverifiable:         []VerifyEntry{{Path: "blobs/sha1/abc", Reason: errdef.ErrUnsupported}},
+			},
+			want: true,
+		},
+		{
+			name: "incomplete with verified only",
+			report: &VerifyReport{
+				Verified: []VerifyEntry{{Path: "blobs/sha256/abc"}},
+			},
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.report.OK(); got != tc.want {
+				t.Errorf("OK() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestVerify_OK(t *testing.T) {
+	tests := []struct {
+		name         string
+		build        func(t *testing.T) fs.FS
+		wantComplete bool
+		wantOK       bool
+		check        func(t *testing.T, report *VerifyReport)
+	}{
+		{
+			name: "clean layout",
+			build: func(t *testing.T) fs.FS {
+				b := newLayoutBuilder(t)
+				m, _, _ := b.image("a", nil)
+				b.tag(m, "v1")
+				return b.fsys()
+			},
+			wantComplete: true,
+			wantOK:       true,
+		},
+		{
+			name: "failed only",
+			build: func(t *testing.T) fs.FS {
+				b := newLayoutBuilder(t)
+				m, _, layer := b.image("a", nil)
+				b.tag(m, "v1")
+				b.files[filePathOf(layer)] = &fstest.MapFile{Data: []byte("tampered")}
+				return b.fsys()
+			},
+			wantComplete: true,
+			wantOK:       false,
+			check: func(t *testing.T, report *VerifyReport) {
+				if len(report.Failed) != 1 || len(report.Missing) != 0 {
+					t.Errorf("Failed=%v Missing=%v, want 1 failed and 0 missing", entryPaths(report.Failed), entryPaths(report.Missing))
+				}
+			},
+		},
+		{
+			name: "missing only",
+			build: func(t *testing.T) fs.FS {
+				b := newLayoutBuilder(t)
+				m, _, layer := b.image("a", nil)
+				b.tag(m, "v1")
+				b.remove(layer)
+				return b.fsys()
+			},
+			wantComplete: true,
+			wantOK:       false,
+			check: func(t *testing.T, report *VerifyReport) {
+				if len(report.Failed) != 0 || len(report.Missing) != 1 {
+					t.Errorf("Failed=%v Missing=%v, want 0 failed and 1 missing", entryPaths(report.Failed), entryPaths(report.Missing))
+				}
+			},
+		},
+		{
+			name: "layout finding only",
+			build: func(t *testing.T) fs.FS {
+				b := newLayoutBuilder(t)
+				m, _, _ := b.image("a", nil)
+				b.tag(m, "v1")
+				b.files["ingest/partial"] = &fstest.MapFile{Data: []byte("leftover")}
+				delete(b.files, ocispec.ImageLayoutFile)
+				return b.fsys()
+			},
+			wantComplete: true,
+			wantOK:       true,
+			check: func(t *testing.T, report *VerifyReport) {
+				if len(report.Layout) == 0 {
+					t.Error("Layout = empty, want layout findings")
+				}
+			},
+		},
+		{
+			name: "unreferenced only",
+			build: func(t *testing.T) fs.FS {
+				b := newLayoutBuilder(t)
+				m, _, _ := b.image("a", nil)
+				b.tag(m, "v1")
+				b.blob(ocispec.MediaTypeImageLayer, []byte("orphan"))
+				return b.fsys()
+			},
+			wantComplete: true,
+			wantOK:       true,
+			check: func(t *testing.T, report *VerifyReport) {
+				if len(report.Unreferenced) != 1 {
+					t.Errorf("Unreferenced = %v, want 1 entry", entryPaths(report.Unreferenced))
+				}
+			},
+		},
+		{
+			name: "index.json missing",
+			build: func(t *testing.T) fs.FS {
+				b := newLayoutBuilder(t)
+				b.blob(ocispec.MediaTypeImageLayer, []byte("intact"))
+				fsys := b.fsys()
+				delete(fsys, ocispec.ImageIndexFile)
+				return fsys
+			},
+			wantComplete: false,
+			wantOK:       false,
+			check: func(t *testing.T, report *VerifyReport) {
+				if len(report.Failed) != 0 || len(report.Missing) != 0 {
+					t.Errorf("Failed=%v Missing=%v, want none", entryPaths(report.Failed), entryPaths(report.Missing))
+				}
+			},
+		},
+		{
+			name: "index.json invalid",
+			build: func(t *testing.T) fs.FS {
+				b := newLayoutBuilder(t)
+				b.blob(ocispec.MediaTypeImageLayer, []byte("intact"))
+				fsys := b.fsys()
+				fsys[ocispec.ImageIndexFile] = &fstest.MapFile{Data: []byte("{not-json")}
+				return fsys
+			},
+			wantComplete: false,
+			wantOK:       false,
+		},
+		{
+			name: "unparsable manifest blob",
+			build: func(t *testing.T) fs.FS {
+				b := newLayoutBuilder(t)
+				broken := b.blob(ocispec.MediaTypeImageManifest, []byte("{not-json"))
+				b.tag(broken, "broken")
+				return b.fsys()
+			},
+			wantComplete: false,
+			wantOK:       false,
+			check: func(t *testing.T, report *VerifyReport) {
+				if len(report.Failed) != 0 || len(report.Missing) != 0 {
+					t.Errorf("Failed=%v Missing=%v, want none", entryPaths(report.Failed), entryPaths(report.Missing))
+				}
+				if len(report.Unverifiable) != 1 {
+					t.Errorf("Unverifiable = %v, want 1 entry", entryPaths(report.Unverifiable))
+				}
+			},
+		},
+		{
+			name: "malformed digest in index.json",
+			build: func(t *testing.T) fs.FS {
+				b := newLayoutBuilder(t)
+				b.files[ocispec.ImageBlobsDir+"/sha256"] = &fstest.MapFile{Mode: fs.ModeDir}
+				b.untagged(ocispec.Descriptor{
+					MediaType: ocispec.MediaTypeImageManifest,
+					Digest:    "not-a-digest",
+					Size:      10,
+				})
+				return b.fsys()
+			},
+			wantComplete: false,
+			wantOK:       false,
+			check: func(t *testing.T, report *VerifyReport) {
+				if len(report.Failed) != 0 || len(report.Missing) != 0 {
+					t.Errorf("Failed=%v Missing=%v, want none", entryPaths(report.Failed), entryPaths(report.Missing))
+				}
+			},
+		},
+		{
+			name: "unsupported algorithm blob only",
+			build: func(t *testing.T) fs.FS {
+				b := newLayoutBuilder(t)
+				blob := []byte("sha1-blob")
+				h := sha1.Sum(blob)
+				dgst := digest.NewDigestFromBytes("sha1", h[:])
+				p := path.Join(ocispec.ImageBlobsDir, dgst.Algorithm().String(), dgst.Encoded())
+				b.files[p] = &fstest.MapFile{Data: blob}
+				return b.fsys()
+			},
+			wantComplete: true,
+			wantOK:       true,
+			check: func(t *testing.T, report *VerifyReport) {
+				if len(report.Unverifiable) != 1 || len(report.Failed) != 0 || len(report.Missing) != 0 {
+					t.Errorf("Unverifiable=%v Failed=%v Missing=%v, want 1 unverifiable only",
+						entryPaths(report.Unverifiable), entryPaths(report.Failed), entryPaths(report.Missing))
+				}
+			},
+		},
+		{
+			name: "referenced blob is a directory",
+			build: func(t *testing.T) fs.FS {
+				b := newLayoutBuilder(t)
+				m, _, layer := b.image("a", nil)
+				b.tag(m, "v1")
+				b.files[filePathOf(layer)] = &fstest.MapFile{Mode: fs.ModeDir}
+				return b.fsys()
+			},
+			wantComplete: false,
+			wantOK:       false,
+			check: func(t *testing.T, report *VerifyReport) {
+				if len(report.Failed) != 0 || len(report.Missing) != 0 || len(report.Unreferenced) != 0 {
+					t.Errorf("Failed=%v Missing=%v Unreferenced=%v, want none",
+						entryPaths(report.Failed), entryPaths(report.Missing), entryPaths(report.Unreferenced))
+				}
+			},
+		},
+		{
+			name: "referenced blob is a symlink",
+			build: func(t *testing.T) fs.FS {
+				b := newLayoutBuilder(t)
+				m, _, layer := b.image("a", nil)
+				b.tag(m, "v1")
+				b.files[filePathOf(layer)].Mode = fs.ModeSymlink
+				return b.fsys()
+			},
+			wantComplete: false,
+			wantOK:       false,
+			check: func(t *testing.T, report *VerifyReport) {
+				if len(report.Failed) != 0 || len(report.Missing) != 0 || len(report.Unreferenced) != 0 {
+					t.Errorf("Failed=%v Missing=%v Unreferenced=%v, want none",
+						entryPaths(report.Failed), entryPaths(report.Missing), entryPaths(report.Unreferenced))
+				}
+			},
+		},
+		{
+			name: "referenced unsupported algorithm blob",
+			build: func(t *testing.T) fs.FS {
+				b := newLayoutBuilder(t)
+				blob := []byte("sha1-blob")
+				h := sha1.Sum(blob)
+				dgst := digest.NewDigestFromBytes("sha1", h[:])
+				desc := ocispec.Descriptor{
+					MediaType: ocispec.MediaTypeImageLayer,
+					Digest:    dgst,
+					Size:      int64(len(blob)),
+				}
+				b.files[filePathOf(desc)] = &fstest.MapFile{Data: blob}
+				b.tag(desc, "v1")
+				return b.fsys()
+			},
+			wantComplete: false,
+			wantOK:       false,
+			check: func(t *testing.T, report *VerifyReport) {
+				if len(report.Unverifiable) != 1 || len(report.Failed) != 0 || len(report.Missing) != 0 {
+					t.Errorf("Unverifiable=%v Failed=%v Missing=%v, want 1 unverifiable only",
+						entryPaths(report.Unverifiable), entryPaths(report.Failed), entryPaths(report.Missing))
+				}
+			},
+		},
+		{
+			name: "gcReachable error",
+			build: func(t *testing.T) fs.FS {
+				b := newLayoutBuilder(t)
+				m, _, _ := b.image("a", nil)
+				b.tag(m, "v1")
+				return &failAfterOpensFS{
+					FS:        b.fsys(),
+					target:    filePathOf(m),
+					failAfter: 3, // verifyBlob, content.Successors, manifestutil.Subject; fails in gcReachable
+				}
+			},
+			wantComplete: false,
+			wantOK:       false,
+			check: func(t *testing.T, report *VerifyReport) {
+				if len(report.Failed) != 0 || len(report.Missing) != 0 {
+					t.Errorf("Failed=%v Missing=%v, want none", entryPaths(report.Failed), entryPaths(report.Missing))
+				}
+				if len(report.Unverifiable) != 1 {
+					t.Fatalf("Unverifiable = %v, want 1 entry", entryPaths(report.Unverifiable))
+				}
+				mustContainPath(t, report.Unverifiable, ocispec.ImageIndexFile)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			report, err := Verify(context.Background(), tc.build(t), VerifyOptions{})
+			if err != nil {
+				t.Fatalf("Verify() error = %v", err)
+			}
+			if report.ReachabilityComplete != tc.wantComplete {
+				t.Errorf("ReachabilityComplete = %v, want %v", report.ReachabilityComplete, tc.wantComplete)
+			}
+			if got := report.OK(); got != tc.wantOK {
+				t.Errorf("OK() = %v, want %v", got, tc.wantOK)
+			}
+			if tc.check != nil {
+				tc.check(t, report)
+			}
+		})
+	}
+}
+
+func TestVerify_OK_ContextCanceled(t *testing.T) {
+	b := newLayoutBuilder(t)
+	m, _, layer := b.image("a", nil)
+	b.tag(m, "v1")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	started := make(chan struct{})
+	fsys := &stallTargetOpenFS{
+		FS:      b.fsys(),
+		target:  filePathOf(layer),
+		ctx:     ctx,
+		started: started,
+	}
+
+	errCh := make(chan error, 1)
+	var report *VerifyReport
+	go func() {
+		var err error
+		report, err = Verify(ctx, fsys, VerifyOptions{Concurrency: 1})
+		errCh <- err
+	}()
+
+	select {
+	case <-started:
+	case err := <-errCh:
+		t.Fatal("Verify() returned before stalling:", err)
+	}
+	cancel()
+	err := <-errCh
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Verify() error = %v, want %v", err, context.Canceled)
+	}
+	if report == nil {
+		t.Fatal("report = nil, want partial report")
+	}
+	if report.ReachabilityComplete {
+		t.Error("ReachabilityComplete = true, want false on cancellation")
+	}
+	if report.OK() {
+		t.Error("OK() = true, want false on cancellation")
+	}
+}
+
+type failAfterOpensFS struct {
+	fs.FS
+	target    string
+	failAfter int
+	mu        sync.Mutex
+	opens     int
+}
+
+func (f *failAfterOpensFS) Open(name string) (fs.File, error) {
+	if name == f.target {
+		f.mu.Lock()
+		f.opens++
+		shouldFail := f.opens > f.failAfter
+		f.mu.Unlock()
+		if shouldFail {
+			return nil, os.ErrPermission
+		}
+	}
+	return f.FS.Open(name)
+}
+
+type stallTargetOpenFS struct {
+	fs.FS
+	target  string
+	ctx     context.Context
+	started chan struct{}
+}
+
+func (s *stallTargetOpenFS) Open(name string) (fs.File, error) {
+	f, err := s.FS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	if name != s.target {
+		return f, nil
+	}
+	return &stallFile{File: f, ctx: s.ctx, started: s.started}, nil
+}
