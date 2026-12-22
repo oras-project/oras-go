@@ -78,7 +78,7 @@ func ParseResource(resource string) (Resource, error) {
 //
 // For docker.io, it returns registry-1.docker.io.
 func (r Resource) Host() string {
-	if r.Registry == "docker.io" {
+	if strings.EqualFold(r.Registry, "docker.io") {
 		return "registry-1.docker.io"
 	}
 	return r.Registry
