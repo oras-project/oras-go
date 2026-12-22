@@ -1660,6 +1660,88 @@ func TestStore_File_Push_DuplicateName_AliasedTitle(t *testing.T) {
 	}
 }
 
+func TestStore_File_Push_DuplicateName_NestedTitle(t *testing.T) {
+	raw := createTar(t, []tarEntry{
+		{name: "data/", mode: os.ModeDir | 0755},
+		{name: "data/a.txt", content: "from layer", mode: 0644},
+	})
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	if _, err := zw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	layer := gz.Bytes()
+	layerDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageLayerGzip,
+		Digest:    digest.FromBytes(layer),
+		Size:      int64(len(layer)),
+		Annotations: map[string]string{
+			ocispec.AnnotationTitle: "data",
+			AnnotationUnpack:        "true",
+			AnnotationDigest:        digest.FromBytes(raw).String(),
+		},
+	}
+	fileContent := []byte("from file")
+	fileDesc := func(title string) ocispec.Descriptor {
+		return ocispec.Descriptor{
+			MediaType:   "test",
+			Digest:      digest.FromBytes(fileContent),
+			Size:        int64(len(fileContent)),
+			Annotations: map[string]string{ocispec.AnnotationTitle: title},
+		}
+	}
+
+	t.Run("file title under an unpacked directory", func(t *testing.T) {
+		workDir := t.TempDir()
+		s, err := New(workDir)
+		if err != nil {
+			t.Fatal("Store.New() error =", err)
+		}
+		defer s.Close()
+		ctx := context.Background()
+
+		if err := s.Push(ctx, layerDesc, bytes.NewReader(layer)); err != nil {
+			t.Fatal("Store.Push() error =", err)
+		}
+		err = s.Push(ctx, fileDesc("data/a.txt"), bytes.NewReader(fileContent))
+		if !errors.Is(err, ErrDuplicateName) {
+			t.Errorf("Store.Push() error = %v, want %v", err, ErrDuplicateName)
+		}
+		got, err := os.ReadFile(filepath.Join(workDir, "data", "a.txt"))
+		if err != nil {
+			t.Fatal("ReadFile() error =", err)
+		}
+		if string(got) != "from layer" {
+			t.Errorf("data/a.txt = %q, want %q", got, "from layer")
+		}
+
+		// a name that only shares a prefix with the directory is not nested
+		if err := s.Push(ctx, fileDesc("database.txt"), bytes.NewReader(fileContent)); err != nil {
+			t.Errorf("Store.Push() error = %v, want nil", err)
+		}
+	})
+
+	t.Run("unpacked directory over a pushed file", func(t *testing.T) {
+		s, err := New(t.TempDir())
+		if err != nil {
+			t.Fatal("Store.New() error =", err)
+		}
+		defer s.Close()
+		ctx := context.Background()
+
+		if err := s.Push(ctx, fileDesc("data/b.txt"), bytes.NewReader(fileContent)); err != nil {
+			t.Fatal("Store.Push() error =", err)
+		}
+		err = s.Push(ctx, layerDesc, bytes.NewReader(layer))
+		if !errors.Is(err, ErrDuplicateName) {
+			t.Errorf("Store.Push() error = %v, want %v", err, ErrDuplicateName)
+		}
+	})
+}
+
 func TestCopy_File_SkipExistsCheckBelowSize_SharedFile(t *testing.T) {
 	src := memory.New()
 	ctx := context.Background()
