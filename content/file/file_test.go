@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1740,6 +1741,125 @@ func TestStore_File_Push_DuplicateName_NestedTitle(t *testing.T) {
 			t.Errorf("Store.Push() error = %v, want %v", err, ErrDuplicateName)
 		}
 	})
+}
+
+func TestStore_File_Push_DuplicateName_NestedTitle_InFlight(t *testing.T) {
+	raw := createTar(t, []tarEntry{
+		{name: "data/", mode: os.ModeDir | 0755},
+		{name: "data/a.txt", content: "from layer", mode: 0644},
+	})
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	if _, err := zw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	layer := gz.Bytes()
+	layerDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageLayerGzip,
+		Digest:    digest.FromBytes(layer),
+		Size:      int64(len(layer)),
+		Annotations: map[string]string{
+			ocispec.AnnotationTitle: "data",
+			AnnotationUnpack:        "true",
+			AnnotationDigest:        digest.FromBytes(raw).String(),
+		},
+	}
+	fileContent := []byte("from file")
+	fileDesc := ocispec.Descriptor{
+		MediaType:   "test",
+		Digest:      digest.FromBytes(fileContent),
+		Size:        int64(len(fileContent)),
+		Annotations: map[string]string{ocispec.AnnotationTitle: "data/b.txt"},
+	}
+
+	tests := []struct {
+		name          string
+		first         ocispec.Descriptor
+		firstContent  []byte
+		second        ocispec.Descriptor
+		secondContent []byte
+	}{
+		{
+			name:          "file title under a directory being unpacked",
+			first:         layerDesc,
+			firstContent:  layer,
+			second:        fileDesc,
+			secondContent: fileContent,
+		},
+		{
+			name:          "unpacked directory over a file being pushed",
+			first:         fileDesc,
+			firstContent:  fileContent,
+			second:        layerDesc,
+			secondContent: layer,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s, err := New(t.TempDir())
+			if err != nil {
+				t.Fatal("Store.New() error =", err)
+			}
+			defer s.Close()
+			ctx := context.Background()
+
+			reading := make(chan struct{})
+			resume := make(chan struct{})
+			firstErr := make(chan error, 1)
+			go func() {
+				firstErr <- s.Push(ctx, tt.first, &blockingReader{
+					reader:  bytes.NewReader(tt.firstContent),
+					reading: reading,
+					resume:  resume,
+				})
+			}()
+			<-reading
+
+			err = s.Push(ctx, tt.second, bytes.NewReader(tt.secondContent))
+			close(resume)
+			if !errors.Is(err, ErrDuplicateName) {
+				t.Errorf("Store.Push() error = %v, want %v", err, ErrDuplicateName)
+			}
+			if err := <-firstErr; err != nil {
+				t.Error("Store.Push() error =", err)
+			}
+		})
+
+		t.Run(tt.name+" that fails", func(t *testing.T) {
+			s, err := New(t.TempDir())
+			if err != nil {
+				t.Fatal("Store.New() error =", err)
+			}
+			defer s.Close()
+			ctx := context.Background()
+
+			corrupted := bytes.Repeat([]byte("x"), len(tt.firstContent))
+			if err := s.Push(ctx, tt.first, bytes.NewReader(corrupted)); err == nil {
+				t.Fatal("Store.Push() error = nil, want error")
+			}
+			if err := s.Push(ctx, tt.second, bytes.NewReader(tt.secondContent)); err != nil {
+				t.Error("Store.Push() error =", err)
+			}
+		})
+	}
+}
+
+type blockingReader struct {
+	reader  io.Reader
+	reading chan struct{}
+	resume  chan struct{}
+	once    sync.Once
+}
+
+func (r *blockingReader) Read(p []byte) (int, error) {
+	r.once.Do(func() {
+		close(r.reading)
+		<-r.resume
+	})
+	return r.reader.Read(p)
 }
 
 func TestStore_File_Fetch_ReplacedFile(t *testing.T) {

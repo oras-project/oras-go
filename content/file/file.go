@@ -398,7 +398,7 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 	}
 
 	unpack := dirAnnots.unpack && !s.SkipUnpack
-	if err := s.checkNestedPath(name, target, unpack); err != nil {
+	if err := s.reservePushedPath(name, target, unpack); err != nil {
 		return err
 	}
 
@@ -408,23 +408,24 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 		err = s.pushFile(target, expected, content)
 	}
 	if err != nil {
+		s.releasePushedPath(target)
 		return err
 	}
 
 	// update the name status as existed
 	status.exists = true
 	status.digest = expected.Digest
-	s.recordPushedPath(target, unpack)
 	return nil
 }
 
-// checkNestedPath returns ErrDuplicateName if writing to target would overlap
-// a path that was pushed before: target lies inside a directory that was
-// unpacked, or, when target is unpacked as a directory, a pushed file lies
-// inside it. Directories unpacked into one another are allowed, as layers are
-// meant to overlay each other. Names that resolve to the same path are
-// rejected by status.
-func (s *Store) checkNestedPath(name, target string, unpack bool) error {
+// reservePushedPath returns ErrDuplicateName if writing to target would
+// overlap a path that was pushed, or is being pushed: target lies inside a
+// directory that was unpacked, or, when target is unpacked as a directory, a
+// pushed file lies inside it. Otherwise it records target in the same critical
+// section, so concurrent pushes cannot both pass the check. Directories
+// unpacked into one another are allowed, as layers are meant to overlay each
+// other. Names that resolve to the same path are rejected by status.
+func (s *Store) reservePushedPath(name, target string, unpack bool) error {
 	s.pushedMu.Lock()
 	defer s.pushedMu.Unlock()
 
@@ -433,18 +434,18 @@ func (s *Store) checkNestedPath(name, target string, unpack bool) error {
 			return fmt.Errorf("%s: overlaps %s: %w", name, path, ErrDuplicateName)
 		}
 	}
-	return nil
-}
-
-// recordPushedPath records the path written by a successful push.
-func (s *Store) recordPushedPath(target string, unpack bool) {
-	s.pushedMu.Lock()
-	defer s.pushedMu.Unlock()
-
 	if s.pushedPaths == nil {
 		s.pushedPaths = make(map[string]bool)
 	}
 	s.pushedPaths[target] = unpack
+	return nil
+}
+
+func (s *Store) releasePushedPath(target string) {
+	s.pushedMu.Lock()
+	defer s.pushedMu.Unlock()
+
+	delete(s.pushedPaths, target)
 }
 
 // isNestedPath returns true if path lies strictly inside the directory dir.
