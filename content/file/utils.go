@@ -256,10 +256,17 @@ func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.
 	tr := tar.NewReader(r)
 	var dirModes []dirMode
 	var symlinks []extractedSymlink
+	var rechecked bool
+	defer func() {
+		if !rechecked && len(symlinks) > 0 {
+			_ = recheckSymlinks(root, dirPath, symlinks)
+		}
+	}()
 	for {
 		header, err := tr.Next()
 		if err != nil {
 			if err == io.EOF {
+				rechecked = true
 				if err := recheckSymlinks(root, dirPath, symlinks); err != nil {
 					return err
 				}
@@ -591,12 +598,86 @@ func recheckSymlinks(root *os.Root, dirPath string, links []extractedSymlink) er
 		if fi.Mode()&os.ModeSymlink == 0 {
 			continue
 		}
-		if err := checkLinkEscape(dirPath, filepath.Join(root.Name(), l.name)); err != nil {
+		if err := checkResolvedLinkEscape(dirPath, filepath.Join(root.Name(), l.name)); err != nil {
 			_ = root.Remove(l.name)
 			errs = append(errs, fmt.Errorf("symlink %q to %q: %w", l.name, l.target, err))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// checkResolvedLinkEscape is checkLinkEscape for a link that may still be
+// dangling: it resolves the link as far as it exists instead of accepting it.
+func checkResolvedLinkEscape(base, link string) error {
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		return err
+	}
+	realLink, _, err := resolvePartial(link, 0)
+	if err != nil {
+		return err
+	}
+	return checkRelWithinBase(realBase, realLink)
+}
+
+// resolvePartial resolves the absolute path p component by component, the way
+// the kernel does, up to the first component that does not exist, and appends
+// the rest verbatim. complete reports whether every component existed. A ".."
+// after a missing component is rejected: what it climbs out of is not known
+// until a later write creates that component.
+func resolvePartial(p string, hops int) (resolved string, complete bool, err error) {
+	if hops > 40 {
+		return "", false, ErrPathTraversalDisallowed
+	}
+	vol := filepath.VolumeName(p)
+	cur := vol + string(filepath.Separator)
+	parts := strings.Split(filepath.ToSlash(p[len(vol):]), "/")
+	for i, c := range parts {
+		switch c {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, c)
+		fi, err := os.Lstat(next)
+		if errors.Is(err, fs.ErrNotExist) {
+			return finishPartial(cur, parts[i:])
+		}
+		if err != nil {
+			return "", false, err
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", false, err
+		}
+		if !filepath.IsAbs(target) {
+			// Concatenate rather than Join: Join would clean ".." lexically.
+			target = cur + string(filepath.Separator) + target
+		}
+		cur, complete, err = resolvePartial(target, hops+1)
+		if err != nil {
+			return "", false, err
+		}
+		if !complete {
+			return finishPartial(cur, parts[i+1:])
+		}
+	}
+	return cur, true, nil
+}
+
+func finishPartial(cur string, rest []string) (string, bool, error) {
+	for _, r := range rest {
+		if r == ".." {
+			return "", false, ErrPathTraversalDisallowed
+		}
+	}
+	return filepath.Join(append([]string{cur}, rest...)...), false, nil
 }
 
 // makeSymlinkIn creates the symlink name inside root, pointing to target. An
@@ -654,6 +735,10 @@ func checkLinkEscape(base, link string) error {
 	if err != nil {
 		return err
 	}
+	return checkRelWithinBase(realBase, realLink)
+}
+
+func checkRelWithinBase(realBase, realLink string) error {
 	rel, err := filepath.Rel(realBase, realLink)
 	if err != nil {
 		return ErrPathTraversalDisallowed

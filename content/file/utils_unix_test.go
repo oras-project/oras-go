@@ -503,6 +503,15 @@ func Test_extractTarDirectory_SymlinkRecheckEscape(t *testing.T) {
 			},
 			removedLinks: []string{"first", "second"},
 		},
+		{
+			name: "dangling symlink with .. after missing component is rejected",
+			entries: []tarEntry{
+				{name: "base/", mode: os.ModeDir | 0755},
+				{name: "base/mid", linkname: ".", mode: os.ModeSymlink | 0777},
+				{name: "base/inner", linkname: "mid/../q/..", mode: os.ModeSymlink | 0777},
+			},
+			removedLinks: []string{"inner"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -539,6 +548,33 @@ func Test_extractTarDirectory_SymlinkRecheckEscape(t *testing.T) {
 		}
 		if string(got) != "ok" {
 			t.Errorf("content = %q, want %q", got, "ok")
+		}
+	})
+
+	t.Run("escaping symlinks are removed when a later entry fails extraction", func(t *testing.T) {
+		dirPath := filepath.Join(t.TempDir(), "base")
+		tarData := createTar(t, []tarEntry{
+			{name: "base/", mode: os.ModeDir | 0755},
+			{name: "base/inner", linkname: "mid/..", mode: os.ModeSymlink | 0777},
+			{name: "base/mid", linkname: ".", mode: os.ModeSymlink | 0777},
+			{name: "../bad", content: "bad", mode: 0644},
+		})
+		if err := extractTarDirectory(dirPath, "base", bytes.NewReader(tarData), make([]byte, 1024), false); err == nil {
+			t.Fatal("extractTarDirectory() error = nil, want error for ../bad")
+		}
+		if _, statErr := os.Lstat(filepath.Join(dirPath, "inner")); !os.IsNotExist(statErr) {
+			t.Errorf("Lstat(%q) error = %v, want escaping symlink removed", "inner", statErr)
+		}
+	})
+
+	t.Run("dangling symlink inside root without .. after missing component is allowed", func(t *testing.T) {
+		dirPath := filepath.Join(t.TempDir(), "base")
+		tarData := createTar(t, []tarEntry{
+			{name: "base/", mode: os.ModeDir | 0755},
+			{name: "base/dangling", linkname: "missing/file", mode: os.ModeSymlink | 0777},
+		})
+		if err := extractTarDirectory(dirPath, "base", bytes.NewReader(tarData), make([]byte, 1024), false); err != nil {
+			t.Fatalf("extractTarDirectory() error = %v", err)
 		}
 	})
 
