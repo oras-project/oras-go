@@ -593,4 +593,27 @@ func Test_extractTarDirectory_SymlinkRecheckEscape(t *testing.T) {
 			t.Fatalf("recheckSymlinks() error = %v", err)
 		}
 	})
+
+	t.Run("sequential symlinks share total hop limit", func(t *testing.T) {
+		dirPath := filepath.Join(t.TempDir(), "base")
+		entries := []tarEntry{
+			{name: "base/", mode: os.ModeDir | 0755},
+			{name: "base/d/", mode: os.ModeDir | 0755},
+			// Create final before d/a24 exists so ensureLinkPath accepts it as dangling.
+			{name: "base/final", linkname: "d/a24/a24", mode: os.ModeSymlink | 0777},
+		}
+		for i := range 25 {
+			name := fmt.Sprintf("base/d/a%02d", i)
+			target := "."
+			if i > 0 {
+				target = fmt.Sprintf("a%02d", i-1)
+			}
+			entries = append(entries, tarEntry{name: name, linkname: target, mode: os.ModeSymlink | 0777})
+		}
+		tarData := createTar(t, entries)
+		err := extractTarDirectory(dirPath, "base", bytes.NewReader(tarData), make([]byte, 1024), false)
+		if !errors.Is(err, ErrPathTraversalDisallowed) {
+			t.Fatalf("extractTarDirectory() error = %v, want %v", err, ErrPathTraversalDisallowed)
+		}
+	})
 }

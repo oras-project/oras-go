@@ -588,6 +588,10 @@ type extractedSymlink struct {
 func recheckSymlinks(root *os.Root, dirPath string, links []extractedSymlink) error {
 	var errs []error
 	for _, l := range links {
+		clean := filepath.ToSlash(filepath.Clean(l.name))
+		if filepath.IsAbs(l.name) || clean == ".." || strings.HasPrefix(clean, "../") {
+			return ErrPathTraversalDisallowed
+		}
 		fi, err := root.Lstat(l.name)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -613,7 +617,8 @@ func checkResolvedLinkEscape(base, link string) error {
 	if err != nil {
 		return err
 	}
-	realLink, _, err := resolvePartial(link, 0)
+	hops := 0
+	realLink, _, err := resolvePartial(link, &hops)
 	if err != nil {
 		return err
 	}
@@ -625,10 +630,7 @@ func checkResolvedLinkEscape(base, link string) error {
 // the rest verbatim. complete reports whether every component existed. A ".."
 // after a missing component is rejected: what it climbs out of is not known
 // until a later write creates that component.
-func resolvePartial(p string, hops int) (resolved string, complete bool, err error) {
-	if hops > 40 {
-		return "", false, ErrPathTraversalDisallowed
-	}
+func resolvePartial(p string, hops *int) (resolved string, complete bool, err error) {
 	vol := filepath.VolumeName(p)
 	cur := vol + string(filepath.Separator)
 	parts := strings.Split(filepath.ToSlash(p[len(vol):]), "/")
@@ -656,11 +658,15 @@ func resolvePartial(p string, hops int) (resolved string, complete bool, err err
 		if err != nil {
 			return "", false, err
 		}
+		*hops++
+		if *hops > 40 {
+			return "", false, ErrPathTraversalDisallowed
+		}
 		if !filepath.IsAbs(target) {
 			// Concatenate rather than Join: Join would clean ".." lexically.
 			target = cur + string(filepath.Separator) + target
 		}
-		cur, complete, err = resolvePartial(target, hops+1)
+		cur, complete, err = resolvePartial(target, hops)
 		if err != nil {
 			return "", false, err
 		}
