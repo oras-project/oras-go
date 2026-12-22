@@ -215,6 +215,18 @@ func TestRepository_Fetch_PolicyCheck(t *testing.T) {
 	assertPolicyDenied(t, err, "Fetch()")
 }
 
+func TestRepository_FetchAt_PolicyCheck(t *testing.T) {
+	repo := newRejectPolicyRepo(t)
+	desc := ocispec.Descriptor{
+		MediaType: "application/octet-stream",
+		Digest:    "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+		Size:      1234,
+	}
+
+	_, err := repo.FetchAt(context.Background(), desc, 1)
+	assertPolicyDenied(t, err, "FetchAt()")
+}
+
 func TestRepository_Push_PolicyCheck(t *testing.T) {
 	repo := newRejectPolicyRepo(t)
 	desc := ocispec.Descriptor{
@@ -463,6 +475,18 @@ func TestRepository_BlobStore_Fetch_PolicyCheck(t *testing.T) {
 	assertPolicyDenied(t, err, "Blobs().Fetch()")
 }
 
+func TestRepository_BlobStore_FetchAt_PolicyCheck(t *testing.T) {
+	repo := newRejectPolicyRepo(t)
+	desc := ocispec.Descriptor{
+		MediaType: "application/octet-stream",
+		Digest:    "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+		Size:      1234,
+	}
+
+	_, err := repo.Blobs().(registry.BlobFetchAt).FetchAt(context.Background(), desc, 1)
+	assertPolicyDenied(t, err, "Blobs().FetchAt()")
+}
+
 func TestRepository_Stores_RejectPolicy(t *testing.T) {
 	// Blobs() and Manifests() are public entry points, so every method must
 	// enforce the policy itself before sending any request.
@@ -486,6 +510,16 @@ func TestRepository_Stores_RejectPolicy(t *testing.T) {
 			name: "Blobs().Fetch",
 			operation: func(ctx context.Context, repo *Repository) error {
 				rc, err := repo.Blobs().Fetch(ctx, blobDesc)
+				if err == nil {
+					rc.Close()
+				}
+				return err
+			},
+		},
+		{
+			name: "Blobs().FetchAt",
+			operation: func(ctx context.Context, repo *Repository) error {
+				rc, err := repo.Blobs().(registry.BlobFetchAt).FetchAt(ctx, blobDesc, 1)
 				if err == nil {
 					rc.Close()
 				}

@@ -46,6 +46,11 @@ const defaultConcurrency int = 8
 // This can be used to signal that a blob has been made available in the target repository by "Mount()" or some other technique.
 var SkipNode = errors.New("skip node")
 
+// ErrMaxNodesExceeded is wrapped in the [CopyError] returned when extended
+// verification would discover more nodes than
+// [ExtendedVerifyGraphOptions.MaxNodes] allows.
+var ErrMaxNodesExceeded = errors.New("maximum number of nodes exceeded")
+
 // DefaultCopyOptions provides the default CopyOptions.
 // It is the zero value, provided for convenience. Do not modify it: the
 // change would apply to every caller in the process that passes it.
@@ -611,6 +616,12 @@ func prepareCopy(_ context.Context, dst Target, dstRef string, proxy *cas.Proxy,
 		opts.PreCopy = func(ctx context.Context, desc ocispec.Descriptor) error {
 			if preCopy != nil {
 				if err := preCopy(ctx, desc); err != nil {
+					if content.Equal(desc, root) && errors.Is(err, SkipNode) {
+						// the root still needs the reference
+						if err := copyCachedNodeWithReference(ctx, proxy, refPusher, desc, dstRef); err != nil {
+							return err
+						}
+					}
 					return err
 				}
 			}
@@ -632,6 +643,20 @@ func prepareCopy(_ context.Context, dst Target, dstRef string, proxy *cas.Proxy,
 			return SkipNode
 		}
 	} else {
+		preCopy := opts.PreCopy
+		opts.PreCopy = func(ctx context.Context, desc ocispec.Descriptor) error {
+			if preCopy == nil {
+				return nil
+			}
+			err := preCopy(ctx, desc)
+			if content.Equal(desc, root) && errors.Is(err, SkipNode) {
+				if tagErr := dst.Tag(ctx, root, dstRef); tagErr != nil {
+					return newCopyError("Tag", CopyErrorOriginDestination, root, tagErr)
+				}
+			}
+			return err
+		}
+
 		postCopy := opts.PostCopy
 		opts.PostCopy = func(ctx context.Context, desc ocispec.Descriptor) error {
 			if content.Equal(desc, root) {

@@ -17,6 +17,7 @@ package oras
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -24,12 +25,22 @@ import (
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3/content"
+	"github.com/oras-project/oras-go/v3/errdef"
 	"github.com/oras-project/oras-go/v3/internal/cas"
+	"github.com/oras-project/oras-go/v3/internal/container/set"
 	"github.com/oras-project/oras-go/v3/internal/descriptor"
+	"github.com/oras-project/oras-go/v3/internal/docker"
+	"github.com/oras-project/oras-go/v3/internal/spec"
 	"github.com/oras-project/oras-go/v3/internal/status"
 	"github.com/oras-project/oras-go/v3/internal/syncutil"
 	"golang.org/x/sync/semaphore"
 )
+
+// ErrManifestShape is the error recorded for a manifest whose body does not
+// agree with the descriptor that points to it. It is only reported when
+// [VerifyGraphOptions.ValidateManifestShape] is set, and it wraps
+// [errdef.ErrInvalidMediaType].
+var ErrManifestShape = fmt.Errorf("manifest shape mismatch: %w", errdef.ErrInvalidMediaType)
 
 // DefaultVerifyOptions provides the default VerifyOptions.
 // It is the zero value, provided for convenience. Do not modify it: the
@@ -91,6 +102,22 @@ type VerifyGraphOptions struct {
 	// shared between them. KnownVerified is nil by default, so every node is
 	// freshly verified.
 	KnownVerified *VerifiedSet
+	// ValidateManifestShape additionally checks that the body of each
+	// manifest agrees with the descriptor that points to it. It is off by
+	// default. When set, a manifest is recorded as failed with an error
+	// matching ErrManifestShape if:
+	//   - the body has a mediaType that differs from the descriptor's;
+	//   - the descriptor identifies an index (or a Docker manifest list) but
+	//     the body has no manifests field, or has a config, layers or blobs
+	//     field;
+	//   - the descriptor identifies an image manifest (or a Docker manifest,
+	//     or an artifact manifest) but the body has a manifests field, or has
+	//     no mediaType and none of the config, layers and blobs fields.
+	// The check runs after FindSuccessors succeeds, including a custom
+	// FindSuccessors, and reads the manifest through the same cached
+	// fetcher. Copy does not perform this check, so content that Copy
+	// accepts can fail verification when this option is set.
+	ValidateManifestShape bool
 }
 
 // VerifiedSet records digests that have already passed content integrity
@@ -137,11 +164,79 @@ func (s *VerifiedSet) Len() int {
 	return len(s.sizes)
 }
 
+// FailureClass describes why a node failed content integrity verification.
+type FailureClass int
+
+const (
+	// FailureUnknown indicates that the failure has not been classified.
+	FailureUnknown FailureClass = iota
+	// FailureMissing indicates that the content was not found.
+	FailureMissing
+	// FailureCorrupt indicates a digest mismatch or trailing data.
+	FailureCorrupt
+	// FailureInvalid indicates a malformed manifest, index, or descriptor.
+	FailureInvalid
+	// FailureUnreadable indicates that the content could not be read or
+	// checked, such as on network or authentication errors. This includes
+	// metadata size limits and short reads, which may be due to an
+	// interrupted transfer.
+	FailureUnreadable
+)
+
+// String returns the string representation of the FailureClass.
+func (c FailureClass) String() string {
+	switch c {
+	case FailureMissing:
+		return "missing"
+	case FailureCorrupt:
+		return "corrupt"
+	case FailureInvalid:
+		return "invalid"
+	case FailureUnreadable:
+		return "unreadable"
+	default:
+		return "unknown"
+	}
+}
+
+// classifyFailure classifies an error encountered while reading a node.
+func classifyFailure(err error) FailureClass {
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	switch {
+	case errors.Is(err, errdef.ErrNotFound):
+		return FailureMissing
+	case errors.Is(err, content.ErrMismatchedDigest), errors.Is(err, content.ErrTrailingData):
+		return FailureCorrupt
+	case errors.Is(err, errdef.ErrInvalidDigest), errors.Is(err, ErrManifestShape),
+		errors.As(err, &syntaxErr), errors.As(err, &typeErr):
+		return FailureInvalid
+	default:
+		return FailureUnreadable
+	}
+}
+
 // FailedNode describes a descriptor that failed content integrity
-// verification, together with the error encountered.
+// verification. Class categorizes the failure and Err provides the details.
+//
+// ViaSubjectOnly reports that the walk reached the node only through the
+// subject field of referrers, and never through another edge such as a
+// config, a layer or an entry of an index. A subject that its referrer also
+// refers to through another edge is reached normally, even if FindSuccessors
+// drops the subject. It says how the node was reached, not what went wrong.
+// A referrer can outlive its subject, so a node with ViaSubjectOnly set and
+// Class [FailureMissing] is most likely the subject of a stale referrer rather
+// than lost content, and a caller may present it as a warning. A subject that
+// is present but corrupt is still a real failure. ViaSubjectOnly is false for
+// the roots and the start nodes of the walk, and in every report returned
+// with an error, since an edge the walk did not reach can be a normal one.
+// Only the edges the walk followed count: an edge from a manifest that was
+// skipped or could not be read is unknown.
 type FailedNode struct {
-	Descriptor ocispec.Descriptor
-	Err        error
+	Descriptor     ocispec.Descriptor
+	Err            error
+	Class          FailureClass
+	ViaSubjectOnly bool
 }
 
 // VerifyGraphReport summarizes the outcome of a VerifyGraph call.
@@ -160,7 +255,7 @@ type VerifyGraphReport struct {
 	// Skipped lists the descriptors that were not re-verified.
 	Skipped []ocispec.Descriptor
 	// Failed lists the descriptors that failed content integrity
-	// verification, together with the error encountered for each.
+	// verification, together with the error and its [FailureClass] for each.
 	Failed []FailedNode
 }
 
@@ -177,21 +272,29 @@ type verifyGraphReport struct {
 	verified []ocispec.Descriptor
 	skipped  []ocispec.Descriptor
 	failed   []FailedNode
+	edges    *edgeTracker
 }
 
-func newVerifyGraphReport() *verifyGraphReport {
-	return &verifyGraphReport{}
+func newVerifyGraphReport(edges *edgeTracker) *verifyGraphReport {
+	return &verifyGraphReport{edges: edges}
 }
 
-// report returns a snapshot of the accumulated results.
-func (r *verifyGraphReport) report() *VerifyGraphReport {
+// report returns a snapshot of the accumulated results. If the walk is
+// complete, ViaSubjectOnly is set from the recorded edges, since an edge to a
+// failed node can be followed after the node failed. Otherwise it is left
+// false, since an edge the walk did not reach can be a normal one.
+func (r *verifyGraphReport) report(complete bool) *VerifyGraphReport {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	failed := append([]FailedNode(nil), r.failed...)
+	for i := range failed {
+		failed[i].ViaSubjectOnly = complete && r.edges.viaSubjectOnly(failed[i].Descriptor.Digest)
+	}
 	return &VerifyGraphReport{
 		Verified: append([]ocispec.Descriptor(nil), r.verified...),
 		Skipped:  append([]ocispec.Descriptor(nil), r.skipped...),
-		Failed:   append([]FailedNode(nil), r.failed...),
+		Failed:   failed,
 	}
 }
 
@@ -207,9 +310,9 @@ func (r *verifyGraphReport) addSkipped(desc ocispec.Descriptor) {
 	r.mu.Unlock()
 }
 
-func (r *verifyGraphReport) addFailed(desc ocispec.Descriptor, err error) {
+func (r *verifyGraphReport) addFailed(desc ocispec.Descriptor, err error, class FailureClass) {
 	r.mu.Lock()
-	r.failed = append(r.failed, FailedNode{Descriptor: desc, Err: err})
+	r.failed = append(r.failed, FailedNode{Descriptor: desc, Err: err, Class: class})
 	r.mu.Unlock()
 }
 
@@ -225,6 +328,47 @@ func (r *verifyGraphReport) merge(other *VerifyGraphReport) {
 	r.verified = append(r.verified, other.Verified...)
 	r.skipped = append(r.skipped, other.Skipped...)
 	r.failed = append(r.failed, other.Failed...)
+}
+
+// edgeTracker records how the nodes of a graph are reached while it is
+// verified: through the subject field of a referrer, through any other edge,
+// or both. It is safe for concurrent use, and is shared by all the walks
+// whose results are merged into one report.
+type edgeTracker struct {
+	mu        sync.Mutex
+	bySubject set.Set[digest.Digest]
+	byOther   set.Set[digest.Digest]
+}
+
+func newEdgeTracker() *edgeTracker {
+	return &edgeTracker{
+		bySubject: set.New[digest.Digest](),
+		byOther:   set.New[digest.Digest](),
+	}
+}
+
+// add records an edge to each of nodes. The first node whose digest is
+// subject is reached through the subject link, and every other node, a
+// second one with that digest included, through a normal edge. With an
+// empty subject, as for the root, every node is reached normally.
+func (t *edgeTracker) add(subject digest.Digest, nodes ...ocispec.Descriptor) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, node := range nodes {
+		if subject != "" && node.Digest == subject {
+			t.bySubject.Add(node.Digest)
+			subject = ""
+		} else {
+			t.byOther.Add(node.Digest)
+		}
+	}
+}
+
+// viaSubjectOnly reports whether every edge recorded to dgst is a subject link.
+func (t *edgeTracker) viaSubjectOnly(dgst digest.Digest) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.bySubject.Contains(dgst) && !t.byOther.Contains(dgst)
 }
 
 // VerifyReport is the result of Verify. It embeds the VerifyGraphReport for
@@ -277,7 +421,7 @@ func Verify(ctx context.Context, src ReadOnlyTarget, ref string, opts VerifyOpti
 		return ocispec.Descriptor{}, nil, err
 	}
 
-	graphReport, err := verifyGraph(ctx, src, root, proxy, nil, nil, opts.VerifyGraphOptions)
+	graphReport, err := verifyGraph(ctx, src, root, proxy, nil, nil, nil, opts.VerifyGraphOptions)
 
 	// report holds whatever was verified before the walk stopped, so it
 	// is returned along with the error.
@@ -295,16 +439,17 @@ func VerifyGraph(ctx context.Context, src content.ReadOnlyStorage, root ocispec.
 		return nil, newCopyError("VerifyGraph", CopyErrorOriginSource, ocispec.Descriptor{}, errors.New("nil source target"))
 	}
 
-	return verifyGraph(ctx, src, root, nil, nil, nil, opts)
+	return verifyGraph(ctx, src, root, nil, nil, nil, nil, opts)
 }
 
 // verifyGraph does the actual work of VerifyGraph, with specified caching,
-// concurrency limiter and tracker, mirroring copyGraph's structure. proxy,
-// limiter and tracker may each be nil, in which case a fresh one is created;
-// callers that already have a proxy warmed up by resolveRoot (i.e. Verify)
-// pass it through so the root node it cached is not re-fetched.
+// concurrency limiter, tracker and edge tracker, mirroring copyGraph's
+// structure. proxy, limiter, tracker and edges may each be nil, in which case
+// a fresh one is created; callers that already have a proxy warmed up by
+// resolveRoot (i.e. Verify) pass it through so the root node it cached is not
+// re-fetched.
 func verifyGraph(ctx context.Context, src content.ReadOnlyStorage, root ocispec.Descriptor,
-	proxy *cas.Proxy, limiter *semaphore.Weighted, tracker *status.Tracker, opts VerifyGraphOptions) (*VerifyGraphReport, error) {
+	proxy *cas.Proxy, limiter *semaphore.Weighted, tracker *status.Tracker, edges *edgeTracker, opts VerifyGraphOptions) (*VerifyGraphReport, error) {
 	if proxy == nil {
 		// use a caching proxy on non-leaf nodes, exactly as copyGraph does,
 		// so that a manifest fetched to discover its successors is not
@@ -323,7 +468,11 @@ func verifyGraph(ctx context.Context, src content.ReadOnlyStorage, root ocispec.
 	if tracker == nil {
 		tracker = status.NewTracker()
 	}
-	report := newVerifyGraphReport()
+	if edges == nil {
+		edges = newEdgeTracker()
+	}
+	edges.add("", root)
+	report := newVerifyGraphReport(edges)
 
 	if opts.FindSuccessors == nil {
 		opts.FindSuccessors = content.Successors
@@ -379,10 +528,24 @@ func verifyGraph(ctx context.Context, src content.ReadOnlyStorage, root ocispec.
 			}
 		}
 
-		if verifyErr == nil {
+		if verifyErr == nil && isManifest && opts.ValidateManifestShape {
+			if err := validateManifestShape(ctx, proxy, desc); err != nil {
+				verifyErr = fmt.Errorf("failed to validate %s: %w", desc.Digest, err)
+			}
+		}
+
+		var class FailureClass
+		if verifyErr != nil {
+			if desc.Digest.Validate() != nil || desc.Size < 0 {
+				class = FailureInvalid
+			} else {
+				class = classifyFailure(verifyErr)
+			}
+		} else {
 			successors = removeForeignLayers(successors)
 			for _, successor := range successors {
 				if err := validateSuccessor(successor); err != nil {
+					class = FailureInvalid
 					verifyErr = fmt.Errorf("invalid successor descriptor: successor media type: %s; successor size: %d; successor digest: %s: %w",
 						successor.MediaType, successor.Size, successor.Digest, err)
 					break
@@ -399,7 +562,7 @@ func verifyGraph(ctx context.Context, src content.ReadOnlyStorage, root ocispec.
 		// record the outcome before PostVerify, so that a PostVerify error
 		// aborting the walk does not lose the node from the report.
 		if verifyErr != nil {
-			report.addFailed(desc, verifyErr)
+			report.addFailed(desc, verifyErr, class)
 		} else {
 			report.addVerified(desc)
 			if opts.KnownVerified != nil {
@@ -424,6 +587,10 @@ func verifyGraph(ctx context.Context, src content.ReadOnlyStorage, root ocispec.
 			return nil
 		}
 
+		// record the edges before dispatching, so that an edge to a node that
+		// another edge reached first still counts.
+		edges.add(subjectOf(ctx, proxy, desc), successors...)
+
 		// process successors and wait for them to complete
 		region.End()
 		if err := syncutil.Go(ctx, limiter, fn, successors...); err != nil {
@@ -444,7 +611,84 @@ func verifyGraph(ctx context.Context, src content.ReadOnlyStorage, root ocispec.
 	}
 
 	if err := syncutil.Go(ctx, limiter, fn, root); err != nil {
-		return report.report(), newCopyError("VerifyGraph", CopyErrorOriginSource, root, err)
+		return report.report(false), newCopyError("VerifyGraph", CopyErrorOriginSource, root, err)
 	}
-	return report.report(), nil
+	return report.report(true), nil
+}
+
+// subjectOf returns the digest of the subject of the manifest identified by
+// desc, or an empty digest if it has none or also refers to it as its config,
+// a layer, a manifest or a blob. Only the manifest types whose subject
+// [content.Successors] follows are read. The subject only refines the report,
+// so if the manifest cannot be read, every edge counts as a normal one.
+func subjectOf(ctx context.Context, fetcher content.Fetcher, desc ocispec.Descriptor) digest.Digest {
+	switch desc.MediaType {
+	case ocispec.MediaTypeImageManifest, ocispec.MediaTypeImageIndex, spec.MediaTypeArtifactManifest:
+		var manifest struct {
+			Subject   *ocispec.Descriptor  `json:"subject"`
+			Config    *ocispec.Descriptor  `json:"config"`
+			Layers    []ocispec.Descriptor `json:"layers"`
+			Manifests []ocispec.Descriptor `json:"manifests"`
+			Blobs     []ocispec.Descriptor `json:"blobs"`
+		}
+		body, err := content.FetchAll(ctx, fetcher, desc)
+		if err != nil || json.Unmarshal(body, &manifest) != nil || manifest.Subject == nil {
+			return ""
+		}
+		// a subject that is also a normal reference of the manifest is reached
+		// normally, whether or not FindSuccessors returns the subject edge.
+		refs := append(append(manifest.Layers, manifest.Manifests...), manifest.Blobs...)
+		if manifest.Config != nil {
+			refs = append(refs, *manifest.Config)
+		}
+		for _, ref := range refs {
+			if ref.Digest == manifest.Subject.Digest {
+				return ""
+			}
+		}
+		return manifest.Subject.Digest
+	}
+	return ""
+}
+
+// manifestShape holds the fields that tell an image manifest from an index.
+// The fields are kept raw since only their presence matters.
+type manifestShape struct {
+	MediaType string          `json:"mediaType"`
+	Manifests json.RawMessage `json:"manifests"`
+	Config    json.RawMessage `json:"config"`
+	Layers    json.RawMessage `json:"layers"`
+	Blobs     json.RawMessage `json:"blobs"`
+}
+
+// validateManifestShape checks that the body of the manifest identified by
+// desc agrees with desc. The mediaType field of a manifest is optional, so
+// when it is absent the shape of the body decides: an index has manifests,
+// while an image manifest has a config, layers or blobs.
+func validateManifestShape(ctx context.Context, fetcher content.Fetcher, desc ocispec.Descriptor) error {
+	body, err := content.FetchAll(ctx, fetcher, desc)
+	if err != nil {
+		return err
+	}
+	var shape manifestShape
+	if err := json.Unmarshal(body, &shape); err != nil {
+		return fmt.Errorf("%w: %w", ErrManifestShape, err)
+	}
+	if shape.MediaType != "" && shape.MediaType != desc.MediaType {
+		return fmt.Errorf("%w: body media type is %s, but it is described as %s", ErrManifestShape, shape.MediaType, desc.MediaType)
+	}
+
+	hasIndexShape := shape.Manifests != nil
+	hasImageShape := shape.Config != nil || shape.Layers != nil || shape.Blobs != nil
+	switch desc.MediaType {
+	case ocispec.MediaTypeImageIndex, docker.MediaTypeManifestList:
+		if !hasIndexShape || hasImageShape {
+			return fmt.Errorf("%w: described as %s, but the body is not an index", ErrManifestShape, desc.MediaType)
+		}
+	default:
+		if hasIndexShape || (!hasImageShape && shape.MediaType == "") {
+			return fmt.Errorf("%w: described as %s, but the body is not a manifest", ErrManifestShape, desc.MediaType)
+		}
+	}
+	return nil
 }

@@ -269,6 +269,94 @@ func TestCopy_ExistedRoot(t *testing.T) {
 	}
 }
 
+func TestCopy_PreCopySkipNode_TagsRoot(t *testing.T) {
+	ctx := context.Background()
+	src := memory.New()
+	dst := memory.New()
+
+	configBlob := []byte("{}")
+	configDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageConfig,
+		Digest:    digest.FromBytes(configBlob),
+		Size:      int64(len(configBlob)),
+	}
+	if err := src.Push(ctx, configDesc, bytes.NewReader(configBlob)); err != nil {
+		t.Fatal(err)
+	}
+	manifest := ocispec.Manifest{
+		MediaType: ocispec.MediaTypeImageManifest,
+		Config:    configDesc,
+		Layers:    []ocispec.Descriptor{},
+	}
+	manifestJSON, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageManifest,
+		Digest:    digest.FromBytes(manifestJSON),
+		Size:      int64(len(manifestJSON)),
+	}
+	if err := src.Push(ctx, root, bytes.NewReader(manifestJSON)); err != nil {
+		t.Fatal(err)
+	}
+	const srcRef, dstRef = "src", "dst"
+	if err := src.Tag(ctx, root, srcRef); err != nil {
+		t.Fatal(err)
+	}
+
+	store := memory.New()
+	for _, tt := range []struct {
+		name  string
+		store *memory.Store
+		dst   oras.Target
+	}{
+		{"tagger", dst, dst},
+		{"reference pusher", store, &referencePusherStore{store}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := oras.DefaultCopyOptions
+			opts.PreCopy = func(ctx context.Context, desc ocispec.Descriptor) error {
+				if desc.Digest != root.Digest {
+					return nil
+				}
+				if err := tt.store.Push(ctx, desc, bytes.NewReader(manifestJSON)); err != nil {
+					return err
+				}
+				return oras.SkipNode
+			}
+			opts.PostCopy = func(ctx context.Context, desc ocispec.Descriptor) error {
+				if desc.Digest == root.Digest {
+					t.Error("PostCopy() called for the skipped root")
+				}
+				return nil
+			}
+			if _, err := oras.Copy(ctx, src, srcRef, tt.dst, dstRef, opts); err != nil {
+				t.Fatalf("Copy() error = %v", err)
+			}
+			got, err := tt.dst.Resolve(ctx, dstRef)
+			if err != nil {
+				t.Fatalf("dst.Resolve(%q) error = %v", dstRef, err)
+			}
+			if !reflect.DeepEqual(got, root) {
+				t.Errorf("dst.Resolve(%q) = %v, want %v", dstRef, got, root)
+			}
+		})
+	}
+}
+
+// referencePusherStore is a memory store that implements registry.ReferencePusher.
+type referencePusherStore struct {
+	*memory.Store
+}
+
+func (s *referencePusherStore) PushReference(ctx context.Context, expected ocispec.Descriptor, r io.Reader, reference string) error {
+	if err := s.Push(ctx, expected, r); err != nil && !errors.Is(err, errdef.ErrAlreadyExists) {
+		return err
+	}
+	return s.Tag(ctx, expected, reference)
+}
+
 func TestCopyGraph_FullCopy(t *testing.T) {
 	src := cas.NewMemory()
 	dst := cas.NewMemory()

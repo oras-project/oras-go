@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/oras-project/oras-go/v3/errdef"
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/scheme"
 )
 
 // Resource represents a registry host, optionally narrowed to a namespace or
@@ -34,13 +35,17 @@ type Resource struct {
 	Path string
 }
 
-// ParseResource parses a registry resource. The resource may contain an
+// ParseResource parses a registry resource. The resource may contain one
 // optional oci://, http://, or https:// scheme, and may be narrowed to a
-// namespace or repository path. Tags and digests are not accepted.
+// namespace or repository path. A second scheme is rejected. Tags and
+// digests are not accepted.
 func ParseResource(resource string) (Resource, error) {
-	trimmed := strings.TrimPrefix(resource, "oci://")
-	trimmed = strings.TrimPrefix(trimmed, "http://")
-	trimmed = strings.TrimPrefix(trimmed, "https://")
+	resource, err := scheme.Trim(resource)
+	if err != nil {
+		return Resource{}, err
+	}
+
+	trimmed := resource
 	// A single trailing slash is tolerated; more than one is not a valid path.
 	trimmed = strings.TrimSuffix(trimmed, "/")
 	if strings.HasSuffix(trimmed, "/") {

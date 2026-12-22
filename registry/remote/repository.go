@@ -115,6 +115,8 @@ type Client interface {
 var (
 	_ registry.ReferenceParser = (*Repository)(nil)
 	_ registry.ReferenceParser = (*manifestStore)(nil)
+	_ registry.BlobFetchAt     = (*Repository)(nil)
+	_ registry.BlobFetchAt     = (*blobStore)(nil)
 )
 
 var _ content.UnsafePusher = (*Repository)(nil)
@@ -501,6 +503,23 @@ func (r *Repository) fetch(ctx context.Context, target ocispec.Descriptor) (io.R
 		return r.manifests().fetch(ctx, target)
 	}
 	return r.blobs().fetch(ctx, target)
+}
+
+// FetchAt fetches the blob identified by target starting at offset.
+// The target is always read from the blob store, including when offset is 0.
+// offset 0 behaves like fetching that blob from the start. offset equal to
+// target.Size returns an empty reader and sends no request. If mirrors are
+// configured, they are tried in order before the primary.
+// A partial read cannot be verified against target.Digest by itself; the
+// caller must hash any prefix already held together with the remainder.
+func (r *Repository) FetchAt(ctx context.Context, target ocispec.Descriptor, offset int64) (io.ReadCloser, error) {
+	if err := r.checkPolicy(ctx, ""); err != nil {
+		return nil, err
+	}
+	fetchAt := func(repo *Repository) (io.ReadCloser, error) {
+		return repo.blobs().fetchAt(ctx, target, offset)
+	}
+	return tryMirrors(r.mirrors, r, target.Digest.String(), fetchAt, fetchAt, acceptAll[io.ReadCloser])
 }
 
 // Push pushes the content, matching the expected descriptor.
@@ -1175,6 +1194,70 @@ func (s *blobStore) fetch(ctx context.Context, target ocispec.Descriptor) (rc io
 	}
 }
 
+// FetchAt fetches the blob identified by target starting at offset.
+// offset equal to target.Size returns an empty reader and sends no request.
+// See [Repository.FetchAt].
+func (s *blobStore) FetchAt(ctx context.Context, target ocispec.Descriptor, offset int64) (io.ReadCloser, error) {
+	if err := s.repo.checkPolicy(ctx, ""); err != nil {
+		return nil, err
+	}
+	return s.fetchAt(ctx, target, offset)
+}
+
+// fetchAt is FetchAt without the policy check.
+func (s *blobStore) fetchAt(ctx context.Context, target ocispec.Descriptor, offset int64) (rc io.ReadCloser, err error) {
+	if offset == 0 {
+		return s.fetch(ctx, target)
+	}
+	if offset < 0 || offset > target.Size {
+		return nil, fmt.Errorf("fetch blob %s: invalid offset %d for size %d", target.Digest, offset, target.Size)
+	}
+	if err := checkDigestAlgorithm(digestSourceDescriptor, target.Digest); err != nil {
+		return nil, err
+	}
+	if offset == target.Size {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+
+	repoRef := s.repo.reference()
+	ref := repoRef
+	ref.Digest = target.Digest.String()
+	ctx = auth.AppendRepositoryScope(ctx, ref, auth.ActionPull)
+	url := buildRepositoryBlobURL(s.repo.plainHTTP(), ref)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, target.Size-1))
+
+	resp, err := s.repo.do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			resp.Body.Close()
+		}
+	}()
+
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		if err := httputil.CheckPartialContentRange(resp.Header.Get("Content-Range"), offset, target.Size); err != nil {
+			return nil, fmt.Errorf("%s %q: %w", resp.Request.Method, resp.Request.URL, err)
+		}
+		if err := verifyPullDigestHeader(resp, target.Digest); err != nil {
+			return nil, err
+		}
+		return httputil.NewReadSeekCloserAt(s.repo.client(), req, resp.Body, target.Size, offset), nil
+	case http.StatusOK:
+		return nil, fmt.Errorf("%s %q: registry ignored Range request", resp.Request.Method, resp.Request.URL)
+	case http.StatusNotFound:
+		return nil, fmt.Errorf("%s: %w", target.Digest, errdef.ErrNotFound)
+	default:
+		return nil, errutil.ParseErrorResponse(resp)
+	}
+}
+
 // Mount mounts the given descriptor from fromRepo into s.
 func (s *blobStore) Mount(ctx context.Context, desc ocispec.Descriptor, fromRepo string, getContent func() (io.ReadCloser, error)) error {
 	if err := s.repo.checkPolicy(ctx, ""); err != nil {
@@ -1426,15 +1509,8 @@ func resolveUploadLocation(resp *http.Response, req *http.Request) (*url.URL, er
 // Reference: https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#pushing-a-blob-in-chunks
 func (s *blobStore) uploadHostAuthorization(ctx context.Context, location *url.URL) string {
 	// The status request may only be challenged for pull, so ask for the
-	// push the upload needs too. The hint is for the whole upload host, so it
-	// applies whatever repository the auth client reads from the path, which
-	// may also sit under a proxy's path prefix.
-	if _, path, ok := strings.Cut(location.Path, "/v2/"); ok {
-		if i := strings.LastIndex(path, "/blobs/uploads/"); i > 0 {
-			scope := auth.ScopeRepository(path[:i], auth.ActionPull, auth.ActionPush)
-			ctx = auth.AppendScopesForResource(ctx, properties.Resource{Registry: location.Host}, scope)
-		}
-	}
+	// push the upload needs too.
+	ctx = appendUploadHostScope(ctx, location)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, location.String(), nil)
 	if err != nil {
 		return ""

@@ -22,6 +22,7 @@ import (
 	"io/fs"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/opencontainers/go-digest"
@@ -29,6 +30,7 @@ import (
 	"github.com/oras-project/oras-go/v3/content"
 	"github.com/oras-project/oras-go/v3/errdef"
 	"github.com/oras-project/oras-go/v3/internal/container/set"
+	"github.com/oras-project/oras-go/v3/internal/descriptor"
 	"github.com/oras-project/oras-go/v3/internal/manifestutil"
 	"github.com/oras-project/oras-go/v3/internal/resolver"
 )
@@ -50,6 +52,7 @@ type referenceEdge struct {
 // that are absent (Missing), and, if every reference could be followed, the
 // verified blobs that are not reachable (Unreferenced). A reference that cannot
 // be followed is recorded as Unverifiable, with the reason.
+// It reports whether reachability from index.json was followed in full.
 //
 // The two come from different traversals on purpose. The graph that
 // gcReachable builds is neither "everything referenced" (it silently
@@ -59,30 +62,32 @@ type referenceEdge struct {
 // Unreferenced uses gcReachable, the rule [Store.GC] uses.
 //
 // present holds the path of every entry the sweep found in a digest directory,
-// and unlisted the algorithm directories that could not be listed, whose
-// content is unknown rather than absent.
-func verifyReachability(ctx context.Context, fsys fs.FS, index *ocispec.Index, present map[string]struct{}, unlisted map[string]error, acc *verifyAccumulator) error {
+// or in place of one, and unlisted the algorithm directories that could not be
+// listed, whose content is unknown rather than absent. hashed holds the entries
+// of present that the sweep hashed, so that they are in Verified or Failed.
+func verifyReachability(ctx context.Context, fsys fs.FS, index *ocispec.Index, present, hashed map[string]struct{}, unlisted map[string]error, acc *verifyAccumulator) (bool, error) {
 	storage := NewStorageFromFS(fsys)
 
-	incomplete, err := walkIndexReferences(ctx, storage, index, present, unlisted, acc)
+	incomplete, err := walkIndexReferences(ctx, storage, index, present, hashed, unlisted, acc)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if incomplete {
-		return nil
+		return false, nil
 	}
 
 	refMap, ok := resolveIndexReferences(ctx, index, present, unlisted, acc)
 	if !ok {
-		return nil
+		return false, nil
 	}
 
 	return reportUnreferenced(ctx, storage, refMap, acc)
 }
 
 // walkIndexReferences verifies the references reachable from index.json.
-// It reports whether any reference could not be followed completely.
-func walkIndexReferences(ctx context.Context, storage content.Fetcher, index *ocispec.Index, present map[string]struct{}, unlisted map[string]error, acc *verifyAccumulator) (bool, error) {
+// It reports whether any reference could not be followed completely, which
+// includes a referenced blob that is present but that the sweep did not hash.
+func walkIndexReferences(ctx context.Context, storage content.Fetcher, index *ocispec.Index, present, hashed map[string]struct{}, unlisted map[string]error, acc *verifyAccumulator) (bool, error) {
 	incomplete := reportUnlistedDirectories(unlisted, acc)
 
 	queue := make([]referenceEdge, 0, len(index.Manifests))
@@ -122,8 +127,17 @@ func walkIndexReferences(ctx context.Context, storage content.Fetcher, index *oc
 			continue // already reported by the sweep
 		}
 
-		if _, exists := present[p]; !exists {
+		if !mayExist(present, p) {
 			acc.addMissing(p, fmt.Errorf("referenced by %s: %w", edge.from, errdef.ErrNotFound))
+			continue
+		}
+
+		if _, ok := hashed[p]; !ok {
+			// The sweep already lists p, or what is in place of its algorithm
+			// directory, as Unverifiable (a directory, a symlink, an
+			// unsupported algorithm, ...). Its content is unchecked, so
+			// neither it nor what it references can be trusted.
+			incomplete = true
 			continue
 		}
 
@@ -162,7 +176,7 @@ func reportUnlistedDirectories(unlisted map[string]error, acc *verifyAccumulator
 }
 
 // verifiySuccessors returns a manifest's outgoing references, excluding its
-// subject when that subject is absent from the layout.
+// subject and its foreign layers when they are absent from the layout.
 func verifiySuccessors(ctx context.Context, storage content.Fetcher, desc ocispec.Descriptor, present map[string]struct{}) ([]ocispec.Descriptor, error) {
 	successors, err := content.Successors(ctx, storage, desc)
 	if err != nil {
@@ -178,12 +192,29 @@ func verifiySuccessors(ctx context.Context, storage content.Fetcher, desc ocispe
 		len(successors) > 0 &&
 		successors[0].Digest == subject.Digest {
 		p, _, _ := blobPathOf(subject.Digest)
-		if _, exists := present[p]; !exists {
+		if !mayExist(present, p) {
 			successors = successors[1:]
 		}
 	}
 
-	return successors, nil
+	// Copy does not store foreign layers. The same blob can also be listed as
+	// an ordinary layer, so drop the reference and not the digest.
+	return slices.DeleteFunc(successors, func(desc ocispec.Descriptor) bool {
+		if !descriptor.IsForeignLayer(desc) {
+			return false
+		}
+		p, _, ok := blobPathOf(desc.Digest)
+		return ok && !mayExist(present, p)
+	}), nil
+}
+
+// mayExist reports whether the sweep found the blob path p, or a symlink in place
+// of its algorithm directory. What that leads to is unknown, so p is not known
+// to be absent.
+func mayExist(present map[string]struct{}, p string) bool {
+	_, found := present[p]
+	_, unknown := present[path.Dir(p)]
+	return found || unknown
 }
 
 // resolveIndexReferences resolves index references using the same rules as GC.
@@ -216,20 +247,20 @@ func resolveIndexReferences(ctx context.Context, index *ocispec.Index, present m
 }
 
 // reportUnreferenced reports verified blobs that are not reachable from the
-// references retained by GC.
-func reportUnreferenced(ctx context.Context, storage content.Fetcher, refMap map[string]ocispec.Descriptor, acc *verifyAccumulator) error {
+// references retained by GC. It reports whether reachability completed in full.
+func reportUnreferenced(ctx context.Context, storage content.Fetcher, refMap map[string]ocispec.Descriptor, acc *verifyAccumulator) (bool, error) {
 	_, graph, err := gcReachable(ctx, storage, refMap)
 	if err != nil {
 		if errors.Is(err, context.Canceled) ||
 			errors.Is(err, context.DeadlineExceeded) {
-			return err
+			return false, err
 		}
 
 		acc.addUnverifiable(
 			ocispec.ImageIndexFile,
 			fmt.Errorf("compute reachability: %w", err),
 		)
-		return nil
+		return false, nil
 	}
 
 	reachable := graph.DigestSet()
@@ -243,7 +274,7 @@ func reportUnreferenced(ctx context.Context, storage content.Fetcher, refMap map
 		}
 	}
 
-	return nil
+	return true, nil
 }
 
 // blobPathOf returns the path in a layout of the blob that dgst names, and its

@@ -281,6 +281,9 @@ func (s *Store) Close() error {
 }
 
 // Fetch fetches the content identified by the descriptor.
+// It returns [content.ErrMismatchedDigest] if the size of the file on disk
+// differs from the size in the descriptor, for example because the file was
+// replaced after it was stored. A replacement of the same size is not detected.
 func (s *Store) Fetch(ctx context.Context, target ocispec.Descriptor) (io.ReadCloser, error) {
 	if s.isClosedSet() {
 		return nil, ErrStoreClosed
@@ -303,6 +306,17 @@ func (s *Store) Fetch(ctx context.Context, target ocispec.Descriptor) (io.ReadCl
 				return nil, fmt.Errorf("%s: %s: %w", target.Digest, target.MediaType, errdef.ErrNotFound)
 			}
 			return nil, err
+		}
+
+		// hashing the file on every fetch is too expensive, so only compare sizes
+		fi, err := fp.Stat()
+		if err != nil {
+			fp.Close()
+			return nil, err
+		}
+		if fi.Size() != target.Size {
+			fp.Close()
+			return nil, fmt.Errorf("%s: %s: %s has size %d, want %d: %w", target.Digest, target.MediaType, path, fi.Size(), target.Size, content.ErrMismatchedDigest)
 		}
 
 		return fp, nil
@@ -903,8 +917,10 @@ func (s *Store) resolveWritePath(name string) (string, error) {
 }
 
 // status returns the nameStatus for the given name.
+// It is keyed by the path the name is written to, so names that alias the
+// same file, such as "a.txt" and "./a.txt", share a status.
 func (s *Store) status(name string) *nameStatus {
-	v, _ := s.nameToStatus.LoadOrStore(name, &nameStatus{})
+	v, _ := s.nameToStatus.LoadOrStore(s.absPath(name), &nameStatus{})
 	status := v.(*nameStatus)
 	return status
 }

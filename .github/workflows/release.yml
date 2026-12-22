@@ -68,8 +68,8 @@ jobs:
 
           number=$(jq -r .number <<<"$pr")
           title=$(jq -r .title <<<"$pr")
-          if [[ ! "$title" =~ ^release:[[:space:]]+(v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.[0-9]+)?)[[:space:]]*$ ]]; then
-            echo "Error: PR #${number} is labelled 'release' but its title is not 'release: vX.Y.Z'"
+          if [[ ! "$title" =~ ^release:[[:space:]]+ORAS[[:space:]]+Go[[:space:]]+(v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.[0-9]+)?)[[:space:]]*$ ]]; then
+            echo "Error: PR #${number} is labelled 'release' but its title is not 'release: ORAS Go vX.Y.Z'"
             echo "Title was: $title"
             exit 1
           fi
@@ -87,7 +87,7 @@ jobs:
     steps:
       - name: Mint release App token
         id: app
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_KEY }}

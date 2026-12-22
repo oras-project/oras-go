@@ -16,12 +16,17 @@ limitations under the License.
 package oras_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3"
 	"github.com/oras-project/oras-go/v3/content"
@@ -123,6 +128,9 @@ func TestExtendedVerify_ResumeAfterCorruption(t *testing.T) {
 		t.Fatal("report.OK() = true, want false")
 	}
 	checkDescriptors(t, "report.Failed", failedDescriptors(report.Failed), g.descs, []int{8})
+	if len(report.Failed) == 1 && report.Failed[0].Class != oras.FailureCorrupt {
+		t.Errorf("report.Failed[0].Class = %v, want %v", report.Failed[0].Class, oras.FailureCorrupt)
+	}
 	// on error resume next: everything else is still verified
 	checkDescriptors(t, "report.Verified", report.Verified, g.descs, []int{0, 1, 2, 3, 4, 5, 6, 7, 9})
 }
@@ -201,6 +209,33 @@ func TestExtendedVerify_CopyError(t *testing.T) {
 		if report != nil {
 			t.Errorf("ExtendedVerify() report = %v, want nil", report)
 		}
+	})
+
+	t.Run("max nodes exceeded", func(t *testing.T) {
+		g := newReferrerGraph(t)
+		src := g.push()
+		ref := "foobar"
+		if err := src.Tag(ctx, g.descs[3], ref); err != nil {
+			t.Fatal("fail to tag root node", err)
+		}
+
+		opts := oras.ExtendedVerifyOptions{
+			ExtendedVerifyGraphOptions: oras.ExtendedVerifyGraphOptions{MaxNodes: 1},
+		}
+		gotDesc, report, err := oras.ExtendedVerify(ctx, src, ref, opts)
+		if report == nil {
+			t.Fatalf("ExtendedVerify() report = nil, want the partial report; error = %v", err)
+		}
+		// the error is raised by the ExtendedVerifyGraph call inside
+		checkMaxNodesExceeded(t, "ExtendedVerifyGraph", report.VerifyGraphReport, err)
+		if !reflect.DeepEqual(gotDesc, g.descs[3]) {
+			t.Errorf("ExtendedVerify() = %v, want %v", gotDesc, g.descs[3])
+		}
+		if !reflect.DeepEqual(report.Node, g.descs[3]) {
+			t.Errorf("report.Node = %v, want %v", report.Node, g.descs[3])
+		}
+		// the referrers descs[5] and descs[9] are not discovered
+		checkDescriptors(t, "report.Verified", report.Verified, g.descs, makeRange(0, 3))
 	})
 
 	t.Run("walk aborted by PostVerify", func(t *testing.T) {
@@ -310,6 +345,247 @@ func TestExtendedVerifyGraph_WithDepthOption(t *testing.T) {
 				t.Fatalf("report.OK() = false, want true; Failed = %v", report.Failed)
 			}
 			checkDescriptors(t, "report.Verified", report.Verified, g.descs, tt.wantVerified)
+		})
+	}
+}
+
+// checkMaxNodesExceeded checks that err is a CopyError of op wrapping
+// ErrMaxNodesExceeded, returned along with the partial report.
+func checkMaxNodesExceeded(t *testing.T, op string, report *oras.VerifyGraphReport, err error) {
+	t.Helper()
+	if !errors.Is(err, oras.ErrMaxNodesExceeded) {
+		t.Fatalf("%s() error = %v, wantErr %v", op, err, oras.ErrMaxNodesExceeded)
+	}
+	var copyErr *oras.CopyError
+	if !errors.As(err, &copyErr) {
+		t.Fatalf("%s() error is not a CopyError: %v", op, err)
+	}
+	if copyErr.Op != op {
+		t.Errorf("CopyError op = %v, want %v", copyErr.Op, op)
+	}
+	if want := oras.CopyErrorOriginSource; copyErr.Origin != want {
+		t.Errorf("CopyError origin = %v, want %v", copyErr.Origin, want)
+	}
+	if report == nil {
+		t.Fatalf("%s() report = nil, want the partial report", op)
+	}
+}
+
+// countingFindPredecessors returns a FindPredecessors that counts its calls
+// in calls.
+func countingFindPredecessors(calls *int64) func(context.Context, content.ReadOnlyGraphStorage, ocispec.Descriptor) ([]ocispec.Descriptor, error) {
+	return func(ctx context.Context, src content.ReadOnlyGraphStorage, desc ocispec.Descriptor) ([]ocispec.Descriptor, error) {
+		atomic.AddInt64(calls, 1)
+		return src.Predecessors(ctx, desc)
+	}
+}
+
+func TestExtendedVerifyGraph_WithMaxNodesOption(t *testing.T) {
+	ctx := context.Background()
+	// subject has 5 referrers, so 6 nodes are discovered without a limit.
+	g := newMultiStartGraph(t)
+	subject := g.manifest("subject", nil)
+	referrers := make([]ocispec.Descriptor, 5)
+	for i := range referrers {
+		referrers[i] = g.manifest(fmt.Sprintf("referrer-%d", i), &subject)
+	}
+
+	tests := []struct {
+		name     string
+		maxNodes int
+		wantErr  bool
+		// the store lists the referrers in no fixed order, so only the
+		// number of verified referrers is checked
+		wantReferrers int
+		wantCalls     int64
+	}{
+		{name: "default 0 is unlimited", maxNodes: 0, wantReferrers: 5, wantCalls: 6},
+		{name: "negative is unlimited", maxNodes: -1, wantReferrers: 5, wantCalls: 6},
+		{name: "above the limit", maxNodes: 7, wantReferrers: 5, wantCalls: 6},
+		{name: "exactly at the limit", maxNodes: 6, wantReferrers: 5, wantCalls: 6},
+		{name: "one over the limit", maxNodes: 5, wantErr: true, wantReferrers: 4, wantCalls: 1},
+		{name: "start node only", maxNodes: 1, wantErr: true, wantReferrers: 0, wantCalls: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls int64
+			opts := oras.ExtendedVerifyGraphOptions{
+				MaxNodes:         tt.maxNodes,
+				FindPredecessors: countingFindPredecessors(&calls),
+			}
+			report, err := oras.ExtendedVerifyGraph(ctx, g.store, subject, opts)
+			if tt.wantErr {
+				checkMaxNodesExceeded(t, "ExtendedVerifyGraph", report, err)
+			} else if err != nil {
+				t.Fatalf("ExtendedVerifyGraph() error = %v, wantErr %v", err, false)
+			}
+			checkVerifiedNodes(t, report, []ocispec.Descriptor{subject}, nil)
+			verified := make(map[digest.Digest]bool, len(report.Verified))
+			for _, desc := range report.Verified {
+				verified[desc.Digest] = true
+			}
+			var gotReferrers int
+			for _, r := range referrers {
+				if verified[r.Digest] {
+					gotReferrers++
+				}
+			}
+			if gotReferrers != tt.wantReferrers {
+				t.Errorf("verified %d referrers, want %d", gotReferrers, tt.wantReferrers)
+			}
+			// discovery stops once the limit is reached
+			if got := atomic.LoadInt64(&calls); got != tt.wantCalls {
+				t.Errorf("count(FindPredecessors()) = %v, want %v", got, tt.wantCalls)
+			}
+		})
+	}
+
+	t.Run("walk error takes precedence", func(t *testing.T) {
+		wantErr := errors.New("PostVerify error")
+		opts := oras.ExtendedVerifyGraphOptions{
+			VerifyGraphOptions: oras.VerifyGraphOptions{
+				PostVerify: func(context.Context, ocispec.Descriptor, error) error {
+					return wantErr
+				},
+			},
+			MaxNodes: 1,
+		}
+		report, err := oras.ExtendedVerifyGraph(ctx, g.store, subject, opts)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("ExtendedVerifyGraph() error = %v, wantErr %v", err, wantErr)
+		}
+		if errors.Is(err, oras.ErrMaxNodesExceeded) {
+			t.Errorf("ExtendedVerifyGraph() error = %v, want it not to wrap %v", err, oras.ErrMaxNodesExceeded)
+		}
+		if report == nil {
+			t.Error("ExtendedVerifyGraph() report = nil, want the partial report")
+		}
+	})
+}
+
+func TestExtendedVerifyGraph_WithMaxNodesAndDepthOptions(t *testing.T) {
+	ctx := context.Background()
+	g := newMultiStartGraph(t)
+	// c[i+1] is a referrer of c[i]
+	c := g.chain("c", 6)
+
+	tests := []struct {
+		name     string
+		depth    int
+		maxNodes int
+		wantErr  bool
+		// c[:wantVerified] are verified, the rest are not
+		wantVerified int
+	}{
+		{name: "depth reached at the node limit", depth: 2, maxNodes: 3, wantVerified: 3},
+		{name: "depth reached below the node limit", depth: 3, maxNodes: 10, wantVerified: 4},
+		{name: "node limit reached first", depth: 3, maxNodes: 2, wantErr: true, wantVerified: 2},
+		{name: "node limit without depth", depth: 0, maxNodes: 4, wantErr: true, wantVerified: 4},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := oras.ExtendedVerifyGraphOptions{Depth: tt.depth, MaxNodes: tt.maxNodes}
+			report, err := oras.ExtendedVerifyGraph(ctx, g.store, c[0], opts)
+			if tt.wantErr {
+				checkMaxNodesExceeded(t, "ExtendedVerifyGraph", report, err)
+			} else if err != nil {
+				t.Fatalf("ExtendedVerifyGraph() error = %v, wantErr %v", err, false)
+			}
+			checkVerifiedNodes(t, report, c[:tt.wantVerified], c[tt.wantVerified:])
+		})
+	}
+}
+
+func TestExtendedVerifyGraphNodes_WithMaxNodesOption(t *testing.T) {
+	ctx := context.Background()
+	g := newMultiStartGraph(t)
+	a := g.manifest("a", nil)
+	referrerOfA := g.manifest("referrer-of-a", &a)
+	b := g.manifest("b", nil)
+	referrerOfB := g.manifest("referrer-of-b", &b)
+	c := g.manifest("c", nil)
+	d := g.manifest("d", nil)
+	e := g.manifest("e", nil)
+	f := g.manifest("f", nil)
+	shared := g.index("shared", e, f)
+
+	tests := []struct {
+		name      string
+		nodes     []ocispec.Descriptor
+		maxNodes  int
+		wantErr   bool
+		want      []ocispec.Descriptor
+		unwanted  []ocispec.Descriptor
+		wantCalls int64
+	}{
+		{
+			name:      "within the limit",
+			nodes:     []ocispec.Descriptor{a, b},
+			maxNodes:  4,
+			want:      []ocispec.Descriptor{a, referrerOfA, b, referrerOfB},
+			wantCalls: 4,
+		},
+		{
+			name:      "duplicate start nodes are counted once",
+			nodes:     []ocispec.Descriptor{a, a, b},
+			maxNodes:  4,
+			want:      []ocispec.Descriptor{a, referrerOfA, b, referrerOfB},
+			wantCalls: 4,
+		},
+		{
+			// shared is found from e first, then skipped as visited from f
+			name:      "shared predecessor is counted once",
+			nodes:     []ocispec.Descriptor{e, f},
+			maxNodes:  3,
+			want:      []ocispec.Descriptor{e, f, shared},
+			wantCalls: 3,
+		},
+		{
+			// the predecessors are merged in the order of the start nodes,
+			// so the referrer of a is found first
+			name:      "limit reached between start nodes",
+			nodes:     []ocispec.Descriptor{a, b},
+			maxNodes:  3,
+			wantErr:   true,
+			want:      []ocispec.Descriptor{a, referrerOfA, b},
+			unwanted:  []ocispec.Descriptor{referrerOfB},
+			wantCalls: 2,
+		},
+		{
+			name:      "start nodes alone over the limit",
+			nodes:     []ocispec.Descriptor{a, b, c},
+			maxNodes:  2,
+			wantErr:   true,
+			want:      []ocispec.Descriptor{a, b, c},
+			unwanted:  []ocispec.Descriptor{referrerOfA, referrerOfB},
+			wantCalls: 0,
+		},
+		{
+			name:      "start nodes without predecessors over the limit",
+			nodes:     []ocispec.Descriptor{c, d},
+			maxNodes:  1,
+			wantErr:   true,
+			want:      []ocispec.Descriptor{c, d},
+			wantCalls: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls int64
+			opts := oras.ExtendedVerifyGraphOptions{
+				MaxNodes:         tt.maxNodes,
+				FindPredecessors: countingFindPredecessors(&calls),
+			}
+			report, err := oras.ExtendedVerifyGraphNodes(ctx, g.store, tt.nodes, opts)
+			if tt.wantErr {
+				checkMaxNodesExceeded(t, "ExtendedVerifyGraphNodes", report, err)
+			} else if err != nil {
+				t.Fatalf("ExtendedVerifyGraphNodes() error = %v, wantErr %v", err, false)
+			}
+			checkVerifiedNodes(t, report, tt.want, tt.unwanted)
+			if got := atomic.LoadInt64(&calls); got != tt.wantCalls {
+				t.Errorf("count(FindPredecessors()) = %v, want %v", got, tt.wantCalls)
+			}
 		})
 	}
 }
@@ -437,6 +713,125 @@ func TestExtendedVerifyGraph_ResumeAfterCorruption(t *testing.T) {
 		// descs[4] is undiscoverable, while descs[3] and its successors are
 		// still verified through the other root descs[9]
 		checkDescriptors(t, "report.Verified", report.Verified, g.descs, []int{0, 1, 2, 3, 6, 7, 8, 9})
+	})
+}
+
+func TestExtendedVerifyGraph_ViaSubjectOnly(t *testing.T) {
+	ctx := context.Background()
+	missing := content.NewDescriptorFromBytes(ocispec.MediaTypeImageLayer, []byte("missing"))
+	newGraph := func(t *testing.T, layerOwner bool) *extendedVerifyGraph {
+		g := &extendedVerifyGraph{t: t}
+		g.appendBlob(ocispec.MediaTypeImageConfig, []byte("config")) // Blob 0
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("foo"))     // Blob 1
+		g.generateManifest(&missing, g.descs[0], g.descs[1])         // Blob 2 (root)
+		if layerOwner {
+			g.generateManifest(nil, g.descs[0], g.descs[1], missing) // Blob 3 (root)
+		}
+		return g
+	}
+
+	tests := []struct {
+		name        string
+		layerOwner  bool
+		fromMissing bool
+		// blocked is the index of a root that is not verified before the
+		// missing node is, or 0 for none.
+		blocked int
+		want    bool
+	}{
+		{name: "missing subject of a root", want: true},
+		{name: "missing subject that is a layer of another root, subject edge first", layerOwner: true, blocked: 3},
+		{name: "missing subject that is a layer of another root, layer edge first", layerOwner: true, blocked: 2},
+		{name: "missing subject that is the start node", fromMissing: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := newGraph(t, tt.layerOwner)
+			src := g.push()
+			node := g.descs[1]
+			if tt.fromMissing {
+				node = missing
+			}
+			var opts oras.ExtendedVerifyGraphOptions
+			if tt.blocked != 0 {
+				opts.VerifyGraphOptions = verifyAfter(g.descs[tt.blocked], missing)
+			}
+			report, err := oras.ExtendedVerifyGraph(ctx, src, node, opts)
+			if err != nil {
+				t.Fatalf("ExtendedVerifyGraph() error = %v", err)
+			}
+			if report.OK() {
+				t.Error("report.OK() = true, want false")
+			}
+			checkDescriptors(t, "report.Verified", report.Verified, g.descs, makeRange(0, len(g.descs)-1))
+			if got, want := len(report.Failed), 1; got != want {
+				t.Fatalf("len(report.Failed) = %v, want %v; Failed = %v", got, want, report.Failed)
+			}
+			failed := report.Failed[0]
+			if got, want := failed.Descriptor.Digest, missing.Digest; got != want {
+				t.Errorf("report.Failed[0].Descriptor.Digest = %v, want %v", got, want)
+			}
+			if got, want := failed.Class, oras.FailureMissing; got != want {
+				t.Errorf("report.Failed[0].Class = %v, want %v", got, want)
+			}
+			if got := failed.ViaSubjectOnly; got != tt.want {
+				t.Errorf("report.Failed[0].ViaSubjectOnly = %v, want %v", got, tt.want)
+			}
+		})
+	}
+
+	t.Run("root that another root refers to as its subject", func(t *testing.T) {
+		g := &extendedVerifyGraph{t: t}
+		g.appendBlob(ocispec.MediaTypeImageConfig, []byte("config")) // Blob 0
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("foo"))     // Blob 1
+		g.generateManifest(nil, g.descs[0], g.descs[1])              // Blob 2 (root)
+		g.generateManifest(&g.descs[2], g.descs[0], g.descs[1])      // Blob 3 (root)
+		src := &graphTarget{ReadOnlyGraphTarget: g.push(), digest: g.descs[2].Digest}
+		// at depth 1 both predecessors of Blob 1 are roots, although Blob 3
+		// also reaches Blob 2 through its subject
+		opts := oras.ExtendedVerifyGraphOptions{Depth: 1}
+		report, err := oras.ExtendedVerifyGraph(ctx, src, g.descs[1], opts)
+		if err != nil {
+			t.Fatalf("ExtendedVerifyGraph() error = %v", err)
+		}
+		checkDescriptors(t, "report.Failed", failedDescriptors(report.Failed), g.descs, []int{2})
+		if len(report.Failed) == 1 && report.Failed[0].ViaSubjectOnly {
+			t.Error("report.Failed[0].ViaSubjectOnly = true, want false")
+		}
+	})
+
+	t.Run("partial report", func(t *testing.T) {
+		g := newGraph(t, false)
+		errAbort := errors.New("abort")
+		opts := oras.ExtendedVerifyGraphOptions{
+			VerifyGraphOptions: oras.VerifyGraphOptions{
+				PostVerify: func(_ context.Context, desc ocispec.Descriptor, _ error) error {
+					if desc.Digest == missing.Digest {
+						return errAbort
+					}
+					return nil
+				},
+			},
+		}
+		report, err := oras.ExtendedVerifyGraph(ctx, g.push(), g.descs[1], opts)
+		if !errors.Is(err, errAbort) {
+			t.Fatalf("ExtendedVerifyGraph() error = %v, want %v", err, errAbort)
+		}
+		if len(report.Failed) != 1 || report.Failed[0].ViaSubjectOnly {
+			t.Errorf("report.Failed = %v, want only the missing subject, with ViaSubjectOnly unset", report.Failed)
+		}
+	})
+
+	t.Run("partial report after MaxNodes", func(t *testing.T) {
+		g := newGraph(t, false)
+		g.generateManifest(&g.descs[2], g.descs[0]) // Blob 3, a referrer of Blob 2
+		// discovery stops before Blob 3, so Blob 2 is verified as a root
+		opts := oras.ExtendedVerifyGraphOptions{MaxNodes: 2}
+		report, err := oras.ExtendedVerifyGraph(ctx, g.push(), g.descs[1], opts)
+		checkMaxNodesExceeded(t, "ExtendedVerifyGraph", report, err)
+		if len(report.Failed) != 1 || report.Failed[0].ViaSubjectOnly {
+			t.Errorf("report.Failed = %v, want only the missing subject, with ViaSubjectOnly unset", report.Failed)
+		}
 	})
 }
 
@@ -709,4 +1104,468 @@ func TestExtendedVerifyGraph_CopyError(t *testing.T) {
 			t.Errorf("CopyError op = %v, want %v", copyErr.Op, want)
 		}
 	})
+}
+
+type phantomPredecessorsTarget struct {
+	oras.ReadOnlyGraphTarget
+	extra map[string][]ocispec.Descriptor
+}
+
+func (t *phantomPredecessorsTarget) Predecessors(ctx context.Context, node ocispec.Descriptor) ([]ocispec.Descriptor, error) {
+	preds, err := t.ReadOnlyGraphTarget.Predecessors(ctx, node)
+	if err != nil {
+		return nil, err
+	}
+	return append(preds, t.extra[node.Digest.String()]...), nil
+}
+
+type hookFetchTarget struct {
+	oras.ReadOnlyGraphTarget
+	onFetch func(ctx context.Context, target ocispec.Descriptor) error
+}
+
+func (t *hookFetchTarget) Fetch(ctx context.Context, target ocispec.Descriptor) (io.ReadCloser, error) {
+	if t.onFetch != nil {
+		if err := t.onFetch(ctx, target); err != nil {
+			return nil, err
+		}
+	}
+	return t.ReadOnlyGraphTarget.Fetch(ctx, target)
+}
+
+func TestExtendedVerifyGraph_DropsUnrelatedPredecessors(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("drops referrers whose subject does not match or is absent", func(t *testing.T) {
+		g := &extendedVerifyGraph{t: t}
+		g.appendBlob(ocispec.MediaTypeImageConfig, []byte("config"))        // 0
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("layer"))          // 1
+		g.generateManifest(nil, g.descs[0], g.descs[1])                     // 2: target manifest
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("other"))          // 3: unrelated subject target
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("phantom-broken")) // 4: missing/broken leaf on phantom
+		g.generateArtifactManifest(g.descs[3], g.descs[4])                  // 5: phantom referrer (wrong subject)
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("no-subj-leaf"))   // 6
+		g.generateManifest(nil, g.descs[0], g.descs[6])                     // 7: phantom manifest (no subject, doesn't ref 2)
+
+		src := g.push()
+		// Corrupt/remove the broken phantom leaf blob so verifying it would fail if followed.
+		target := &phantomPredecessorsTarget{
+			ReadOnlyGraphTarget: &graphTarget{ReadOnlyGraphTarget: src, digest: g.descs[4].Digest},
+			extra: map[string][]ocispec.Descriptor{
+				g.descs[2].Digest.String(): {g.descs[5], g.descs[7]},
+			},
+		}
+
+		report, err := oras.ExtendedVerifyGraph(ctx, target, g.descs[2], oras.DefaultExtendedVerifyGraphOptions)
+		if err != nil {
+			t.Fatalf("ExtendedVerifyGraph() error = %v, want nil", err)
+		}
+		if !report.OK() {
+			t.Fatalf("report.OK() = false, want true; Failed = %v", report.Failed)
+		}
+		checkDescriptors(t, "report.Verified", report.Verified, g.descs, []int{0, 1, 2})
+	})
+
+	t.Run("drops index child listed as referrer of the index", func(t *testing.T) {
+		g := &extendedVerifyGraph{t: t}
+		g.appendBlob(ocispec.MediaTypeImageConfig, []byte("config")) // 0
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("layer"))   // 1
+		g.generateManifest(nil, g.descs[0], g.descs[1])              // 2: child manifest
+		g.generateIndex(g.descs[2])                                  // 3: index
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("sig"))     // 4
+		g.generateArtifactManifest(g.descs[3], g.descs[4])           // 5: real referrer of index
+
+		src := g.push()
+		// Lying registry reports child descs[2] as a referrer/predecessor of index descs[3].
+		target := &phantomPredecessorsTarget{
+			ReadOnlyGraphTarget: src,
+			extra: map[string][]ocispec.Descriptor{
+				g.descs[3].Digest.String(): {g.descs[2]},
+			},
+		}
+
+		var predecessorCalls atomic.Int64
+		opts := oras.ExtendedVerifyGraphOptions{
+			FindPredecessors: func(ctx context.Context, src content.ReadOnlyGraphStorage, desc ocispec.Descriptor) ([]ocispec.Descriptor, error) {
+				if desc.Digest == g.descs[2].Digest {
+					predecessorCalls.Add(1)
+				}
+				return src.Predecessors(ctx, desc)
+			},
+		}
+		report, err := oras.ExtendedVerifyGraph(ctx, target, g.descs[3], opts)
+		if err != nil {
+			t.Fatalf("ExtendedVerifyGraph() error = %v, want nil", err)
+		}
+		if !report.OK() {
+			t.Fatalf("report.OK() = false, want true; Failed = %v", report.Failed)
+		}
+		if predecessorCalls.Load() != 0 {
+			t.Errorf("FindPredecessors called on dropped phantom child %d times, want 0", predecessorCalls.Load())
+		}
+		checkDescriptors(t, "report.Verified", report.Verified, g.descs, []int{0, 1, 2, 3, 4, 5})
+	})
+
+	t.Run("keeps local store parent index referencing target via manifests", func(t *testing.T) {
+		g := &extendedVerifyGraph{t: t}
+		g.appendBlob(ocispec.MediaTypeImageConfig, []byte("config")) // 0
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("layer"))   // 1
+		g.generateManifest(nil, g.descs[0], g.descs[1])              // 2: child manifest
+		g.generateIndex(g.descs[2])                                  // 3: parent index (no subject)
+		src := g.push()
+
+		var rejectedCount atomic.Int64
+		opts := oras.ExtendedVerifyGraphOptions{
+			OnPredecessorRejected: func(context.Context, ocispec.Descriptor, ocispec.Descriptor, error) error {
+				rejectedCount.Add(1)
+				return nil
+			},
+		}
+		report, err := oras.ExtendedVerifyGraph(ctx, src, g.descs[2], opts)
+		if err != nil {
+			t.Fatalf("ExtendedVerifyGraph() error = %v, want nil", err)
+		}
+		if !report.OK() {
+			t.Fatalf("report.OK() = false, want true; Failed = %v", report.Failed)
+		}
+		if rejectedCount.Load() != 0 {
+			t.Errorf("OnPredecessorRejected called %d times, want 0", rejectedCount.Load())
+		}
+		checkDescriptors(t, "report.Verified", report.Verified, g.descs, []int{0, 1, 2, 3})
+	})
+
+	t.Run("calls OnPredecessorRejected for each dropped predecessor", func(t *testing.T) {
+		g := &extendedVerifyGraph{t: t}
+		g.appendBlob(ocispec.MediaTypeImageConfig, []byte("config")) // 0
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("layer"))   // 1
+		g.generateManifest(nil, g.descs[0], g.descs[1])              // 2: target
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("other"))   // 3
+		g.generateArtifactManifest(g.descs[3], g.descs[1])           // 4: phantom referrer
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("no-subj")) // 5
+		g.generateManifest(nil, g.descs[0], g.descs[5])              // 6: phantom manifest
+		src := g.push()
+
+		target := &phantomPredecessorsTarget{
+			ReadOnlyGraphTarget: src,
+			extra: map[string][]ocispec.Descriptor{
+				g.descs[2].Digest.String(): {g.descs[4], g.descs[6]},
+			},
+		}
+		var rejectedCount atomic.Int64
+		opts := oras.ExtendedVerifyGraphOptions{
+			OnPredecessorRejected: func(_ context.Context, node, pred ocispec.Descriptor, reason error) error {
+				rejectedCount.Add(1)
+				if node.Digest != g.descs[2].Digest {
+					t.Errorf("OnPredecessorRejected node = %s, want %s", node.Digest, g.descs[2].Digest)
+				}
+				if pred.Digest != g.descs[4].Digest && pred.Digest != g.descs[6].Digest {
+					t.Errorf("OnPredecessorRejected unexpected predecessor = %s", pred.Digest)
+				}
+				if reason == nil {
+					t.Error("OnPredecessorRejected reason = nil, want non-nil")
+				}
+				return nil
+			},
+		}
+		report, err := oras.ExtendedVerifyGraph(ctx, target, g.descs[2], opts)
+		if err != nil {
+			t.Fatalf("ExtendedVerifyGraph() error = %v, want nil", err)
+		}
+		if !report.OK() {
+			t.Fatalf("report.OK() = false, want true; Failed = %v", report.Failed)
+		}
+		if got := rejectedCount.Load(); got != 2 {
+			t.Errorf("OnPredecessorRejected called %d times, want 2", got)
+		}
+		checkDescriptors(t, "report.Verified", report.Verified, g.descs, []int{0, 1, 2})
+	})
+
+	t.Run("keeps unfetchable predecessor and reports it in Failed", func(t *testing.T) {
+		g := &extendedVerifyGraph{t: t}
+		g.appendBlob(ocispec.MediaTypeImageConfig, []byte("config")) // 0
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("layer"))   // 1
+		g.generateManifest(nil, g.descs[0], g.descs[1])              // 2: target
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("sig"))     // 3
+		g.generateArtifactManifest(g.descs[2], g.descs[3])           // 4: missing manifest
+
+		// Push everything except descs[4].
+		src := memory.New()
+		for i := 0; i < 4; i++ {
+			if err := src.Push(ctx, g.descs[i], bytes.NewReader(g.blobs[i])); err != nil {
+				t.Fatalf("failed to push %d: %v", i, err)
+			}
+		}
+		target := &phantomPredecessorsTarget{
+			ReadOnlyGraphTarget: src,
+			extra: map[string][]ocispec.Descriptor{
+				g.descs[2].Digest.String(): {g.descs[4]},
+			},
+		}
+
+		var rejectedCount atomic.Int64
+		opts := oras.ExtendedVerifyGraphOptions{
+			OnPredecessorRejected: func(context.Context, ocispec.Descriptor, ocispec.Descriptor, error) error {
+				rejectedCount.Add(1)
+				return nil
+			},
+		}
+		report, err := oras.ExtendedVerifyGraph(ctx, target, g.descs[2], opts)
+		if err != nil {
+			t.Fatalf("ExtendedVerifyGraph() error = %v, want nil", err)
+		}
+		if report.OK() {
+			t.Fatal("report.OK() = true, want false")
+		}
+		if rejectedCount.Load() != 0 {
+			t.Errorf("OnPredecessorRejected called %d times for unfetchable predecessor, want 0", rejectedCount.Load())
+		}
+		checkDescriptors(t, "report.Failed", failedDescriptors(report.Failed), g.descs, []int{4})
+	})
+
+	t.Run("OnPredecessorRejected error aborts ExtendedVerifyGraph and ExtendedVerify", func(t *testing.T) {
+		g := &extendedVerifyGraph{t: t}
+		g.appendBlob(ocispec.MediaTypeImageConfig, []byte("config")) // 0
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("layer"))   // 1
+		g.generateManifest(nil, g.descs[0], g.descs[1])              // 2: target
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("other"))   // 3
+		g.generateArtifactManifest(g.descs[3], g.descs[1])           // 4: phantom referrer
+		src := g.push()
+		if err := src.Tag(ctx, g.descs[2], "v1"); err != nil {
+			t.Fatal(err)
+		}
+		target := &phantomPredecessorsTarget{
+			ReadOnlyGraphTarget: src,
+			extra: map[string][]ocispec.Descriptor{
+				g.descs[2].Digest.String(): {g.descs[4]},
+			},
+		}
+
+		wantErr := errors.New("rejected predecessor")
+		opts := oras.ExtendedVerifyGraphOptions{
+			OnPredecessorRejected: func(context.Context, ocispec.Descriptor, ocispec.Descriptor, error) error {
+				return wantErr
+			},
+		}
+		report, err := oras.ExtendedVerifyGraph(ctx, target, g.descs[2], opts)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("ExtendedVerifyGraph() error = %v, want %v", err, wantErr)
+		}
+		if report == nil {
+			t.Fatal("ExtendedVerifyGraph() report = nil, want non-nil")
+		}
+
+		gotDesc, verifyReport, err := oras.ExtendedVerify(ctx, target, "v1", oras.ExtendedVerifyOptions{ExtendedVerifyGraphOptions: opts})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("ExtendedVerify() error = %v, want %v", err, wantErr)
+		}
+		if gotDesc.Digest != g.descs[2].Digest {
+			t.Errorf("ExtendedVerify() desc = %v, want %v", gotDesc, g.descs[2])
+		}
+		if verifyReport == nil {
+			t.Fatal("ExtendedVerify() report = nil, want non-nil")
+		}
+	})
+
+	t.Run("accepts valid referrer when FindSuccessors prunes subject", func(t *testing.T) {
+		g := &extendedVerifyGraph{t: t}
+		g.appendBlob(ocispec.MediaTypeImageConfig, []byte("config")) // 0
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("layer"))   // 1
+		g.generateManifest(nil, g.descs[0], g.descs[1])              // 2: target
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("sig"))     // 3
+		g.generateArtifactManifest(g.descs[2], g.descs[3])           // 4: valid referrer
+		src := g.push()
+
+		var rejectedCount atomic.Int64
+		var findSuccessorsCalls atomic.Int64
+		opts := oras.ExtendedVerifyGraphOptions{
+			VerifyGraphOptions: oras.VerifyGraphOptions{
+				FindSuccessors: func(ctx context.Context, fetcher content.Fetcher, desc ocispec.Descriptor) ([]ocispec.Descriptor, error) {
+					findSuccessorsCalls.Add(1)
+					successors, err := content.Successors(ctx, fetcher, desc)
+					if err != nil {
+						return nil, err
+					}
+					var filtered []ocispec.Descriptor
+					for _, s := range successors {
+						if s.Digest != g.descs[2].Digest {
+							filtered = append(filtered, s)
+						}
+					}
+					return filtered, nil
+				},
+			},
+			OnPredecessorRejected: func(context.Context, ocispec.Descriptor, ocispec.Descriptor, error) error {
+				rejectedCount.Add(1)
+				return nil
+			},
+		}
+		report, err := oras.ExtendedVerifyGraph(ctx, src, g.descs[2], opts)
+		if err != nil {
+			t.Fatalf("ExtendedVerifyGraph() error = %v, want nil", err)
+		}
+		if !report.OK() {
+			t.Fatalf("report.OK() = false, want true; Failed = %v", report.Failed)
+		}
+		if got := rejectedCount.Load(); got != 0 {
+			t.Errorf("OnPredecessorRejected called %d times, want 0", got)
+		}
+		if got := findSuccessorsCalls.Load(); got == 0 {
+			t.Error("FindSuccessors called 0 times during verification, want > 0")
+		}
+		// descs[4] was accepted as a valid root referrer, and opts.FindSuccessors
+		// pruned the subject edge during verifyGraph.
+		checkDescriptors(t, "report.Verified", report.Verified, g.descs, []int{3, 4})
+	})
+
+	t.Run("confirms predecessors with concurrency 1 without deadlock", func(t *testing.T) {
+		g := &extendedVerifyGraph{t: t}
+		g.appendBlob(ocispec.MediaTypeImageConfig, []byte("config")) // 0
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("layer"))   // 1
+		g.generateManifest(nil, g.descs[0], g.descs[1])              // 2: target
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("sig1"))    // 3
+		g.generateArtifactManifest(g.descs[2], g.descs[3])           // 4: valid referrer 1
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("sig2"))    // 5
+		g.generateArtifactManifest(g.descs[2], g.descs[5])           // 6: valid referrer 2
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("other"))   // 7
+		g.generateArtifactManifest(g.descs[7], g.descs[1])           // 8: phantom referrer
+		src := g.push()
+
+		target := &phantomPredecessorsTarget{
+			ReadOnlyGraphTarget: src,
+			extra: map[string][]ocispec.Descriptor{
+				g.descs[2].Digest.String(): {g.descs[8]},
+			},
+		}
+		var rejectedCount atomic.Int64
+		opts := oras.ExtendedVerifyGraphOptions{
+			VerifyGraphOptions: oras.VerifyGraphOptions{
+				Concurrency: 1,
+			},
+			OnPredecessorRejected: func(context.Context, ocispec.Descriptor, ocispec.Descriptor, error) error {
+				rejectedCount.Add(1)
+				return nil
+			},
+		}
+		report, err := oras.ExtendedVerifyGraph(ctx, target, g.descs[2], opts)
+		if err != nil {
+			t.Fatalf("ExtendedVerifyGraph() error = %v, want nil", err)
+		}
+		if !report.OK() {
+			t.Fatalf("report.OK() = false, want true; Failed = %v", report.Failed)
+		}
+		if got := rejectedCount.Load(); got != 1 {
+			t.Errorf("OnPredecessorRejected called %d times, want 1", got)
+		}
+		checkDescriptors(t, "report.Verified", report.Verified, g.descs, []int{0, 1, 2, 3, 4, 5, 6})
+	})
+
+	t.Run("preserves predecessor order when confirmations finish out of order", func(t *testing.T) {
+		g := &extendedVerifyGraph{t: t}
+		g.appendBlob(ocispec.MediaTypeImageConfig, []byte("config")) // 0
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("layer"))   // 1
+		g.generateManifest(nil, g.descs[0], g.descs[1])              // 2: target
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("sig0"))    // 3
+		g.generateArtifactManifest(g.descs[2], g.descs[3])           // 4: p0 (slow confirm)
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("sig1"))    // 5
+		g.generateArtifactManifest(g.descs[2], g.descs[5])           // 6: p1 (fast confirm)
+		g.appendBlob(ocispec.MediaTypeImageLayer, []byte("sig2"))    // 7
+		g.generateArtifactManifest(g.descs[2], g.descs[7])           // 8: p2 (fast confirm)
+		src := g.push()
+
+		p0, p1, p2 := g.descs[4], g.descs[6], g.descs[8]
+
+		// Force phase 2 confirmation completion order to be p1, p2, p0 under
+		// Concurrency: 2.
+		p2Fetched := make(chan struct{})
+		var p2Once sync.Once
+		target := &hookFetchTarget{
+			ReadOnlyGraphTarget: src,
+			onFetch: func(ctx context.Context, desc ocispec.Descriptor) error {
+				switch desc.Digest {
+				case p0.Digest:
+					select {
+					case <-p2Fetched:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				case p2.Digest:
+					p2Once.Do(func() { close(p2Fetched) })
+				}
+				return nil
+			},
+		}
+
+		// At depth 1, syncutil.Go with Concurrency: 2 acquires slots for the
+		// first two entries of `next` before launching the third. Hold both
+		// slots until both have recorded themselves to observe the exact first
+		// two entries deterministically.
+		var mu sync.Mutex
+		var firstTwo []ocispec.Descriptor
+		var firstTwoWG sync.WaitGroup
+		firstTwoWG.Add(2)
+
+		opts := oras.ExtendedVerifyGraphOptions{
+			VerifyGraphOptions: oras.VerifyGraphOptions{
+				Concurrency: 2,
+			},
+			FindPredecessors: func(_ context.Context, _ content.ReadOnlyGraphStorage, desc ocispec.Descriptor) ([]ocispec.Descriptor, error) {
+				if desc.Digest == g.descs[2].Digest {
+					return []ocispec.Descriptor{p0, p1, p2}, nil
+				}
+				mu.Lock()
+				idx := len(firstTwo)
+				if idx < 2 {
+					firstTwo = append(firstTwo, desc)
+					firstTwoWG.Done()
+				}
+				mu.Unlock()
+				if idx < 2 {
+					firstTwoWG.Wait()
+				}
+				return nil, nil
+			},
+		}
+
+		report, err := oras.ExtendedVerifyGraph(ctx, target, g.descs[2], opts)
+		if err != nil {
+			t.Fatalf("ExtendedVerifyGraph() error = %v, want nil", err)
+		}
+		if !report.OK() {
+			t.Fatalf("report.OK() = false, want true; Failed = %v", report.Failed)
+		}
+		checkDescriptors(t, "first two predecessors at depth 1", firstTwo, g.descs, []int{4, 6})
+		checkDescriptors(t, "report.Verified", report.Verified, g.descs, makeRange(0, 8))
+	})
+}
+
+func TestExtendedVerifyGraph_RejectedPredecessorsDoNotCountTowardMaxNodes(t *testing.T) {
+	ctx := context.Background()
+	g := newMultiStartGraph(t)
+	subject := g.manifest("subject", nil)
+	phantom := g.manifest("phantom", nil)
+	validRef := g.manifest("valid-ref", &subject)
+
+	var rejected []ocispec.Descriptor
+	opts := oras.ExtendedVerifyGraphOptions{
+		MaxNodes: 2,
+		FindPredecessors: func(_ context.Context, _ content.ReadOnlyGraphStorage, desc ocispec.Descriptor) ([]ocispec.Descriptor, error) {
+			if desc.Digest == subject.Digest {
+				return []ocispec.Descriptor{phantom, validRef}, nil
+			}
+			return nil, nil
+		},
+		OnPredecessorRejected: func(_ context.Context, _, pred ocispec.Descriptor, _ error) error {
+			rejected = append(rejected, pred)
+			return nil
+		},
+	}
+
+	report, err := oras.ExtendedVerifyGraph(ctx, g.store, subject, opts)
+	if err != nil {
+		t.Fatalf("ExtendedVerifyGraph() error = %v, want nil", err)
+	}
+	checkVerifiedNodes(t, report, []ocispec.Descriptor{subject, validRef}, []ocispec.Descriptor{phantom})
+	if len(rejected) != 1 || rejected[0].Digest != phantom.Digest {
+		t.Fatalf("rejected = %v, want [%v]", rejected, phantom)
+	}
 }

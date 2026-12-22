@@ -7,7 +7,7 @@
 `oras-go` is a Go library for managing OCI artifacts, compliant with the [OCI Image Format Specification](https://github.com/opencontainers/image-spec) and the [OCI Distribution Specification](https://github.com/opencontainers/distribution-spec). It provides unified APIs for pushing, pulling, and managing artifacts across OCI-compliant registries, local file systems, and in-memory stores.
 
 > [!Note]
-> The `main` and `v2` branches follow [Go's Security Policy](https://github.com/golang/go/security/policy) and support the two latest versions of Go (currently `1.26` and `1.27`).
+> The `main` and `v2` branches follow [Go's Security Policy](https://github.com/golang/go/security/policy) and support the two latest versions of Go.
  
 ## Getting Started
 
@@ -49,6 +49,8 @@ This project follows [Semantic Versioning](https://semver.org/) (`MAJOR`.`MINOR`
 
 [![Build Status](https://github.com/oras-project/oras-go/actions/workflows/build.yml/badge.svg?event=push&branch=main)](https://github.com/oras-project/oras-go/actions/workflows/build.yml?query=workflow%3Abuild+event%3Apush+branch%3Amain)
 [![codecov](https://codecov.io/gh/oras-project/oras-go/branch/main/graph/badge.svg)](https://codecov.io/gh/oras-project/oras-go)
+[![Go Reference](https://pkg.go.dev/badge/github.com/oras-project/oras-go/v3.svg)](https://pkg.go.dev/github.com/oras-project/oras-go/v3)
+[![Latest v3 release](https://img.shields.io/github/v/release/oras-project/oras-go?filter=v3.*&sort=semver&label=release)](https://github.com/oras-project/oras-go/releases?q=v3)
 
 The [`main`](https://github.com/oras-project/oras-go/tree/main) branch is the development branch for `v3`, the current stable major version. `v3` releases are **recommended for production use**.
 
@@ -56,19 +58,12 @@ The [`main`](https://github.com/oras-project/oras-go/tree/main) branch is the de
 
 [![Build Status](https://github.com/oras-project/oras-go/actions/workflows/build.yml/badge.svg?event=push&branch=v2)](https://github.com/oras-project/oras-go/actions/workflows/build.yml?query=workflow%3Abuild+event%3Apush+branch%3Av2)
 [![codecov](https://codecov.io/gh/oras-project/oras-go/branch/v2/graph/badge.svg)](https://codecov.io/gh/oras-project/oras-go)
-[![Go Report Card](https://goreportcard.com/badge/oras.land/oras-go/v2)](https://goreportcard.com/report/oras.land/oras-go/v2)
 [![Go Reference](https://pkg.go.dev/badge/oras.land/oras-go/v2.svg)](https://pkg.go.dev/oras.land/oras-go/v2)
+[![Latest v2 release](https://img.shields.io/github/v/release/oras-project/oras-go?filter=v2.*&sort=semver&label=release)](https://github.com/oras-project/oras-go/releases?q=v2)
 
 The [`v2`](https://github.com/oras-project/oras-go/tree/v2) branch is in **maintenance mode**.
 
 New features and bug fixes from `main` will be backported to `v2` if applicable.
-
-### v1 (end-of-life)
-
-[![Go Report Card](https://goreportcard.com/badge/oras.land/oras-go)](https://goreportcard.com/report/oras.land/oras-go)
-[![Go Reference](https://pkg.go.dev/badge/oras.land/oras-go.svg)](https://pkg.go.dev/oras.land/oras-go)
-
-The [`v1`](https://github.com/oras-project/oras-go/tree/v1) branch has reached end-of-life and is no longer maintained.
 
 ## Community
 

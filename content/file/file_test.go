@@ -1605,6 +1605,129 @@ func TestStore_File_Push_DuplicateName(t *testing.T) {
 	}
 }
 
+func TestStore_File_Push_DuplicateName_AliasedTitle(t *testing.T) {
+	// Each of these titles is written to the same file as "a.txt".
+	for _, alias := range []string{"./a.txt", "x/../a.txt", "a.txt/"} {
+		t.Run(alias, func(t *testing.T) {
+			content_1 := []byte("hello world")
+			content_2 := []byte("goodbye world")
+			desc_1 := ocispec.Descriptor{
+				MediaType:   "test",
+				Digest:      digest.FromBytes(content_1),
+				Size:        int64(len(content_1)),
+				Annotations: map[string]string{ocispec.AnnotationTitle: "a.txt"},
+			}
+			desc_2 := ocispec.Descriptor{
+				MediaType:   "test",
+				Digest:      digest.FromBytes(content_2),
+				Size:        int64(len(content_2)),
+				Annotations: map[string]string{ocispec.AnnotationTitle: alias},
+			}
+
+			tempDir := t.TempDir()
+			s, err := New(tempDir)
+			if err != nil {
+				t.Fatal("Store.New() error =", err)
+			}
+			defer s.Close()
+			ctx := context.Background()
+
+			if err := s.Push(ctx, desc_1, bytes.NewReader(content_1)); err != nil {
+				t.Fatal("Store.Push() error =", err)
+			}
+			err = s.Push(ctx, desc_2, bytes.NewReader(content_2))
+			if !errors.Is(err, ErrDuplicateName) {
+				t.Errorf("Store.Push() error = %v, want %v", err, ErrDuplicateName)
+			}
+
+			// the first file must not be overwritten
+			got, err := os.ReadFile(filepath.Join(tempDir, "a.txt"))
+			if err != nil {
+				t.Fatal("ReadFile() error =", err)
+			}
+			if !bytes.Equal(got, content_1) {
+				t.Errorf("a.txt = %q, want %q", got, content_1)
+			}
+
+			// the same content under the aliased title already exists
+			desc_3 := desc_1
+			desc_3.Annotations = map[string]string{ocispec.AnnotationTitle: alias}
+			err = s.Push(ctx, desc_3, bytes.NewReader(content_1))
+			if !errors.Is(err, ErrDuplicateName) || !errors.Is(err, errdef.ErrAlreadyExists) {
+				t.Errorf("Store.Push() error = %v, want %v and %v", err, ErrDuplicateName, errdef.ErrAlreadyExists)
+			}
+		})
+	}
+}
+
+func TestStore_File_Fetch_ReplacedFile(t *testing.T) {
+	content_1 := []byte("hello world")
+	replacement := []byte("goodbye world")
+
+	tests := []struct {
+		name string
+		// store saves content_1 as a.txt and returns its descriptor
+		store func(ctx context.Context, s *Store, path string) (ocispec.Descriptor, error)
+	}{
+		{
+			name: "pushed file",
+			store: func(ctx context.Context, s *Store, _ string) (ocispec.Descriptor, error) {
+				desc := ocispec.Descriptor{
+					MediaType:   "test",
+					Digest:      digest.FromBytes(content_1),
+					Size:        int64(len(content_1)),
+					Annotations: map[string]string{ocispec.AnnotationTitle: "a.txt"},
+				}
+				return desc, s.Push(ctx, desc, bytes.NewReader(content_1))
+			},
+		},
+		{
+			name: "added file",
+			store: func(ctx context.Context, s *Store, path string) (ocispec.Descriptor, error) {
+				if err := os.WriteFile(path, content_1, 0644); err != nil {
+					return ocispec.Descriptor{}, err
+				}
+				return s.Add(ctx, "a.txt", "test", path)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tempDir := t.TempDir()
+			s, err := New(tempDir)
+			if err != nil {
+				t.Fatal("Store.New() error =", err)
+			}
+			defer s.Close()
+			ctx := context.Background()
+			path := filepath.Join(tempDir, "a.txt")
+
+			desc, err := tt.store(ctx, s, path)
+			if err != nil {
+				t.Fatal("failed to store a.txt:", err)
+			}
+			got, err := content.FetchAll(ctx, s, desc)
+			if err != nil {
+				t.Fatal("FetchAll() error =", err)
+			}
+			if !bytes.Equal(got, content_1) {
+				t.Errorf("FetchAll() = %q, want %q", got, content_1)
+			}
+
+			if err := os.WriteFile(path, replacement, 0644); err != nil {
+				t.Fatal("WriteFile() error =", err)
+			}
+			rc, err := s.Fetch(ctx, desc)
+			if err == nil {
+				rc.Close()
+			}
+			if !errors.Is(err, content.ErrMismatchedDigest) {
+				t.Errorf("Store.Fetch() error = %v, want %v", err, content.ErrMismatchedDigest)
+			}
+		})
+	}
+}
+
 func TestCopy_File_SkipExistsCheckBelowSize_SharedFile(t *testing.T) {
 	src := memory.New()
 	ctx := context.Background()

@@ -53,6 +53,12 @@ type VerifyOptions struct {
 // Verify runs in "on error resume next" mode: a blob that fails verification
 // does not abort the sweep of the rest of the layout, so a report can describe
 // a layout that is partially intact.
+//
+// Call [VerifyReport.OK] for an overall content verdict: it checks that
+// reachability from index.json was followed in full and that no entries are in
+// Failed or Missing. Structural findings in Layout are reported separately and
+// do not affect OK, except that an absent or unreadable index.json prevents
+// reachability from running (leaving ReachabilityComplete false).
 type VerifyReport struct {
 	// Verified lists blob paths whose content hashes to the digest named by
 	// the path.
@@ -69,7 +75,8 @@ type VerifyReport struct {
 	// index that is present but cannot be read or parsed (Path is its blob
 	// path), and a descriptor with a malformed digest (Path is the referrer, or
 	// index.json). The Reason says why. Such a blob may also be in Verified or
-	// Failed. Unreferenced is left empty then, because content that only that
+	// Failed. A blob that the sweep lists here and that index.json references,
+	// directly or not, also stops reachability, since its content is unchecked. Unreferenced is left empty then, because content that only that
 	// manifest references would look unreferenced.
 	Unverifiable []VerifyEntry
 	// Layout lists problems with the structure of the layout outside of
@@ -90,6 +97,8 @@ type VerifyReport struct {
 	// Reason wraps [errdef.ErrNotFound] and names the referrer. A missing blob
 	// is reported here only: it is not also in Failed. A subject that is
 	// absent is not reported, since a referrer may legitimately outlive it.
+	// Neither is an absent foreign (non-distributable) layer, since Copy does
+	// not store it.
 	Missing []VerifyEntry
 	// Unreferenced lists blobs that are present and verified but not
 	// reachable, by the rule [Store.GC] applies: tagged manifests and what
@@ -110,6 +119,23 @@ type VerifyReport struct {
 	// not delete based on this list without excluding concurrent writers, for
 	// example by running against a layout no other process has open.
 	Unreferenced []VerifyEntry
+	// ReachabilityComplete reports whether reachability from index.json was
+	// followed in full, so that Missing and Unreferenced are complete. It is
+	// false when index.json could not be read, when a manifest, an index or a
+	// descriptor stopped the walk (see Unverifiable), when a referenced blob
+	// is present but was not hashed (it is in Unverifiable, for example a
+	// directory, a symlink, or a blob of an unsupported digest algorithm), when
+	// its algorithm directory is a symlink, or when Verify
+	// stopped early due to context cancellation.
+	ReachabilityComplete bool
+}
+
+// OK reports whether the layout's content verified: reachability from
+// index.json was followed in full, and there are no Failed or Missing entries.
+// Layout findings, Unreferenced entries, and Unverifiable entries that did not
+// stop reachability do not affect the result. It returns false for a nil report.
+func (r *VerifyReport) OK() bool {
+	return r != nil && r.ReachabilityComplete && len(r.Failed) == 0 && len(r.Missing) == 0
 }
 
 // VerifyEntry is the result of inspecting a single path under blobs/.
@@ -230,10 +256,13 @@ func Verify(ctx context.Context, fsys fs.FS, opts VerifyOptions) (*VerifyReport,
 	}
 
 	// present holds the path of every entry the sweep found in a digest
-	// directory, whatever its kind, and unlisted the algorithm directories
-	// that could not be listed. Missing is computed against them.
+	// directory, or in place of one, whatever its kind, and unlisted the
+	// algorithm directories that could not be listed. Missing is computed
+	// against them. hashed holds the entries the sweep hashes, which end up in
+	// Verified or Failed.
 	present := make(map[string]struct{})
 	unlisted := make(map[string]error)
+	hashed := make(map[string]struct{})
 
 	var toHash []hashItem
 	for _, algDir := range algDirs {
@@ -242,6 +271,9 @@ func Verify(ctx context.Context, fsys fs.FS, opts VerifyOptions) (*VerifyReport,
 		}
 		algPath := path.Join(ocispec.ImageBlobsDir, algDir.Name())
 		if !algDir.IsDir() {
+			if !algDir.Type().IsRegular() {
+				present[algPath] = struct{}{} // may lead to blobs, unlike a regular file
+			}
 			acc.addUnverifiable(algPath, fmt.Errorf("expected a digest algorithm directory"))
 			continue
 		}
@@ -272,6 +304,7 @@ func Verify(ctx context.Context, fsys fs.FS, opts VerifyOptions) (*VerifyReport,
 				continue
 			}
 			toHash = append(toHash, hashItem{path: entryPath, dgst: blobDigest})
+			hashed[entryPath] = struct{}{}
 		}
 	}
 
@@ -293,12 +326,17 @@ func Verify(ctx context.Context, fsys fs.FS, opts VerifyOptions) (*VerifyReport,
 		}
 	}
 
+	var reachabilityComplete bool
 	if index != nil {
-		if err := verifyReachability(ctx, fsys, index, present, unlisted, acc); err != nil {
+		var err error
+		reachabilityComplete, err = verifyReachability(ctx, fsys, index, present, hashed, unlisted, acc)
+		if err != nil {
 			return acc.report(), err
 		}
 	}
-	return acc.report(), nil
+	report := acc.report()
+	report.ReachabilityComplete = reachabilityComplete
+	return report, nil
 }
 
 func verifyBlob(ctx context.Context, fsys fs.FS, p string, dgst digest.Digest) error {

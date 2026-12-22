@@ -370,3 +370,102 @@ func TestProxyWithLimit_ExceedsLimit(t *testing.T) {
 		t.Fatalf("Proxy.Fetch().Read() error = %v, wantErr %v", err, errdef.ErrSizeExceedsLimit)
 	}
 }
+
+// racingStorage is a base storage that stores the fetched content in cache,
+// as a concurrent fetch through the same proxy would, either before returning
+// the reader (onFetch) or when the reader reaches EOF.
+type racingStorage struct {
+	*Memory
+	cache   *Memory
+	onFetch bool
+}
+
+func (s *racingStorage) Fetch(ctx context.Context, target ocispec.Descriptor) (io.ReadCloser, error) {
+	rc, err := s.Memory.Fetch(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	cacheContent := func() error {
+		content, err := s.Memory.Fetch(ctx, target)
+		if err != nil {
+			return err
+		}
+		defer content.Close()
+		return s.cache.Push(ctx, target, content)
+	}
+	if s.onFetch {
+		if err := cacheContent(); err != nil {
+			return nil, err
+		}
+		return rc, nil
+	}
+	return &eofHookReader{ReadCloser: rc, onEOF: cacheContent}, nil
+}
+
+// eofHookReader calls onEOF once when the wrapped reader reaches EOF.
+type eofHookReader struct {
+	io.ReadCloser
+	onEOF func() error
+	done  bool
+}
+
+func (r *eofHookReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if err == io.EOF && !r.done {
+		r.done = true
+		if hookErr := r.onEOF(); hookErr != nil {
+			return n, hookErr
+		}
+	}
+	return n, err
+}
+
+func TestProxy_Fetch_CachedConcurrently(t *testing.T) {
+	content := []byte("hello world")
+	desc := ocispec.Descriptor{
+		MediaType: "test",
+		Digest:    digest.FromBytes(content),
+		Size:      int64(len(content)),
+	}
+
+	tests := []struct {
+		name    string
+		onFetch bool
+	}{
+		{name: "cached before caching starts", onFetch: true},
+		{name: "cached while caching", onFetch: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			base := NewMemory()
+			if err := base.Push(ctx, desc, bytes.NewReader(content)); err != nil {
+				t.Fatal("Memory.Push() error =", err)
+			}
+			cache := NewMemory()
+			s := NewProxy(&racingStorage{Memory: base, cache: cache, onFetch: tt.onFetch}, cache)
+
+			rc, err := s.Fetch(ctx, desc)
+			if err != nil {
+				t.Fatal("Proxy.Fetch() error =", err)
+			}
+			got, err := io.ReadAll(rc)
+			if err != nil {
+				t.Fatal("Proxy.Fetch().Read() error =", err)
+			}
+			if err := rc.Close(); err != nil {
+				t.Fatal("Proxy.Fetch().Close() error =", err)
+			}
+			if !bytes.Equal(got, content) {
+				t.Errorf("Proxy.Fetch() = %v, want %v", got, content)
+			}
+			exists, err := cache.Exists(ctx, desc)
+			if err != nil {
+				t.Fatal("Memory.Exists() error =", err)
+			}
+			if !exists {
+				t.Errorf("Memory.Exists() = %v, want %v", exists, true)
+			}
+		})
+	}
+}

@@ -17,11 +17,13 @@ package cas
 
 import (
 	"context"
+	"errors"
 	"io"
 	"sync"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3/content"
+	"github.com/oras-project/oras-go/v3/errdef"
 	"github.com/oras-project/oras-go/v3/internal/ioutil"
 )
 
@@ -76,6 +78,13 @@ func (p *Proxy) Fetch(ctx context.Context, target ocispec.Descriptor) (io.ReadCl
 	go func() {
 		defer wg.Done()
 		pushErr = p.Cache.Push(ctx, target, pr)
+		if errors.Is(pushErr, errdef.ErrAlreadyExists) {
+			// A concurrent fetch of the same content has already cached it.
+			// Keep draining the pipe so that the caller can still read the
+			// content from the source.
+			_, _ = io.Copy(io.Discard, pr)
+			pushErr = nil
+		}
 		if pushErr != nil {
 			pr.CloseWithError(pushErr)
 		}
