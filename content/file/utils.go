@@ -586,10 +586,15 @@ type extractedSymlink struct {
 // symlinks in a way that causes an earlier link to resolve outside the
 // extraction directory.
 func recheckSymlinks(root *os.Root, dirPath string, links []extractedSymlink) error {
+	rootDir := filepath.Clean(root.Name())
 	var errs []error
 	for _, l := range links {
 		clean := filepath.ToSlash(filepath.Clean(l.name))
 		if filepath.IsAbs(l.name) || clean == ".." || strings.HasPrefix(clean, "../") {
+			return ErrPathTraversalDisallowed
+		}
+		linkPath := filepath.Join(rootDir, l.name)
+		if !strings.HasPrefix(linkPath, rootDir+string(filepath.Separator)) {
 			return ErrPathTraversalDisallowed
 		}
 		fi, err := root.Lstat(l.name)
@@ -602,7 +607,7 @@ func recheckSymlinks(root *os.Root, dirPath string, links []extractedSymlink) er
 		if fi.Mode()&os.ModeSymlink == 0 {
 			continue
 		}
-		if err := checkResolvedLinkEscape(dirPath, filepath.Join(root.Name(), l.name)); err != nil {
+		if err := checkResolvedLinkEscape(dirPath, linkPath); err != nil {
 			_ = root.Remove(l.name)
 			errs = append(errs, fmt.Errorf("symlink %q to %q: %w", l.name, l.target, err))
 		}
