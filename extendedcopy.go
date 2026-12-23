@@ -384,6 +384,7 @@ discover:
 
 			// The current node has predecessor nodes, which means it is NOT a root node.
 			// Queue predecessor nodes for the next depth and keep finding.
+			queued := false
 			for _, predecessor := range predecessors {
 				predecessorKey := descriptor.FromOCI(predecessor)
 				if visited.Contains(predecessorKey) {
@@ -402,6 +403,14 @@ discover:
 				}
 				visited.Add(predecessorKey)
 				next = append(next, predecessor)
+				queued = true
+			}
+			// If every predecessor was already visited, the predecessors may
+			// form a cycle back to this node (e.g. a registry listing a node
+			// as its own referrer), in which case no root would ever reach
+			// it. Treat the node as a root so its sub-DAG is not dropped.
+			if !queued {
+				addRoot(descriptor.FromOCI(level[i]), level[i])
 			}
 		}
 
@@ -409,6 +418,15 @@ discover:
 		// level and next always alternate between two distinct arrays, so the
 		// appends above can never overwrite the level entries read above.
 		level, next = next, level[:0]
+	}
+
+	// Always include the start nodes as roots. Predecessors may come from an
+	// untrusted source (e.g. a registry's referrers API) that lists
+	// descriptors which do not actually reference the start node, so the
+	// start nodes cannot rely on being reached from another root. Nodes
+	// shared between roots are handled once by the caller's status tracker.
+	for _, node := range nodes {
+		addRoot(descriptor.FromOCI(node), node)
 	}
 
 	roots := make([]ocispec.Descriptor, 0, len(rootMap))
