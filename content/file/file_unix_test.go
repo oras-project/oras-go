@@ -910,3 +910,43 @@ func Test_removeSymlink(t *testing.T) {
 		}
 	}
 }
+
+// An earlier link that escapes is removed even if the layer left its directory
+// read-only, and the directory keeps its mode.
+func TestStore_Dir_LaterLayerRetargetsSymlinkInReadOnlyDir(t *testing.T) {
+	workingDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	roDir := filepath.Join(workingDir, "a", "ro")
+	t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) })
+	s := newTestStore(t, workingDir)
+	s.PreservePermissions = true
+
+	outer := newUnpackLayer(t, "a",
+		&tar.Header{Typeflag: tar.TypeDir, Name: "a/", Mode: 0o755},
+		&tar.Header{Typeflag: tar.TypeDir, Name: "a/d/", Mode: 0o755},
+		&tar.Header{Typeflag: tar.TypeDir, Name: "a/d/sub/", Mode: 0o755},
+		symlinkHeader("a/d/m", "sub"),
+		&tar.Header{Typeflag: tar.TypeDir, Name: "a/ro/", Mode: 0o755},
+		symlinkHeader("a/ro/x", "../d/m/../.."), // resolves to a
+		&tar.Header{Typeflag: tar.TypeDir, Name: "a/ro/", Mode: 0o555},
+	)
+	if err := s.Push(t.Context(), outer.desc, bytes.NewReader(outer.blob)); err != nil {
+		t.Fatalf("Push(a) error = %v", err)
+	}
+	inner := newUnpackLayer(t, "a/d", symlinkHeader("a/d/m", "."))
+	if err := s.Push(t.Context(), inner.desc, bytes.NewReader(inner.blob)); !errors.Is(err, ErrPathTraversalDisallowed) {
+		t.Errorf("Push(a/d) error = %v, want %v", err, ErrPathTraversalDisallowed)
+	}
+	if _, err := os.Lstat(filepath.Join(roDir, "x")); !os.IsNotExist(err) {
+		t.Errorf("Lstat(a/ro/x) error = %v, want escaping symlink removed", err)
+	}
+	fi, err := os.Stat(roDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode().Perm(); got != 0o555 {
+		t.Errorf("mode of a/ro = %o, want 555", got)
+	}
+}

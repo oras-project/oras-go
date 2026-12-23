@@ -659,7 +659,22 @@ func removeLayerSymlink(l layerSymlink) error {
 		return err
 	}
 	defer root.Close()
-	return removeSymlinkIn(root, l.name)
+
+	err = removeSymlinkIn(root, l.name)
+	if !errors.Is(err, os.ErrPermission) {
+		return err
+	}
+	// The layer may have left the directory of the link read-only. Give the
+	// owner access for the removal, then restore the mode.
+	dir := filepath.Dir(l.name)
+	fi, err := root.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if err := root.Chmod(dir, fi.Mode()|0700); err != nil {
+		return err
+	}
+	return errors.Join(removeSymlinkIn(root, l.name), root.Chmod(dir, fi.Mode()))
 }
 
 // openExtractionRoot opens the directory that bounds the extraction of a
