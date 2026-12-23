@@ -546,3 +546,24 @@ func TestStripDefaultPorts(t *testing.T) {
 		}
 	}
 }
+
+func TestCanonicalRegistry(t *testing.T) {
+	tests := []struct {
+		host, want string
+	}{
+		{"docker.io", "docker.io"},
+		{"DOCKER.IO", "docker.io"},
+		{"Docker.io", "docker.io"},
+		{"registry-1.docker.io", "docker.io"},
+		{"REGISTRY-1.DOCKER.IO", "docker.io"},
+		{"registry-1.docker.io:443", "registry-1.docker.io:443"},
+		{"Example.COM", "example.com"},
+		{"example.com:5000", "example.com:5000"},
+		{"", ""},
+	}
+	for _, tt := range tests {
+		if got := CanonicalRegistry(tt.host); got != tt.want {
+			t.Errorf("CanonicalRegistry(%q) = %q, want %q", tt.host, got, tt.want)
+		}
+	}
+}

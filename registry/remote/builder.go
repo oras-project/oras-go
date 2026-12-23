@@ -726,20 +726,26 @@ func (b *ClientBuilder) buildHTTPClient(transport http.RoundTripper) *http.Clien
 // unconditionally would hand it to whichever server the client happened to be
 // talking to.
 func (b *ClientBuilder) buildCredentialFunc(props *properties.Registry) credentials.CredentialFunc {
-	// Match what the transport actually dials: Host() maps the "docker.io"
-	// alias onto "registry-1.docker.io", and the credential func is called with
-	// the request host, from which requestResource already stripped the
-	// default port for the request scheme. Strip it here the same way, so a
-	// reference to "example.com:443" still matches.
-	scheme := "https"
+	// Normalize the configured registry the same way the request resource is
+	// normalized: lower-cased (registry host names are case-insensitive, so
+	// "DOCKER.IO" and "Example.COM" match), the Docker Hub endpoint mapped to
+	// "docker.io", and the default port for the scheme stripped, as
+	// requestResource already stripped it from the request host. Host() is
+	// deliberately not used here: it decides where requests are dialed.
+	scheme, defaultPort := "https", "443"
 	if props.Transport.PlainHTTP {
-		scheme = "http"
+		scheme, defaultPort = "http", "80"
 	}
-	host := urlutil.StripDefaultPort(props.Reference.Host(), scheme)
+	registry := urlutil.CanonicalRegistry(urlutil.StripDefaultPort(props.Reference.Registry, scheme))
+	if strings.EqualFold(props.Reference.Registry, "docker.io:"+defaultPort) {
+		// A port-qualified "docker.io:443" is not the Docker Hub alias
+		// (Host() leaves it unchanged), so it must not match "docker.io".
+		registry = strings.ToLower(props.Reference.Registry)
+	}
 
 	return func(ctx context.Context, resource properties.Resource) (credentials.Credential, error) {
 		// Credential specified in properties, for its own registry only.
-		if props.Credential != credentials.EmptyCredential && strings.EqualFold(resource.Host(), host) {
+		if props.Credential != credentials.EmptyCredential && urlutil.CanonicalRegistry(resource.Registry) == registry {
 			return props.Credential, nil
 		}
 
