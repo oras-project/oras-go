@@ -572,3 +572,85 @@ func TestStore_File_Push_DanglingSymlinkEscape(t *testing.T) {
 		t.Errorf("Lstat(base/x/inner) error = %v, want escaping symlink removed", statErr)
 	}
 }
+
+// A later layer can replace a symlink that a link of an earlier layer resolves
+// through. The earlier link must not be left pointing outside its directory.
+func TestStore_Dir_LaterLayerRetargetsSymlink(t *testing.T) {
+	outer := newUnpackLayer(t, "a",
+		&tar.Header{Typeflag: tar.TypeDir, Name: "a/", Mode: 0o755},
+		&tar.Header{Typeflag: tar.TypeDir, Name: "a/d/", Mode: 0o755},
+		&tar.Header{Typeflag: tar.TypeDir, Name: "a/d/sub/", Mode: 0o755},
+		symlinkHeader("a/d/m", "sub"),
+		symlinkHeader("a/x", "d/m/../.."), // resolves to a
+	)
+	tests := []struct {
+		name  string
+		inner []*tar.Header
+	}{
+		{
+			name:  "layer is extracted",
+			inner: []*tar.Header{symlinkHeader("a/d/m", ".")},
+		},
+		{
+			name: "layer fails after replacing the symlink",
+			inner: []*tar.Header{
+				symlinkHeader("a/d/m", "."),
+				symlinkHeader("a/d/bad", "../../.."),
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			workingDir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := newTestStore(t, workingDir)
+			if err := s.Push(t.Context(), outer.desc, bytes.NewReader(outer.blob)); err != nil {
+				t.Fatalf("Push(a) error = %v", err)
+			}
+
+			inner := newUnpackLayer(t, "a/d", tt.inner...)
+			if err := s.Push(t.Context(), inner.desc, bytes.NewReader(inner.blob)); err == nil {
+				t.Error("Push(a/d) error = nil, want an error")
+			} else if tt.name == "layer is extracted" && !errors.Is(err, ErrPathTraversalDisallowed) {
+				t.Errorf("Push(a/d) error = %v, want %v", err, ErrPathTraversalDisallowed)
+			}
+			if _, err := os.Lstat(filepath.Join(workingDir, "a", "x")); !os.IsNotExist(err) {
+				t.Errorf("Lstat(a/x) error = %v, want escaping symlink removed", err)
+			}
+		})
+	}
+}
+
+// Layers can still be unpacked over each other, and a link that a later layer
+// replaces is bounded by the directory of that later layer.
+func TestStore_Dir_OverlayKeepsSymlinks(t *testing.T) {
+	workingDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newTestStore(t, workingDir)
+	for _, layer := range []unpackLayer{
+		newUnpackLayer(t, "a/b",
+			&tar.Header{Typeflag: tar.TypeDir, Name: "a/b/", Mode: 0o755},
+			regularHeader("a/b/data.txt", 4),
+			symlinkHeader("a/b/kept", "data.txt"),
+			symlinkHeader("a/b/replaced", "data.txt"),
+		),
+		newUnpackLayer(t, "a",
+			regularHeader("a/data.txt", 4),
+			symlinkHeader("a/b/replaced", "../data.txt"),
+		),
+		newUnpackLayer(t, "other", regularHeader("other/data.txt", 4)),
+	} {
+		if err := s.Push(t.Context(), layer.desc, bytes.NewReader(layer.blob)); err != nil {
+			t.Fatalf("Push() error = %v", err)
+		}
+	}
+	for _, name := range []string{"kept", "replaced"} {
+		if _, err := os.Stat(filepath.Join(workingDir, "a", "b", name)); err != nil {
+			t.Errorf("Stat(%s) error = %v", name, err)
+		}
+	}
+}

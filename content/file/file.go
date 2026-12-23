@@ -118,9 +118,20 @@ type Store struct {
 	nameToStatus sync.Map // map[string]*nameStatus
 	tmpFiles     sync.Map // map[string]bool
 
+	symlinksLock sync.Mutex
+	symlinks     map[string]layerSymlink // symlinks of unpacked layers by path
+
 	fallbackStorage content.Storage
 	resolver        content.TagResolver
 	graph           *graph.Memory
+}
+
+// layerSymlink is a symlink extracted from an unpacked layer.
+type layerSymlink struct {
+	root    string // the directory name is relative to
+	name    string
+	target  string
+	dirPath string // the extraction directory the symlink must resolve inside
 }
 
 // nameStatus contains a flag indicating if a name exists,
@@ -564,10 +575,68 @@ func (s *Store) pushDir(name, target string, expected ocispec.Descriptor, conten
 	checksum := expected.Annotations[AnnotationDigest]
 	buf := bufPool.Get().(*[]byte)
 	defer bufPool.Put(buf)
-	if err := extractTarGzipIn(root, dirRel, target, name, gzPath, checksum, *buf, s.PreservePermissions); err != nil {
-		return fmt.Errorf("failed to extract tar to %s: %w", target, err)
+	var symlinks []extractedSymlink
+	if err = extractTarGzipIn(root, dirRel, target, name, gzPath, checksum, *buf, s.PreservePermissions, &symlinks); err != nil {
+		err = fmt.Errorf("failed to extract tar to %s: %w", target, err)
 	}
-	return nil
+	// A layer that failed halfway may already have replaced a symlink.
+	if linkErr := s.recheckLayerSymlinks(root, target, symlinks); linkErr != nil {
+		return errors.Join(err, linkErr)
+	}
+	return err
+}
+
+// recheckLayerSymlinks records the symlinks that a layer extracted to dirPath,
+// then re-validates those of every layer unpacked so far. A later layer can
+// replace a symlink that a link of an earlier layer resolves through, so that
+// the earlier link points outside its extraction directory. Such a link is
+// removed.
+func (s *Store) recheckLayerSymlinks(root *os.Root, dirPath string, extracted []extractedSymlink) error {
+	s.symlinksLock.Lock()
+	defer s.symlinksLock.Unlock()
+
+	if s.symlinks == nil {
+		s.symlinks = make(map[string]layerSymlink)
+	}
+	for _, l := range extracted {
+		// a missing target means the link was removed or replaced since
+		if target, err := root.Readlink(l.name); err == nil {
+			s.symlinks[filepath.Join(root.Name(), l.name)] = layerSymlink{
+				root:    root.Name(),
+				name:    l.name,
+				target:  target,
+				dirPath: dirPath,
+			}
+		}
+	}
+
+	var errs []error
+	for path, l := range s.symlinks {
+		// A link that was replaced belongs to the layer that replaced it. One
+		// that cannot be resolved, for example because it is below a regular
+		// file or an unreadable directory, does not lead anywhere.
+		if target, err := os.Readlink(path); err != nil || target != l.target {
+			continue
+		}
+		if err := checkResolvedLinkEscape(l.dirPath, path); !errors.Is(err, ErrPathTraversalDisallowed) {
+			continue
+		}
+		errs = append(errs, fmt.Errorf("symlink %q to %q: %w", path, l.target, ErrPathTraversalDisallowed))
+		if err := removeLayerSymlink(l); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// removeLayerSymlink removes l without following a symlink out of its root.
+func removeLayerSymlink(l layerSymlink) error {
+	root, err := os.OpenRoot(l.root)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return removeSymlinkIn(root, l.name)
 }
 
 // openExtractionRoot opens the directory that bounds the extraction of a
