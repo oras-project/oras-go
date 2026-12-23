@@ -1530,6 +1530,9 @@ func (s *blobStore) uploadHostAuthorization(ctx context.Context, location *url.U
 // Push or by Mount when the receiving repository does not implement the
 // mount endpoint.
 func (s *blobStore) completePushAfterInitialPost(ctx context.Context, req *http.Request, resp *http.Response, expected ocispec.Descriptor, content io.Reader) error {
+	// The upload location is chosen by the registry; have the auth client
+	// reject one that points into a blocked address range.
+	ctx = urlutil.WithRegistryOrigin(ctx, req.URL)
 	// monolithic upload
 	location, err := resolveUploadLocation(resp, req)
 	if err != nil {

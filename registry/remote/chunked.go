@@ -32,6 +32,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/errutil"
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/urlutil"
 )
 
 // headerOCIChunkMinLength is the response header a registry uses to advertise
@@ -121,6 +122,9 @@ func (s *blobStore) pushChunked(ctx context.Context, expected ocispec.Descriptor
 		// The session never opened; no bytes consumed, fallback is safe.
 		return fmt.Errorf("%w: %w", errChunkedUploadNotStarted, err)
 	}
+	// The upload location is chosen by the registry; have the auth client
+	// reject one that points into a blocked address range.
+	ctx = urlutil.WithRegistryOrigin(ctx, up.origin)
 
 	// Digest with the descriptor's own algorithm, not the canonical one. The
 	// allowlist is checked before the digester is built, so an algorithm this
