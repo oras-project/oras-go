@@ -23,7 +23,9 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -238,6 +240,370 @@ func TestVerifyGraph_ResumeAfterCorruption(t *testing.T) {
 	}
 }
 
+// blobStorage serves the given bytes regardless of the requested descriptor.
+type blobStorage struct {
+	content.ReadOnlyStorage
+	data string
+}
+
+func (s *blobStorage) Fetch(context.Context, ocispec.Descriptor) (io.ReadCloser, error) {
+	return io.NopCloser(strings.NewReader(s.data)), nil
+}
+
+func TestVerifyGraph_FailureClass(t *testing.T) {
+	ctx := context.Background()
+	src := cas.NewMemory()
+	blob := content.NewDescriptorFromBytes(ocispec.MediaTypeImageLayer, []byte("foo"))
+	badDigest := blob
+	badDigest.Digest = "not-a-digest"
+	negativeSize := blob
+	negativeSize.Size = -1
+	manifest := func(data string) ocispec.Descriptor {
+		desc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, []byte(data))
+		if err := src.Push(ctx, desc, strings.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
+		return desc
+	}
+
+	tests := []struct {
+		name      string
+		src       content.ReadOnlyStorage
+		root      ocispec.Descriptor
+		wantClass oras.FailureClass
+		wantErr   error
+	}{
+		{
+			name:      "missing blob",
+			src:       src,
+			root:      blob,
+			wantClass: oras.FailureMissing,
+			wantErr:   errdef.ErrNotFound,
+		},
+		{
+			name:      "digest mismatch",
+			src:       &blobStorage{data: "bar"},
+			root:      blob,
+			wantClass: oras.FailureCorrupt,
+			wantErr:   content.ErrMismatchedDigest,
+		},
+		{
+			name:      "trailing data",
+			src:       &blobStorage{data: "food"},
+			root:      blob,
+			wantClass: oras.FailureCorrupt,
+			wantErr:   content.ErrTrailingData,
+		},
+		{
+			name:      "short read",
+			src:       &blobStorage{data: "fo"},
+			root:      blob,
+			wantClass: oras.FailureUnreadable,
+			wantErr:   io.ErrUnexpectedEOF,
+		},
+		{
+			name:      "malformed manifest",
+			src:       src,
+			root:      manifest("{"),
+			wantClass: oras.FailureInvalid,
+		},
+		{
+			name:      "invalid manifest field type",
+			src:       src,
+			root:      manifest(`{"config":1}`),
+			wantClass: oras.FailureInvalid,
+		},
+		{
+			name:      "invalid root digest",
+			src:       &blobStorage{data: "foo"},
+			root:      badDigest,
+			wantClass: oras.FailureInvalid,
+			wantErr:   digest.ErrDigestInvalidFormat,
+		},
+		{
+			name:      "negative root size",
+			src:       &blobStorage{data: "foo"},
+			root:      negativeSize,
+			wantClass: oras.FailureInvalid,
+			wantErr:   content.ErrTrailingData,
+		},
+		{
+			name:      "invalid successor digest",
+			src:       src,
+			root:      manifest(`{"config":{"digest":"not-a-digest","size":1}}`),
+			wantClass: oras.FailureInvalid,
+			wantErr:   errdef.ErrInvalidDigest,
+		},
+		{
+			name:      "negative successor size",
+			src:       src,
+			root:      manifest(fmt.Sprintf(`{"config":{"digest":%q,"size":-1}}`, blob.Digest)),
+			wantClass: oras.FailureInvalid,
+		},
+		{
+			name:      "fetch error",
+			src:       &badFetcher{},
+			root:      blob,
+			wantClass: oras.FailureUnreadable,
+			wantErr:   errFetch,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			report, err := oras.VerifyGraph(ctx, tt.src, tt.root, oras.DefaultVerifyGraphOptions)
+			if err != nil {
+				t.Fatalf("VerifyGraph() error = %v", err)
+			}
+			if got, want := len(report.Failed), 1; got != want {
+				t.Fatalf("len(report.Failed) = %v, want %v", got, want)
+			}
+			if got := report.Failed[0].Class; got != tt.wantClass {
+				t.Errorf("report.Failed[0].Class = %v, want %v", got, tt.wantClass)
+			}
+			if got := report.Failed[0].Err; tt.wantErr != nil && !errors.Is(got, tt.wantErr) {
+				t.Errorf("report.Failed[0].Err = %v, want it to wrap %v", got, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestFailureClass_String(t *testing.T) {
+	var node oras.FailedNode
+	if got, want := node.Class, oras.FailureUnknown; got != want {
+		t.Errorf("zero value of FailedNode.Class = %v, want %v", got, want)
+	}
+
+	tests := []struct {
+		class oras.FailureClass
+		want  string
+	}{
+		{oras.FailureUnknown, "unknown"},
+		{oras.FailureMissing, "missing"},
+		{oras.FailureCorrupt, "corrupt"},
+		{oras.FailureInvalid, "invalid"},
+		{oras.FailureUnreadable, "unreadable"},
+	}
+	for _, tt := range tests {
+		if got := tt.class.String(); got != tt.want {
+			t.Errorf("FailureClass(%d).String() = %q, want %q", tt.class, got, tt.want)
+		}
+	}
+}
+
+// verifyAfter returns options under which blocked is not verified before node
+// has been, so the edge from blocked to node arrives after the outcome of node
+// is recorded.
+func verifyAfter(blocked, node ocispec.Descriptor) oras.VerifyGraphOptions {
+	verified := make(chan struct{})
+	markVerified := sync.OnceFunc(func() { close(verified) })
+	return oras.VerifyGraphOptions{
+		PreVerify: func(ctx context.Context, desc ocispec.Descriptor) error {
+			if desc.Digest != blocked.Digest {
+				return nil
+			}
+			select {
+			case <-verified:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+		PostVerify: func(_ context.Context, desc ocispec.Descriptor, _ error) error {
+			if desc.Digest == node.Digest {
+				markVerified()
+			}
+			return nil
+		},
+	}
+}
+
+func TestVerifyGraph_ViaSubjectOnly(t *testing.T) {
+	ctx := context.Background()
+	src := cas.NewMemory()
+	push := func(mediaType, data string) ocispec.Descriptor {
+		desc := content.NewDescriptorFromBytes(mediaType, []byte(data))
+		if err := src.Push(ctx, desc, strings.NewReader(data)); err != nil && !errors.Is(err, errdef.ErrAlreadyExists) {
+			t.Fatal(err)
+		}
+		return desc
+	}
+	config := push(ocispec.MediaTypeImageConfig, "config")
+	layer := push(ocispec.MediaTypeImageLayer, "layer")
+	manifest := func(subject *ocispec.Descriptor, layers ...ocispec.Descriptor) ocispec.Descriptor {
+		return push(ocispec.MediaTypeImageManifest, mustJSON(t, ocispec.Manifest{Config: config, Layers: layers, Subject: subject}))
+	}
+	missing := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, []byte("missing manifest"))
+	missingBlob := content.NewDescriptorFromBytes(ocispec.MediaTypeImageLayer, []byte("missing blob"))
+	child := manifest(nil)
+	// shorter than the body that storage serves for it, so it reads as corrupt
+	corrupt := push(ocispec.MediaTypeImageManifest, "{}")
+	chained := manifest(&missing, layer)
+	referrer := manifest(&missingBlob, layer)
+	layerOwner := manifest(nil, missingBlob)
+	both := push(ocispec.MediaTypeImageIndex, mustJSON(t, ocispec.Index{Manifests: []ocispec.Descriptor{referrer, layerOwner}}))
+	selfReferrer := manifest(&missingBlob, missingBlob)
+
+	tests := []struct {
+		name       string
+		src        content.ReadOnlyStorage
+		root       ocispec.Descriptor
+		opts       oras.VerifyGraphOptions
+		wantFailed ocispec.Descriptor
+		wantClass  oras.FailureClass
+		want       bool
+	}{
+		{
+			name:       "missing subject of an image manifest",
+			root:       manifest(&missing, layer),
+			wantFailed: missing,
+			wantClass:  oras.FailureMissing,
+			want:       true,
+		},
+		{
+			name:       "missing subject of an index",
+			root:       push(ocispec.MediaTypeImageIndex, mustJSON(t, ocispec.Index{Manifests: []ocispec.Descriptor{child}, Subject: &missing})),
+			wantFailed: missing,
+			wantClass:  oras.FailureMissing,
+			want:       true,
+		},
+		{
+			name: "missing subject of an artifact manifest",
+			root: push(spec.MediaTypeArtifactManifest, mustJSON(t, spec.Artifact{
+				MediaType: spec.MediaTypeArtifactManifest,
+				Blobs:     []ocispec.Descriptor{layer},
+				Subject:   &missing,
+			})),
+			wantFailed: missing,
+			wantClass:  oras.FailureMissing,
+			want:       true,
+		},
+		{
+			name:       "missing subject at the end of a referrer chain",
+			root:       manifest(&chained, layer),
+			wantFailed: missing,
+			wantClass:  oras.FailureMissing,
+			want:       true,
+		},
+		{
+			name:       "corrupt subject",
+			src:        &storage{Storage: src, digest: corrupt.Digest},
+			root:       manifest(&corrupt, layer),
+			wantFailed: corrupt,
+			wantClass:  oras.FailureCorrupt,
+			want:       true,
+		},
+		{
+			name: "FindSuccessors that puts the subject last",
+			root: manifest(&missing, layer),
+			opts: oras.VerifyGraphOptions{
+				FindSuccessors: func(ctx context.Context, fetcher content.Fetcher, desc ocispec.Descriptor) ([]ocispec.Descriptor, error) {
+					successors, err := content.Successors(ctx, fetcher, desc)
+					slices.Reverse(successors)
+					return successors, err
+				},
+			},
+			wantFailed: missing,
+			wantClass:  oras.FailureMissing,
+			want:       true,
+		},
+		{
+			name:       "missing subject that is also a layer, subject edge first",
+			root:       both,
+			opts:       verifyAfter(layerOwner, missingBlob),
+			wantFailed: missingBlob,
+			wantClass:  oras.FailureMissing,
+		},
+		{
+			name:       "missing subject that is also a layer, layer edge first",
+			root:       both,
+			opts:       verifyAfter(referrer, missingBlob),
+			wantFailed: missingBlob,
+			wantClass:  oras.FailureMissing,
+		},
+		{
+			name:       "missing subject that is also a layer of the same manifest",
+			root:       selfReferrer,
+			wantFailed: missingBlob,
+			wantClass:  oras.FailureMissing,
+		},
+		{
+			name: "missing subject that is also a layer of the same manifest, FindSuccessors that drops the subject",
+			root: selfReferrer,
+			opts: oras.VerifyGraphOptions{
+				FindSuccessors: func(ctx context.Context, fetcher content.Fetcher, desc ocispec.Descriptor) ([]ocispec.Descriptor, error) {
+					successors, err := content.Successors(ctx, fetcher, desc)
+					if err == nil && desc.Digest == selfReferrer.Digest {
+						// content.Successors puts the subject first
+						successors = successors[1:]
+					}
+					return successors, err
+				},
+			},
+			wantFailed: missingBlob,
+			wantClass:  oras.FailureMissing,
+		},
+		{
+			name:       "missing layer",
+			root:       layerOwner,
+			wantFailed: missingBlob,
+			wantClass:  oras.FailureMissing,
+		},
+		{
+			name:       "missing root",
+			root:       missing,
+			wantFailed: missing,
+			wantClass:  oras.FailureMissing,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var store content.ReadOnlyStorage = src
+			if tt.src != nil {
+				store = tt.src
+			}
+			report, err := oras.VerifyGraph(ctx, store, tt.root, tt.opts)
+			if err != nil {
+				t.Fatalf("VerifyGraph() error = %v", err)
+			}
+			if report.OK() {
+				t.Error("report.OK() = true, want false")
+			}
+			if got, want := len(report.Failed), 1; got != want {
+				t.Fatalf("len(report.Failed) = %v, want %v; Failed = %v", got, want, report.Failed)
+			}
+			failed := report.Failed[0]
+			if got, want := failed.Descriptor.Digest, tt.wantFailed.Digest; got != want {
+				t.Errorf("report.Failed[0].Descriptor.Digest = %v, want %v", got, want)
+			}
+			if got := failed.Class; got != tt.wantClass {
+				t.Errorf("report.Failed[0].Class = %v, want %v", got, tt.wantClass)
+			}
+			if got := failed.ViaSubjectOnly; got != tt.want {
+				t.Errorf("report.Failed[0].ViaSubjectOnly = %v, want %v", got, tt.want)
+			}
+		})
+	}
+
+	t.Run("partial report", func(t *testing.T) {
+		errAbort := errors.New("abort")
+		opts := oras.VerifyGraphOptions{
+			PostVerify: func(_ context.Context, desc ocispec.Descriptor, _ error) error {
+				if desc.Digest == missing.Digest {
+					return errAbort
+				}
+				return nil
+			},
+		}
+		report, err := oras.VerifyGraph(ctx, src, manifest(&missing, layer), opts)
+		if !errors.Is(err, errAbort) {
+			t.Fatalf("VerifyGraph() error = %v, want %v", err, errAbort)
+		}
+		if len(report.Failed) != 1 || report.Failed[0].ViaSubjectOnly {
+			t.Errorf("report.Failed = %v, want only the missing subject, with ViaSubjectOnly unset", report.Failed)
+		}
+	})
+}
+
 func TestVerifyGraph_WithOptions(t *testing.T) {
 	src := cas.NewMemory()
 
@@ -304,6 +670,27 @@ func TestVerifyGraph_WithOptions(t *testing.T) {
 		// two layers are verified.
 		if got, want := len(report.Verified), 3; got != want {
 			t.Errorf("len(report.Verified) = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("FindSuccessors returns a wrapped error", func(t *testing.T) {
+		opts := oras.DefaultVerifyGraphOptions
+		findErr := fmt.Errorf("find successors: %w", errdef.ErrInvalidDigest)
+		opts.FindSuccessors = func(context.Context, content.Fetcher, ocispec.Descriptor) ([]ocispec.Descriptor, error) {
+			return nil, findErr
+		}
+		report, err := oras.VerifyGraph(ctx, src, root, opts)
+		if err != nil {
+			t.Fatalf("VerifyGraph() error = %v", err)
+		}
+		if got, want := len(report.Failed), 1; got != want {
+			t.Fatalf("len(report.Failed) = %v, want %v", got, want)
+		}
+		if got, want := report.Failed[0].Class, oras.FailureInvalid; got != want {
+			t.Errorf("report.Failed[0].Class = %v, want %v", got, want)
+		}
+		if got := report.Failed[0].Err; !errors.Is(got, findErr) {
+			t.Errorf("report.Failed[0].Err = %v, want it to wrap %v", got, findErr)
 		}
 	})
 
@@ -433,6 +820,9 @@ func TestVerifyGraph_WithOptions(t *testing.T) {
 		}
 		if !errors.Is(report.Failed[0].Err, errdef.ErrSizeExceedsLimit) {
 			t.Errorf("report.Failed[0].Err = %v, want it to wrap %v", report.Failed[0].Err, errdef.ErrSizeExceedsLimit)
+		}
+		if got, want := report.Failed[0].Class, oras.FailureUnreadable; got != want {
+			t.Errorf("report.Failed[0].Class = %v, want %v", got, want)
 		}
 	})
 
@@ -1294,6 +1684,9 @@ func TestVerifyGraph_ValidateManifestShape(t *testing.T) {
 			}
 			if !errors.Is(failed.Err, oras.ErrManifestShape) {
 				t.Errorf("report.Failed[0].Err = %v, want %v", failed.Err, oras.ErrManifestShape)
+			}
+			if got, want := failed.Class, oras.FailureInvalid; got != want {
+				t.Errorf("report.Failed[0].Class = %v, want %v", got, want)
 			}
 			if !errors.Is(failed.Err, errdef.ErrInvalidMediaType) {
 				t.Errorf("report.Failed[0].Err = %v, want %v", failed.Err, errdef.ErrInvalidMediaType)

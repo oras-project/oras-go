@@ -433,6 +433,15 @@ func Test_readSeekCloser_Read_ContentRange(t *testing.T) {
 	}
 }
 
+func Test_CheckPartialContentRange(t *testing.T) {
+	if err := CheckPartialContentRange("bytes 4-9/10", 4, 10); err != nil {
+		t.Errorf("CheckPartialContentRange() error = %v", err)
+	}
+	if err := CheckPartialContentRange("", 4, 10); err == nil {
+		t.Error("CheckPartialContentRange() error = nil, want missing Content-Range")
+	}
+}
+
 func Test_checkContentRange(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -504,5 +513,66 @@ func Test_readSeekCloser_Read_ShortBody(t *testing.T) {
 	}
 	if want := content[4:7]; !bytes.Equal(got, want) {
 		t.Errorf("io.ReadAll() = %q, want %q", got, want)
+	}
+}
+
+func Test_NewReadSeekCloserAt(t *testing.T) {
+	content := []byte("hello world")
+	path := "/testpath"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != path {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		rangeHeader := r.Header.Get("Range")
+		if rangeHeader == "" {
+			t.Errorf("missing Range header")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var start, end int
+		if _, err := fmt.Sscanf(rangeHeader, "bytes=%d-%d", &start, &end); err != nil {
+			t.Errorf("invalid range header: %s", rangeHeader)
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(content)))
+		w.WriteHeader(http.StatusPartialContent)
+		if _, err := w.Write(content[start : end+1]); err != nil {
+			t.Errorf("failed to write %q: %v", r.URL, err)
+		}
+	}))
+	defer ts.Close()
+
+	client := ts.Client()
+	req, err := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+	if err != nil {
+		t.Fatalf("NewRequest() error = %v", err)
+	}
+	req.Header.Set("Range", "bytes=6-10")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("failed to do request: %v", err)
+	}
+	rsc := NewReadSeekCloserAt(client, resp.Request, resp.Body, int64(len(content)), 6)
+	got, err := io.ReadAll(rsc)
+	if err != nil {
+		t.Fatalf("ReadAll() error = %v", err)
+	}
+	if !bytes.Equal(got, content[6:]) {
+		t.Errorf("ReadAll() = %q, want %q", got, content[6:])
+	}
+	if _, err := rsc.Seek(8, io.SeekStart); err != nil {
+		t.Fatalf("Seek() error = %v", err)
+	}
+	got, err = io.ReadAll(rsc)
+	if err != nil {
+		t.Fatalf("ReadAll() after Seek error = %v", err)
+	}
+	if !bytes.Equal(got, content[8:]) {
+		t.Errorf("ReadAll() after Seek = %q, want %q", got, content[8:])
+	}
+	if err := rsc.Close(); err != nil {
+		t.Errorf("Close() error = %v", err)
 	}
 }

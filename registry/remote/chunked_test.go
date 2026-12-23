@@ -1096,6 +1096,28 @@ func TestRepository_Push_ChunkedReaderError(t *testing.T) {
 	}
 }
 
+func TestRepository_Push_ChunkedTruncatedSource(t *testing.T) {
+	reg := &chunkedUploadRegistry{t: t}
+	srv := httptest.NewServer(reg.handler())
+	defer srv.Close()
+
+	blob := []byte("hello world")
+	desc := ocispec.Descriptor{
+		MediaType: "application/octet-stream",
+		Digest:    digest.FromBytes(blob),
+		Size:      int64(len(blob)),
+	}
+
+	repo := newChunkedTestRepo(t, srv, 2)
+	r := io.MultiReader(bytes.NewReader(blob[:5]), &errReader{err: io.ErrUnexpectedEOF})
+	if err := repo.Blobs().Push(context.Background(), desc, r); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("error = %v, want %v", err, io.ErrUnexpectedEOF)
+	}
+	if !reg.cancelled {
+		t.Error("expected session to be cancelled on a truncated source")
+	}
+}
+
 func TestRepository_Push_ChunkedReaderErrorOnFirstRead(t *testing.T) {
 	// The session is already open when uploadChunks runs, so a reader that
 	// errors on its very first Read (before any PATCH) must still release the

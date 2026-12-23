@@ -23,6 +23,7 @@ import (
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3/content"
+	"github.com/oras-project/oras-go/v3/errdef"
 	"github.com/oras-project/oras-go/v3/internal/cas"
 	"github.com/oras-project/oras-go/v3/internal/container/set"
 	"github.com/oras-project/oras-go/v3/internal/descriptor"
@@ -34,13 +35,27 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
+type callbackError struct {
+	err error
+}
+
+func (e callbackError) Error() string {
+	return e.err.Error()
+}
+
+func (e callbackError) Unwrap() error {
+	return e.err
+}
+
 type findRootsOptions struct {
 	Depth            int
+	MaxNodes         int
 	FindPredecessors func(
 		context.Context,
 		content.ReadOnlyGraphStorage,
 		ocispec.Descriptor,
 	) ([]ocispec.Descriptor, error)
+	ConfirmPredecessor func(ctx context.Context, node, predecessor ocispec.Descriptor) (bool, error)
 }
 
 // DefaultExtendedCopyOptions provides the default ExtendedCopyOptions.
@@ -51,6 +66,9 @@ var DefaultExtendedCopyOptions ExtendedCopyOptions = ExtendedCopyOptions{
 }
 
 // ExtendedCopyOptions contains parameters for [oras.ExtendedCopy].
+//
+// Unlike [ExtendedVerify], ExtendedCopy trusts the predecessors returned by
+// FindPredecessors (or src.Predecessors) without confirming back-references.
 type ExtendedCopyOptions struct {
 	ExtendedCopyGraphOptions
 }
@@ -84,6 +102,10 @@ type ExtendedCopyGraphOptions struct {
 // In other words, it copies a tagged artifact along with its referrers or
 // other predecessor manifests referencing it.
 //
+// Unlike [ExtendedVerify], ExtendedCopy trusts the predecessors returned by
+// FindPredecessors (or src.Predecessors) without confirming that each
+// predecessor references the node among its successors.
+//
 // The tagged node (e.g. a tagged manifest of the artifact) is identified by the
 // source reference.
 // The destination reference will be the same as the source reference if the
@@ -110,11 +132,32 @@ func ExtendedCopy(ctx context.Context, src ReadOnlyGraphTarget, srcRef string, d
 		return ocispec.Descriptor{}, err
 	}
 
+	if refPusher, ok := dst.(registry.ReferencePusher); ok {
+		if err := pushNodeWithReference(ctx, src, refPusher, node, dstRef); err != nil {
+			return ocispec.Descriptor{}, err
+		}
+		return node, nil
+	}
 	if err := dst.Tag(ctx, node, dstRef); err != nil {
 		return ocispec.Descriptor{}, newCopyError("Tag", CopyErrorOriginDestination, node, err)
 	}
 
 	return node, nil
+}
+
+// pushNodeWithReference pushes the node from the source with the reference,
+// so the destination does not have to read back the node it has just stored.
+func pushNodeWithReference(ctx context.Context, src content.ReadOnlyStorage, dst registry.ReferencePusher, node ocispec.Descriptor, dstRef string) error {
+	rc, err := src.Fetch(ctx, node)
+	if err != nil {
+		return newCopyError("Fetch", CopyErrorOriginSource, node, err)
+	}
+	defer rc.Close()
+
+	if err := dst.PushReference(ctx, node, rc, dstRef); err != nil && !errors.Is(err, errdef.ErrAlreadyExists) {
+		return newCopyError("PushReference", CopyErrorOriginDestination, node, err)
+	}
+	return nil
 }
 
 // ExtendedCopyGraph copies the directed acyclic graph (DAG) that are reachable
@@ -162,7 +205,7 @@ func extendedCopyGraph(ctx context.Context, op string, src content.ReadOnlyGraph
 	}
 	limiter := semaphore.NewWeighted(int64(opts.Concurrency))
 
-	roots, err := findRoots(ctx, op, src, nodes, findRootsOptions{
+	roots, _, err := findRoots(ctx, op, src, nodes, findRootsOptions{
 		Depth:            opts.Depth,
 		FindPredecessors: opts.FindPredecessors,
 	}, limiter)
@@ -198,9 +241,15 @@ func extendedCopyGraph(ctx context.Context, op string, src content.ReadOnlyGraph
 // All start nodes are at depth 0, duplicates are collapsed, and a start node
 // that is reachable from another start node is still visited only once.
 // It returns an error if nodes is empty.
-func findRoots(ctx context.Context, op string, storage content.ReadOnlyGraphStorage, nodes []ocispec.Descriptor, opts findRootsOptions, limiter *semaphore.Weighted) ([]ocispec.Descriptor, error) {
+//
+// If opts.MaxNodes is positive and discovering another node would exceed
+// it, discovery stops: as at the depth limit, the nodes of the current level
+// and the predecessors queued so far become roots, and the returned bool is
+// true. If the start nodes alone exceed opts.MaxNodes, they are returned as
+// the roots without any lookup.
+func findRoots(ctx context.Context, op string, storage content.ReadOnlyGraphStorage, nodes []ocispec.Descriptor, opts findRootsOptions, limiter *semaphore.Weighted) ([]ocispec.Descriptor, bool, error) {
 	if len(nodes) == 0 {
-		return nil, newCopyError(op, CopyErrorOriginSource, ocispec.Descriptor{}, errors.New("at least one start node is required"))
+		return nil, false, newCopyError(op, CopyErrorOriginSource, ocispec.Descriptor{}, errors.New("at least one start node is required"))
 
 	}
 
@@ -231,7 +280,13 @@ func findRoots(ctx context.Context, op string, storage content.ReadOnlyGraphStor
 			level = append(level, node)
 		}
 	}
+	// the start nodes alone exceed the limit: look up no predecessor
+	if opts.MaxNodes > 0 && len(visited) > opts.MaxNodes {
+		return level, true, nil
+	}
 
+	truncated := false
+discover:
 	for depth := 0; len(level) > 0; depth++ {
 		// stop finding predecessors if the target depth is reached
 		if opts.Depth > 0 && depth == opts.Depth {
@@ -261,9 +316,60 @@ func findRoots(ctx context.Context, op string, storage content.ReadOnlyGraphStor
 			// drops the CopyError built above.
 			var copyErr *CopyError
 			if !errors.As(err, &copyErr) {
-				return nil, newCopyError("FindPredecessors", CopyErrorOriginSource, ocispec.Descriptor{}, err)
+				return nil, false, newCopyError("FindPredecessors", CopyErrorOriginSource, ocispec.Descriptor{}, err)
 			}
-			return nil, err
+			return nil, false, err
+		}
+
+		// Confirm predecessors concurrently across all nodes at this depth
+		// after phase 1 has released its limiter slots, so Concurrency == 1
+		// cannot deadlock. Record results by index and filter in order so the
+		// traversal order remains deterministic.
+		if opts.ConfirmPredecessor != nil {
+			type edge struct {
+				nodeIdx int
+				predIdx int
+			}
+			var pairs []edge
+			confirmed := make([][]bool, len(results))
+			for i, predecessors := range results {
+				confirmed[i] = make([]bool, len(predecessors))
+				for j := range predecessors {
+					pairs = append(pairs, edge{nodeIdx: i, predIdx: j})
+				}
+			}
+			if len(pairs) > 0 {
+				err = syncutil.Go(ctx, limiter, func(ctx context.Context, _ *syncutil.LimitedRegion, e edge) error {
+					ok, err := opts.ConfirmPredecessor(ctx, level[e.nodeIdx], results[e.nodeIdx][e.predIdx])
+					if err != nil {
+						return err
+					}
+					confirmed[e.nodeIdx][e.predIdx] = ok
+					return nil
+				}, pairs...)
+				if err != nil {
+					var cbErr callbackError
+					if errors.As(err, &cbErr) {
+						return nil, false, err
+					}
+					// On cancellation syncutil.Go returns the context cause,
+					// which drops the CopyError built above.
+					var copyErr *CopyError
+					if !errors.As(err, &copyErr) {
+						return nil, false, newCopyError("FindPredecessors", CopyErrorOriginSource, ocispec.Descriptor{}, err)
+					}
+					return nil, false, err
+				}
+				for i, predecessors := range results {
+					kept := make([]ocispec.Descriptor, 0, len(predecessors))
+					for j, p := range predecessors {
+						if confirmed[i][j] {
+							kept = append(kept, p)
+						}
+					}
+					results[i] = kept
+				}
+			}
 		}
 
 		// Merge the results in order, so the outcome does not depend on which
@@ -280,10 +386,22 @@ func findRoots(ctx context.Context, op string, storage content.ReadOnlyGraphStor
 			// Queue predecessor nodes for the next depth and keep finding.
 			for _, predecessor := range predecessors {
 				predecessorKey := descriptor.FromOCI(predecessor)
-				if !visited.Contains(predecessorKey) {
-					visited.Add(predecessorKey)
-					next = append(next, predecessor)
+				if visited.Contains(predecessorKey) {
+					continue
 				}
+				if opts.MaxNodes > 0 && len(visited) >= opts.MaxNodes {
+					// stop discovering, as at the depth limit
+					for _, root := range level {
+						addRoot(descriptor.FromOCI(root), root)
+					}
+					for _, root := range next {
+						addRoot(descriptor.FromOCI(root), root)
+					}
+					truncated = true
+					break discover
+				}
+				visited.Add(predecessorKey)
+				next = append(next, predecessor)
 			}
 		}
 
@@ -297,7 +415,7 @@ func findRoots(ctx context.Context, op string, storage content.ReadOnlyGraphStor
 	for _, root := range rootMap {
 		roots = append(roots, root)
 	}
-	return roots, nil
+	return roots, truncated, nil
 }
 
 // FilterAnnotation configures opts.FindPredecessors to filter the predecessors

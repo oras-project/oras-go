@@ -124,6 +124,19 @@ type TagLister interface {
 	Tags(ctx context.Context, last string, fn func(tags []string) error) error
 }
 
+// BlobFetchAt fetches blob content starting at a byte offset.
+// BlobStore does not include this method so existing implementations stay
+// valid: use a type assertion to check availability.
+type BlobFetchAt interface {
+	// FetchAt fetches the blob identified by target starting at offset.
+	// The target is always read from the blob store. offset 0 behaves like
+	// fetching that blob from the start. offset equal to target.Size returns
+	// an empty reader and sends no request. A partial read cannot be verified
+	// against target.Digest by itself; the caller must hash any prefix already
+	// held together with the remainder.
+	FetchAt(ctx context.Context, target ocispec.Descriptor, offset int64) (io.ReadCloser, error)
+}
+
 // Mounter allows cross-repository blob mounts.
 // For backward compatibility reasons, this is not implemented by
 // BlobStore: use a type assertion to check availability.
