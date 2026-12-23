@@ -53,23 +53,11 @@ func requestResource(req *http.Request) properties.Resource {
 		host = urlutil.StripDefaultPort(host, req.URL.Scheme)
 	}
 	// Store the canonical name; Resource.Host() maps it back for dialing.
-	resource := properties.Resource{Registry: canonicalRegistry(host)}
+	resource := properties.Resource{Registry: urlutil.CanonicalRegistry(host)}
 	if req.URL != nil {
 		resource.Path = repositoryFromPath(req.URL.Path)
 	}
 	return resource
-}
-
-// canonicalRegistry returns the canonical name of a registry host: lower-cased,
-// as registry host names are case-insensitive, with the Docker Hub endpoint
-// mapped back to the name it is addressed by. Resource.Host() maps it back for
-// dialing.
-func canonicalRegistry(host string) string {
-	host = strings.ToLower(host)
-	if host == "registry-1.docker.io" {
-		return "docker.io"
-	}
-	return host
 }
 
 // repositoryFromPath returns the repository named by a distribution API path,

@@ -315,7 +315,7 @@ func scopeHintApplies(hintPath, reqPath string) bool {
 // A registered resource has no scheme, so either default port is stripped: a
 // hint for "reg:443" does not apply to a plain-HTTP request to reg:443.
 func canonicalResource(resource properties.Resource) properties.Resource {
-	resource.Registry = canonicalRegistry(urlutil.StripDefaultPorts(resource.Registry))
+	resource.Registry = urlutil.CanonicalRegistry(urlutil.StripDefaultPorts(resource.Registry))
 	return resource
 }
 

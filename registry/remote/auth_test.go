@@ -20,6 +20,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -134,6 +135,46 @@ func TestLogin(t *testing.T) {
 			}
 			s.Delete(tt.ctx, tt.wantKey)
 		})
+	}
+}
+
+func TestLogin_MixedCaseRegistry(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wantedAuthHeader := "Basic " + base64.StdEncoding.EncodeToString([]byte(testUsername+":"+testPassword))
+		if r.Header.Get("Authorization") != wantedAuthHeader {
+			w.Header().Set("Www-Authenticate", `Basic realm="Test Server"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer ts.Close()
+	uri, err := url.Parse(ts.URL)
+	if err != nil {
+		t.Fatalf("url.Parse() error = %v", err)
+	}
+
+	reg, err := NewRegistry("Example.COM")
+	if err != nil {
+		t.Fatalf("NewRegistry() error = %v", err)
+	}
+	reg.PlainHTTP = true
+	dialer := &net.Dialer{}
+	reg.Client = &auth.Client{
+		Client: &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					return dialer.DialContext(ctx, network, uri.Host)
+				},
+			},
+		},
+	}
+
+	s := &testStore{}
+	cred := credentials.Credential{Username: testUsername, Password: testPassword}
+	if err := Login(context.Background(), s, reg, cred); err != nil {
+		t.Fatalf("Login() error = %v, want nil", err)
+	}
+	if got := s.storage["Example.COM"]; !reflect.DeepEqual(got, cred) {
+		t.Fatalf("Stored credential = %v, want %v", got, cred)
 	}
 }
 

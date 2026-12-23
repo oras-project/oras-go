@@ -138,32 +138,61 @@ func TestStaticCredential_MixedCredential(t *testing.T) {
 	}
 }
 
-func TestStaticCredential_CaseSensitive(t *testing.T) {
+func TestStaticCredential_CaseInsensitive(t *testing.T) {
 	ctx := context.Background()
-	registry := "Example.Com:5000"
 	expectedCred := Credential{
 		Username: "testuser",
 		Password: "testpass",
 	}
 
-	credFunc := StaticCredentialFunc(registry, expectedCred)
+	tests := []struct {
+		name     string
+		registry string
+		resource string
+	}{
+		{
+			name:     "exact mixed-case with port",
+			registry: "Example.Com:5000",
+			resource: "Example.Com:5000",
+		},
+		{
+			name:     "mixed-case with port matches lowercase",
+			registry: "Example.Com:5000",
+			resource: "example.com:5000",
+		},
+		{
+			name:     "mixed-case Example.COM matches lowercase example.com",
+			registry: "Example.COM",
+			resource: "example.com",
+		},
+		{
+			name:     "uppercase DOCKER.IO matches docker.io",
+			registry: "DOCKER.IO",
+			resource: "docker.io",
+		},
+		{
+			name:     "uppercase DOCKER.IO matches registry-1.docker.io",
+			registry: "DOCKER.IO",
+			resource: "registry-1.docker.io",
+		},
+		{
+			name:     "mixed-case Docker.io matches docker.io",
+			registry: "Docker.io",
+			resource: "docker.io",
+		},
+	}
 
-	// Test exact match (case-sensitive)
-	cred, err := credFunc(ctx, testResource(registry))
-	if err != nil {
-		t.Fatalf("StaticCredentialFunc() error = %v, want nil", err)
-	}
-	if cred != expectedCred {
-		t.Errorf("StaticCredentialFunc() = %+v, want %+v", cred, expectedCred)
-	}
-
-	// Test different case should not match
-	cred, err = credFunc(ctx, testResource("example.com:5000"))
-	if err != nil {
-		t.Fatalf("StaticCredentialFunc() error = %v, want nil", err)
-	}
-	if cred != EmptyCredential {
-		t.Errorf("StaticCredentialFunc() = %+v, want %+v", cred, EmptyCredential)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			credFunc := StaticCredentialFunc(tt.registry, expectedCred)
+			cred, err := credFunc(ctx, testResource(tt.resource))
+			if err != nil {
+				t.Fatalf("StaticCredentialFunc() error = %v, want nil", err)
+			}
+			if cred != expectedCred {
+				t.Errorf("StaticCredentialFunc() = %+v, want %+v", cred, expectedCred)
+			}
+		})
 	}
 }
 

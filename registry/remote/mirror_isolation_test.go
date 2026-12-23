@@ -175,17 +175,59 @@ func Test_buildCredentialFunc_scopedToItsOwnRegistry(t *testing.T) {
 func Test_buildCredentialFunc_dockerIOAlias(t *testing.T) {
 	cred := credentials.Credential{Username: "user", Password: "secret"}
 	builder := NewClientBuilder()
-	props := &properties.Registry{
-		Reference:  properties.Reference{Registry: "docker.io", Repository: "library/alpine"},
-		Credential: cred,
+
+	tests := []struct {
+		name     string
+		registry string
+		resource properties.Resource
+		want     credentials.Credential
+	}{
+		{
+			name:     "lowercase docker.io matches registry-1.docker.io",
+			registry: "docker.io",
+			resource: testRegistryResource("registry-1.docker.io"),
+			want:     cred,
+		},
+		{
+			name:     "uppercase DOCKER.IO matches docker.io",
+			registry: "DOCKER.IO",
+			resource: testRegistryResource("docker.io"),
+			want:     cred,
+		},
+		{
+			name:     "uppercase DOCKER.IO matches registry-1.docker.io",
+			registry: "DOCKER.IO",
+			resource: testRegistryResource("registry-1.docker.io"),
+			want:     cred,
+		},
+		{
+			name:     "mixed-case Docker.io matches docker.io",
+			registry: "Docker.io",
+			resource: testRegistryResource("docker.io"),
+			want:     cred,
+		},
+		{
+			name:     "mixed-case Example.COM matches lowercase example.com",
+			registry: "Example.COM",
+			resource: testRegistryResource("example.com"),
+			want:     cred,
+		},
 	}
 
-	got, err := builder.buildCredentialFunc(props)(context.Background(), testRegistryResource("registry-1.docker.io"))
-	if err != nil {
-		t.Fatalf("unexpected error %v", err)
-	}
-	if got != cred {
-		t.Errorf("got %v, want the configured credential for the docker.io alias host", got)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			props := &properties.Registry{
+				Reference:  properties.Reference{Registry: tt.registry, Repository: "library/alpine"},
+				Credential: cred,
+			}
+			got, err := builder.buildCredentialFunc(props)(context.Background(), tt.resource)
+			if err != nil {
+				t.Fatalf("unexpected error %v", err)
+			}
+			if got != tt.want {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 
