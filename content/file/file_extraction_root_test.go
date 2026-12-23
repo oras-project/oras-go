@@ -28,6 +28,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"os"
@@ -620,6 +621,57 @@ func TestStore_Dir_LaterLayerRetargetsSymlink(t *testing.T) {
 				t.Errorf("Lstat(a/x) error = %v, want escaping symlink removed", err)
 			}
 		})
+	}
+}
+
+// Every link that escapes must be removed, whatever the order in which the links
+// are checked. That includes a link that only escapes once another is removed,
+// which would otherwise fail a later, unrelated layer.
+func TestStore_Dir_LaterLayerRetargetsSymlinkChain(t *testing.T) {
+	workingDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newTestStore(t, workingDir)
+	push := func(layer unpackLayer) error {
+		return s.Push(t.Context(), layer.desc, bytes.NewReader(layer.blob))
+	}
+
+	headers := []*tar.Header{
+		{Typeflag: tar.TypeDir, Name: "a/", Mode: 0o755},
+		{Typeflag: tar.TypeDir, Name: "a/b/", Mode: 0o755},
+		{Typeflag: tar.TypeDir, Name: "a/d/", Mode: 0o755},
+		{Typeflag: tar.TypeDir, Name: "a/d/sub/", Mode: 0o755},
+		symlinkHeader("a/d/m", "sub"),
+		symlinkHeader("a/x0", "d/m/../../b"), // resolves to a/b, later to b
+		symlinkHeader("a/y", "x0/../a/d"),    // later resolves to a/d, until x0 is removed
+	}
+	for i := 1; i < 10; i++ {
+		headers = append(headers, symlinkHeader(fmt.Sprintf("a/x%d", i), fmt.Sprintf("x%d", i-1)))
+	}
+	for _, layer := range []unpackLayer{
+		newUnpackLayer(t, "b", regularHeader("b/data.txt", 4)),
+		newUnpackLayer(t, "a", headers...),
+	} {
+		if err := push(layer); err != nil {
+			t.Fatalf("Push() error = %v", err)
+		}
+	}
+
+	if err := push(newUnpackLayer(t, "a/d", symlinkHeader("a/d/m", "."))); !errors.Is(err, ErrPathTraversalDisallowed) {
+		t.Errorf("Push(a/d) error = %v, want %v", err, ErrPathTraversalDisallowed)
+	}
+	entries, err := os.ReadDir(filepath.Join(workingDir, "a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Type()&os.ModeSymlink != 0 {
+			t.Errorf("symlink a/%s is left, want it removed", e.Name())
+		}
+	}
+	if err := push(newUnpackLayer(t, "other", regularHeader("other/data.txt", 4))); err != nil {
+		t.Errorf("Push(other) error = %v", err)
 	}
 }
 

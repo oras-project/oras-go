@@ -20,8 +20,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -765,23 +767,44 @@ func (s *Store) recheckLayerSymlinks(root *os.Root, dirPath string, extracted []
 		}
 	}
 
+	// Removing a link changes how the links that go through it resolve. Find
+	// every escaping link before removing any, so that none is left dangling,
+	// and repeat, as a link can also start to escape because of a removal.
 	var errs []error
-	for path, l := range s.symlinks {
+	links := maps.Clone(s.symlinks)
+	for {
+		escaping := escapingSymlinks(links)
+		if len(escaping) == 0 {
+			return errors.Join(errs...)
+		}
+		for _, path := range escaping {
+			l := links[path]
+			delete(links, path)
+			errs = append(errs, fmt.Errorf("symlink %q to %q: %w", path, l.target, ErrPathTraversalDisallowed))
+			if err := removeLayerSymlink(l); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+}
+
+// escapingSymlinks returns the sorted paths of the links that resolve outside
+// their extraction directory.
+func escapingSymlinks(links map[string]layerSymlink) []string {
+	var paths []string
+	for path, l := range links {
 		// A link that was replaced belongs to the layer that replaced it. One
 		// that cannot be resolved, for example because it is below a regular
 		// file or an unreadable directory, does not lead anywhere.
 		if target, err := os.Readlink(path); err != nil || target != l.target {
 			continue
 		}
-		if err := checkResolvedLinkEscape(l.dirPath, path); !errors.Is(err, ErrPathTraversalDisallowed) {
-			continue
-		}
-		errs = append(errs, fmt.Errorf("symlink %q to %q: %w", path, l.target, ErrPathTraversalDisallowed))
-		if err := removeLayerSymlink(l); err != nil {
-			errs = append(errs, err)
+		if err := checkResolvedLinkEscape(l.dirPath, path); errors.Is(err, ErrPathTraversalDisallowed) {
+			paths = append(paths, path)
 		}
 	}
-	return errors.Join(errs...)
+	slices.Sort(paths)
+	return paths
 }
 
 // removeLayerSymlink removes l without following a symlink out of its root.
