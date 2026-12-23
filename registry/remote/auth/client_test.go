@@ -4734,9 +4734,11 @@ func TestClient_Do_Basic_Auth_MultiHopRedirect(t *testing.T) {
 		// backToOrigin makes the sink send the second hop back to the origin
 		// instead of to itself.
 		backToOrigin bool
+		// wantErr is set when the https to http downgrade is rejected.
+		wantErr bool
 	}{
 		{name: "second hop on other port"},
-		{name: "second hop after https to http downgrade", tlsOrigin: true},
+		{name: "second hop after https to http downgrade", tlsOrigin: true, wantErr: true},
 		{name: "second hop back to origin", backToOrigin: true},
 	}
 	for _, tt := range tests {
@@ -4790,15 +4792,25 @@ func TestClient_Do_Basic_Auth_MultiHopRedirect(t *testing.T) {
 				t.Fatalf("failed to create test request: %v", err)
 			}
 			resp, err := client.Do(req)
+			if got := gotAuth.Load().(string); got != "" {
+				t.Errorf("Authorization forwarded after the chain left the origin: %q", got)
+			}
+			if tt.wantErr {
+				if err == nil {
+					resp.Body.Close()
+					t.Fatal("Client.Do() error = nil, want https to http downgrade rejected")
+				}
+				if !strings.Contains(err.Error(), "uses http but https was used before") {
+					t.Errorf("Client.Do() error = %v, want downgrade rejection", err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("Client.Do() error = %v", err)
 			}
 			defer resp.Body.Close()
 			if resp.StatusCode != http.StatusOK {
 				t.Errorf("Client.Do() = %v, want %v", resp.StatusCode, http.StatusOK)
-			}
-			if got := gotAuth.Load().(string); got != "" {
-				t.Errorf("Authorization forwarded after the chain left the origin: %q", got)
 			}
 		})
 	}
