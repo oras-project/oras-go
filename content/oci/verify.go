@@ -102,10 +102,11 @@ type VerifyReport struct {
 	Missing []VerifyEntry
 	// Unreferenced lists blobs that are present and verified but not
 	// reachable, by the rule [Store.GC] applies: tagged manifests and what
-	// they reference, plus untagged referrers whose subject chain reaches a
-	// tagged manifest. An untagged manifest that is not such a referrer, and
-	// everything only it references, is unreferenced. This is exactly what GC
-	// would remove, among the blobs that verified. Reason is nil.
+	// they reference, plus untagged referrers whose subject chain reaches
+	// reachable content, and what they reference in turn. An untagged manifest
+	// that is not such a referrer, and everything only it references, is
+	// unreferenced. This is exactly what GC would remove, among the blobs that
+	// verified. Reason is nil.
 	//
 	// A blob that fails verification is in Failed even if nothing references
 	// it, never here. Unreferenced is empty when reachability could not be

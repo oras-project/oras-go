@@ -3174,6 +3174,95 @@ func TestStore_GCWithUnreachableReferrer(t *testing.T) {
 	})
 }
 
+// A kept referrer can bring in the subject of another referrer, for example
+// when it is an index that lists the subject. Which of the two is checked first
+// follows the iteration order of a map, and must not change what GC keeps.
+func TestStore_GCReferrerOfContentHeldByReferrer(t *testing.T) {
+	var blobs [][]byte
+	var descs []ocispec.Descriptor
+	appendBlob := func(mediaType string, blob []byte) ocispec.Descriptor {
+		desc := content.NewDescriptorFromBytes(mediaType, blob)
+		blobs = append(blobs, blob)
+		descs = append(descs, desc)
+		return desc
+	}
+	appendJSON := func(mediaType string, v any) ocispec.Descriptor {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return appendBlob(mediaType, b)
+	}
+	config := appendBlob(ocispec.MediaTypeImageConfig, []byte("{}"))
+	appendManifest := func(layer string, subject *ocispec.Descriptor) ocispec.Descriptor {
+		return appendJSON(ocispec.MediaTypeImageManifest, ocispec.Manifest{
+			Config:  config,
+			Subject: subject,
+			Layers:  []ocispec.Descriptor{appendBlob(ocispec.MediaTypeImageLayer, []byte(layer))},
+		})
+	}
+	appendIndex := func(subject, manifest ocispec.Descriptor) {
+		appendJSON(ocispec.MediaTypeImageIndex, ocispec.Index{
+			Subject:   &subject,
+			Manifests: []ocispec.Descriptor{manifest},
+		})
+	}
+
+	image := appendManifest("image", nil)
+	sbom := appendManifest("sbom", nil)
+	appendIndex(image, sbom) // a referrer of image that holds sbom
+	report := appendManifest("report", nil)
+	appendIndex(sbom, report)             // a referrer of sbom that holds report
+	appendManifest("signature", &report)  // a referrer of report
+	kept := len(descs)                    // everything above is reachable from image
+	other := appendManifest("other", nil) // untagged, and not a referrer
+	appendManifest("other-sig", &other)   // a referrer of other
+
+	// The references are checked in map order, so repeat to cover the orders in
+	// which a referrer is checked before the one that holds its subject.
+	for range 20 {
+		ctx := t.Context()
+		root := t.TempDir()
+		s, err := New(root)
+		if err != nil {
+			t.Fatal("New() error =", err)
+		}
+		for i := range blobs {
+			if err := s.Push(ctx, descs[i], bytes.NewReader(blobs[i])); err != nil {
+				t.Fatalf("failed to push test content: %d: %v", i, err)
+			}
+		}
+		if err := s.Tag(ctx, image, "latest"); err != nil {
+			t.Fatal("Tag() error =", err)
+		}
+		backdateBlobs(t, root)
+
+		verified, err := Verify(ctx, os.DirFS(root), VerifyOptions{})
+		if err != nil {
+			t.Fatal("Verify() error =", err)
+		}
+		if got, want := len(verified.Unreferenced), len(descs)-kept; got != want {
+			t.Errorf("Verify() reported %d unreferenced blobs, want %d", got, want)
+		}
+
+		if err := s.GC(ctx); err != nil {
+			t.Fatal("GC() error =", err)
+		}
+		for i, desc := range descs {
+			exists, err := s.Exists(ctx, desc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := i < kept; exists != want {
+				t.Errorf("after GC, blob %d exists = %v, want %v", i, exists, want)
+			}
+		}
+		if t.Failed() {
+			return
+		}
+	}
+}
+
 func TestStore_GCAndDeleteOnIndex(t *testing.T) {
 	tempDir := t.TempDir()
 	s, err := New(tempDir)
