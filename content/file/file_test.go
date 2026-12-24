@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -1608,6 +1609,345 @@ func TestStore_File_Push_DuplicateName_AliasedTitle(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStore_File_Push_DuplicateName_NestedTitle(t *testing.T) {
+	raw := createTar(t, []tarEntry{
+		{name: "data/", mode: os.ModeDir | 0755},
+		{name: "data/a.txt", content: "from layer", mode: 0644},
+	})
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	if _, err := zw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	layer := gz.Bytes()
+	layerDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageLayerGzip,
+		Digest:    digest.FromBytes(layer),
+		Size:      int64(len(layer)),
+		Annotations: map[string]string{
+			ocispec.AnnotationTitle: "data",
+			AnnotationUnpack:        "true",
+			AnnotationDigest:        digest.FromBytes(raw).String(),
+		},
+	}
+	fileContent := []byte("from file")
+	fileDesc := func(title string) ocispec.Descriptor {
+		return ocispec.Descriptor{
+			MediaType:   "test",
+			Digest:      digest.FromBytes(fileContent),
+			Size:        int64(len(fileContent)),
+			Annotations: map[string]string{ocispec.AnnotationTitle: title},
+		}
+	}
+
+	t.Run("file title under an unpacked directory", func(t *testing.T) {
+		workDir := t.TempDir()
+		s, err := New(workDir)
+		if err != nil {
+			t.Fatal("Store.New() error =", err)
+		}
+		defer s.Close()
+		ctx := context.Background()
+
+		if err := s.Push(ctx, layerDesc, bytes.NewReader(layer)); err != nil {
+			t.Fatal("Store.Push() error =", err)
+		}
+		err = s.Push(ctx, fileDesc("data/a.txt"), bytes.NewReader(fileContent))
+		if !errors.Is(err, ErrDuplicateName) {
+			t.Errorf("Store.Push() error = %v, want %v", err, ErrDuplicateName)
+		}
+		got, err := os.ReadFile(filepath.Join(workDir, "data", "a.txt"))
+		if err != nil {
+			t.Fatal("ReadFile() error =", err)
+		}
+		if string(got) != "from layer" {
+			t.Errorf("data/a.txt = %q, want %q", got, "from layer")
+		}
+
+		// a name that only shares a prefix with the directory is not nested
+		if err := s.Push(ctx, fileDesc("database.txt"), bytes.NewReader(fileContent)); err != nil {
+			t.Errorf("Store.Push() error = %v, want nil", err)
+		}
+	})
+
+	t.Run("unpacked directory over a pushed file", func(t *testing.T) {
+		s, err := New(t.TempDir())
+		if err != nil {
+			t.Fatal("Store.New() error =", err)
+		}
+		defer s.Close()
+		ctx := context.Background()
+
+		if err := s.Push(ctx, fileDesc("data/b.txt"), bytes.NewReader(fileContent)); err != nil {
+			t.Fatal("Store.Push() error =", err)
+		}
+		err = s.Push(ctx, layerDesc, bytes.NewReader(layer))
+		if !errors.Is(err, ErrDuplicateName) {
+			t.Errorf("Store.Push() error = %v, want %v", err, ErrDuplicateName)
+		}
+	})
+
+	t.Run("file title under an unpacked directory that does not clash", func(t *testing.T) {
+		s, err := New(t.TempDir())
+		if err != nil {
+			t.Fatal("Store.New() error =", err)
+		}
+		defer s.Close()
+		ctx := context.Background()
+
+		if err := s.Push(ctx, layerDesc, bytes.NewReader(layer)); err != nil {
+			t.Fatal("Store.Push() error =", err)
+		}
+		err = s.Push(ctx, fileDesc("data/extra.txt"), bytes.NewReader(fileContent))
+		if !errors.Is(err, ErrDuplicateName) {
+			t.Errorf("Store.Push() error = %v, want %v", err, ErrDuplicateName)
+		}
+	})
+
+	t.Run("file title under a pushed file", func(t *testing.T) {
+		s, err := New(t.TempDir())
+		if err != nil {
+			t.Fatal("Store.New() error =", err)
+		}
+		defer s.Close()
+		ctx := context.Background()
+
+		if err := s.Push(ctx, fileDesc("data"), bytes.NewReader(fileContent)); err != nil {
+			t.Fatal("Store.Push() error =", err)
+		}
+		err = s.Push(ctx, fileDesc("data/a.txt"), bytes.NewReader(fileContent))
+		if !errors.Is(err, ErrDuplicateName) {
+			t.Errorf("Store.Push() error = %v, want %v", err, ErrDuplicateName)
+		}
+	})
+
+	subRaw := createTar(t, []tarEntry{
+		{name: "data/sub/", mode: os.ModeDir | 0755},
+		{name: "data/sub/a.txt", content: "from sub layer", mode: 0644},
+	})
+	var subGz bytes.Buffer
+	subZw := gzip.NewWriter(&subGz)
+	if _, err := subZw.Write(subRaw); err != nil {
+		t.Fatal(err)
+	}
+	if err := subZw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	subLayer := subGz.Bytes()
+	subLayerDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageLayerGzip,
+		Digest:    digest.FromBytes(subLayer),
+		Size:      int64(len(subLayer)),
+		Annotations: map[string]string{
+			ocispec.AnnotationTitle: "data/sub",
+			AnnotationUnpack:        "true",
+			AnnotationDigest:        digest.FromBytes(subRaw).String(),
+		},
+	}
+	nestedRaw := createTar(t, []tarEntry{
+		{name: "data/", mode: os.ModeDir | 0755},
+		{name: "data/sub/", mode: os.ModeDir | 0755},
+		{name: "data/sub/a.txt", content: "from layer", mode: 0644},
+	})
+	var nestedGz bytes.Buffer
+	nestedZw := gzip.NewWriter(&nestedGz)
+	if _, err := nestedZw.Write(nestedRaw); err != nil {
+		t.Fatal(err)
+	}
+	if err := nestedZw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	nestedLayer := nestedGz.Bytes()
+	nestedLayerDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageLayerGzip,
+		Digest:    digest.FromBytes(nestedLayer),
+		Size:      int64(len(nestedLayer)),
+		Annotations: map[string]string{
+			ocispec.AnnotationTitle: "data",
+			AnnotationUnpack:        "true",
+			AnnotationDigest:        digest.FromBytes(nestedRaw).String(),
+		},
+	}
+
+	// Directories unpacked into one another overlay each other: the later
+	// layer wins.
+	t.Run("unpacked directory under an unpacked directory", func(t *testing.T) {
+		workDir := t.TempDir()
+		s, err := New(workDir)
+		if err != nil {
+			t.Fatal("Store.New() error =", err)
+		}
+		defer s.Close()
+		ctx := context.Background()
+
+		if err := s.Push(ctx, nestedLayerDesc, bytes.NewReader(nestedLayer)); err != nil {
+			t.Fatal("Store.Push() error =", err)
+		}
+		if err := s.Push(ctx, subLayerDesc, bytes.NewReader(subLayer)); err != nil {
+			t.Fatal("Store.Push() error =", err)
+		}
+		got, err := os.ReadFile(filepath.Join(workDir, "data", "sub", "a.txt"))
+		if err != nil {
+			t.Fatal("ReadFile() error =", err)
+		}
+		if string(got) != "from sub layer" {
+			t.Errorf("data/sub/a.txt = %q, want %q", got, "from sub layer")
+		}
+
+		// a file under the overlaid directories is still rejected
+		err = s.Push(ctx, fileDesc("data/sub/b.txt"), bytes.NewReader(fileContent))
+		if !errors.Is(err, ErrDuplicateName) {
+			t.Errorf("Store.Push() error = %v, want %v", err, ErrDuplicateName)
+		}
+	})
+
+	t.Run("unpacked directory over an unpacked directory", func(t *testing.T) {
+		workDir := t.TempDir()
+		s, err := New(workDir)
+		if err != nil {
+			t.Fatal("Store.New() error =", err)
+		}
+		defer s.Close()
+		ctx := context.Background()
+
+		if err := s.Push(ctx, subLayerDesc, bytes.NewReader(subLayer)); err != nil {
+			t.Fatal("Store.Push() error =", err)
+		}
+		if err := s.Push(ctx, nestedLayerDesc, bytes.NewReader(nestedLayer)); err != nil {
+			t.Fatal("Store.Push() error =", err)
+		}
+		got, err := os.ReadFile(filepath.Join(workDir, "data", "sub", "a.txt"))
+		if err != nil {
+			t.Fatal("ReadFile() error =", err)
+		}
+		if string(got) != "from layer" {
+			t.Errorf("data/sub/a.txt = %q, want %q", got, "from layer")
+		}
+	})
+}
+
+func TestStore_File_Push_DuplicateName_NestedTitle_InFlight(t *testing.T) {
+	raw := createTar(t, []tarEntry{
+		{name: "data/", mode: os.ModeDir | 0755},
+		{name: "data/a.txt", content: "from layer", mode: 0644},
+	})
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	if _, err := zw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	layer := gz.Bytes()
+	layerDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageLayerGzip,
+		Digest:    digest.FromBytes(layer),
+		Size:      int64(len(layer)),
+		Annotations: map[string]string{
+			ocispec.AnnotationTitle: "data",
+			AnnotationUnpack:        "true",
+			AnnotationDigest:        digest.FromBytes(raw).String(),
+		},
+	}
+	fileContent := []byte("from file")
+	fileDesc := ocispec.Descriptor{
+		MediaType:   "test",
+		Digest:      digest.FromBytes(fileContent),
+		Size:        int64(len(fileContent)),
+		Annotations: map[string]string{ocispec.AnnotationTitle: "data/b.txt"},
+	}
+
+	tests := []struct {
+		name          string
+		first         ocispec.Descriptor
+		firstContent  []byte
+		second        ocispec.Descriptor
+		secondContent []byte
+	}{
+		{
+			name:          "file title under a directory being unpacked",
+			first:         layerDesc,
+			firstContent:  layer,
+			second:        fileDesc,
+			secondContent: fileContent,
+		},
+		{
+			name:          "unpacked directory over a file being pushed",
+			first:         fileDesc,
+			firstContent:  fileContent,
+			second:        layerDesc,
+			secondContent: layer,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s, err := New(t.TempDir())
+			if err != nil {
+				t.Fatal("Store.New() error =", err)
+			}
+			defer s.Close()
+			ctx := context.Background()
+
+			reading := make(chan struct{})
+			resume := make(chan struct{})
+			firstErr := make(chan error, 1)
+			go func() {
+				firstErr <- s.Push(ctx, tt.first, &blockingReader{
+					reader:  bytes.NewReader(tt.firstContent),
+					reading: reading,
+					resume:  resume,
+				})
+			}()
+			<-reading
+
+			err = s.Push(ctx, tt.second, bytes.NewReader(tt.secondContent))
+			close(resume)
+			if !errors.Is(err, ErrDuplicateName) {
+				t.Errorf("Store.Push() error = %v, want %v", err, ErrDuplicateName)
+			}
+			if err := <-firstErr; err != nil {
+				t.Error("Store.Push() error =", err)
+			}
+		})
+
+		t.Run(tt.name+" that fails", func(t *testing.T) {
+			s, err := New(t.TempDir())
+			if err != nil {
+				t.Fatal("Store.New() error =", err)
+			}
+			defer s.Close()
+			ctx := context.Background()
+
+			corrupted := bytes.Repeat([]byte("x"), len(tt.firstContent))
+			if err := s.Push(ctx, tt.first, bytes.NewReader(corrupted)); err == nil {
+				t.Fatal("Store.Push() error = nil, want error")
+			}
+			if err := s.Push(ctx, tt.second, bytes.NewReader(tt.secondContent)); err != nil {
+				t.Error("Store.Push() error =", err)
+			}
+		})
+	}
+}
+
+type blockingReader struct {
+	reader  io.Reader
+	reading chan struct{}
+	resume  chan struct{}
+	once    sync.Once
+}
+
+func (r *blockingReader) Read(p []byte) (int, error) {
+	r.once.Do(func() {
+		close(r.reading)
+		<-r.resume
+	})
+	return r.reader.Read(p)
 }
 
 func TestStore_File_Push_ForceCAS(t *testing.T) {
