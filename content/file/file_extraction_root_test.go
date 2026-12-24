@@ -499,6 +499,42 @@ func TestStore_Dir_SymlinksInsideRoot(t *testing.T) {
 	}
 }
 
+// A store whose working directory is the root of the file system extracts
+// symlinks too. The title keeps every write inside the temp directory.
+func TestStore_Dir_SymlinkWithFilesystemRoot(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newTestStore(t, "/")
+	title := strings.TrimPrefix(dir, "/") + "/app"
+	layer := newUnpackLayer(t, title,
+		&tar.Header{Typeflag: tar.TypeDir, Name: title + "/", Mode: 0o755},
+		regularHeader(title+"/data.txt", 4),
+		symlinkHeader(title+"/link", "data.txt"),
+	)
+	if err := s.Push(t.Context(), layer.desc, bytes.NewReader(layer.blob)); err != nil {
+		t.Fatalf("Push() error = %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "app", "link")); err != nil || string(got) != "xxxx" {
+		t.Errorf("ReadFile(link) = %q, %v, want %q", got, err, "xxxx")
+	}
+
+	// A link that leaves its directory is still refused and removed.
+	title = strings.TrimPrefix(dir, "/") + "/bad"
+	layer = newUnpackLayer(t, title,
+		&tar.Header{Typeflag: tar.TypeDir, Name: title + "/", Mode: 0o755},
+		symlinkHeader(title+"/link", "mid/.."),
+		symlinkHeader(title+"/mid", "."),
+	)
+	if err := s.Push(t.Context(), layer.desc, bytes.NewReader(layer.blob)); !errors.Is(err, ErrPathTraversalDisallowed) {
+		t.Errorf("Push() error = %v, want %v", err, ErrPathTraversalDisallowed)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "bad", "link")); !os.IsNotExist(err) {
+		t.Errorf("Lstat(link) error = %v, want escaping symlink removed", err)
+	}
+}
+
 // A blob whose absolute title passes through a symlink planted by an earlier
 // unpack layer, then climbs out with "..", must not be written outside the
 // working directory. The title is inside the working directory as text, but
