@@ -83,6 +83,15 @@ const (
 // by file paths. Meanwhile, the file paths are mapped to a virtual CAS
 // where all metadata are stored in the memory.
 //
+// A pushed file must not overlap another pushed name: pushing a file whose
+// path lies inside the path of another pushed name, or a name whose path
+// contains a pushed file, fails with [ErrDuplicateName]. For example, "data"
+// unpacked as a directory and "data/a.txt" pushed as a file are rejected, even
+// when the contents would not clash, because the store cannot tell which push
+// writes last. Directories unpacked into one another, such as "a" and "a/b",
+// are allowed: layers are meant to overlay each other, and the symlinks of
+// every unpacked layer are checked again after each one.
+//
 // The contents that are not described by names are stored in a fallback storage,
 // which is a limited memory CAS by default.
 // As all the metadata are stored in the memory, the file store
@@ -155,6 +164,8 @@ type Store struct {
 	digestToPath    sync.Map         // map[digest.Digest]string
 	nameToStatus    sync.Map         // map[string]*nameStatus
 	tmpFiles        sync.Map         // map[string]bool
+	pushedMu        sync.Mutex       // protects pushedPaths
+	pushedPaths     map[string]bool  // write path of pushed names -> unpacked as a directory
 
 	symlinksLock sync.Mutex
 	symlinks     map[string]layerSymlink // symlinks of unpacked layers by path
@@ -408,12 +419,18 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 		return fmt.Errorf("failed to resolve path for writing: %w", err)
 	}
 
-	if dirAnnots.unpack && !s.SkipUnpack {
+	unpack := dirAnnots.unpack && !s.SkipUnpack
+	if err := s.reservePushedPath(name, target, unpack); err != nil {
+		return err
+	}
+
+	if unpack {
 		err = s.pushDir(name, target, expected, dirAnnots.checksumKey, dirAnnots.checksum, content)
 	} else {
 		err = s.pushFile(target, expected, content)
 	}
 	if err != nil {
+		s.releasePushedPath(target)
 		return err
 	}
 
@@ -421,6 +438,47 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 	status.exists = true
 	status.digest = expected.Digest
 	return nil
+}
+
+// reservePushedPath returns ErrDuplicateName if target lies inside, or
+// contains, a path that was pushed or is being pushed, and either of the two
+// is a file. Pushes run concurrently and in any order, so such an overlap is
+// rejected even when it would not overwrite a file. Directories unpacked into
+// one another are allowed, as layers are meant to overlay each other. Otherwise
+// it records target in the same critical section, so concurrent pushes cannot
+// both pass the check. Names that resolve to the same path are rejected by
+// status.
+func (s *Store) reservePushedPath(name, target string, unpack bool) error {
+	s.pushedMu.Lock()
+	defer s.pushedMu.Unlock()
+
+	for path, isDir := range s.pushedPaths {
+		if unpack && isDir {
+			continue
+		}
+		if isNestedPath(path, target) || isNestedPath(target, path) {
+			return fmt.Errorf("%s: overlaps %s: %w", name, path, ErrDuplicateName)
+		}
+	}
+	if s.pushedPaths == nil {
+		s.pushedPaths = make(map[string]bool)
+	}
+	s.pushedPaths[target] = unpack
+	return nil
+}
+
+// releasePushedPath removes the reservation of a push that failed.
+func (s *Store) releasePushedPath(target string) {
+	s.pushedMu.Lock()
+	defer s.pushedMu.Unlock()
+
+	delete(s.pushedPaths, target)
+}
+
+// isNestedPath returns true if path lies strictly inside the directory dir.
+// Both must be lexically clean.
+func isNestedPath(dir, path string) bool {
+	return strings.HasPrefix(path, dir+string(filepath.Separator))
 }
 
 // restoreDuplicates restores successor files with same content but different
