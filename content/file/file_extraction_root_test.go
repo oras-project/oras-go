@@ -535,6 +535,72 @@ func TestStore_Dir_SymlinkWithFilesystemRoot(t *testing.T) {
 	}
 }
 
+// A file title below an unpacked directory is a duplicate name when that
+// directory is the root of the file system too. The layer for it is empty.
+func TestStore_File_Push_DuplicateName_FilesystemRoot(t *testing.T) {
+	content := []byte("from file")
+	fileDesc := func(title string) ocispec.Descriptor {
+		return ocispec.Descriptor{
+			MediaType:   "test",
+			Digest:      digest.FromBytes(content),
+			Size:        int64(len(content)),
+			Annotations: map[string]string{ocispec.AnnotationTitle: title},
+		}
+	}
+	for _, name := range []string{"directory", "file system root"} {
+		// setup returns a store, a temp directory and its title prefix.
+		setup := func(t *testing.T) (s *Store, dir, prefix string) {
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if name == "directory" {
+				return newTestStore(t, dir), dir, ""
+			}
+			return newTestStore(t, "/"), dir, strings.TrimPrefix(dir, "/") + "/"
+		}
+
+		t.Run(name+"/file below the unpacked directory", func(t *testing.T) {
+			s, dir, prefix := setup(t)
+			layer := newUnpackLayer(t, ".")
+			if err := s.Push(t.Context(), layer.desc, bytes.NewReader(layer.blob)); err != nil {
+				t.Fatalf("Push(layer) error = %v", err)
+			}
+			if err := s.Push(t.Context(), fileDesc(prefix+"a.txt"), bytes.NewReader(content)); !errors.Is(err, ErrDuplicateName) {
+				t.Errorf("Push(a.txt) error = %v, want %v", err, ErrDuplicateName)
+			}
+			if _, err := os.Lstat(filepath.Join(dir, "a.txt")); !os.IsNotExist(err) {
+				t.Errorf("Lstat(a.txt) error = %v, want no file written", err)
+			}
+		})
+
+		t.Run(name+"/unpacked directory over the file", func(t *testing.T) {
+			s, _, prefix := setup(t)
+			if err := s.Push(t.Context(), fileDesc(prefix+"a.txt"), bytes.NewReader(content)); err != nil {
+				t.Fatalf("Push(a.txt) error = %v", err)
+			}
+			layer := newUnpackLayer(t, ".")
+			if err := s.Push(t.Context(), layer.desc, bytes.NewReader(layer.blob)); !errors.Is(err, ErrDuplicateName) {
+				t.Errorf("Push(layer) error = %v, want %v", err, ErrDuplicateName)
+			}
+		})
+
+		t.Run(name+"/file next to the unpacked directory", func(t *testing.T) {
+			s, dir, prefix := setup(t)
+			layer := newUnpackLayer(t, prefix+"app", regularHeader(prefix+"app/data.txt", 4))
+			if err := s.Push(t.Context(), layer.desc, bytes.NewReader(layer.blob)); err != nil {
+				t.Fatalf("Push(layer) error = %v", err)
+			}
+			if err := s.Push(t.Context(), fileDesc(prefix+"app.txt"), bytes.NewReader(content)); err != nil {
+				t.Errorf("Push(app.txt) error = %v", err)
+			}
+			if got, err := os.ReadFile(filepath.Join(dir, "app.txt")); err != nil || !bytes.Equal(got, content) {
+				t.Errorf("ReadFile(app.txt) = %q, %v, want %q", got, err, content)
+			}
+		})
+	}
+}
+
 // A blob whose absolute title passes through a symlink planted by an earlier
 // unpack layer, then climbs out with "..", must not be written outside the
 // working directory. The title is inside the working directory as text, but
