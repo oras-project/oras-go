@@ -119,8 +119,9 @@ func tarDirectory(ctx context.Context, root, prefix string, w io.Writer, modTime
 // directory dirRel inside root. dirPath is the absolute path of that
 // directory. Every file system operation goes through root, so no entry can
 // be created, modified or followed outside of it, even when a symlink is
-// planted concurrently, for example by another layer.
-func extractTarGzipIn(root *os.Root, dirRel, dirPath, dirName, gzPath, checksumKey, checksum string, buf []byte, preservePermissions bool, maxUnpackSize int64) (err error) {
+// planted concurrently, for example by another layer. The symlinks that were
+// extracted are appended to symlinks, also when the extraction fails.
+func extractTarGzipIn(root *os.Root, dirRel, dirPath, dirName, gzPath, checksumKey, checksum string, buf []byte, preservePermissions bool, maxUnpackSize int64, symlinks *[]extractedSymlink) (err error) {
 	// A non-empty checksum that cannot be parsed must not silently disable
 	// the verification of the tar stream.
 	var expectedDigest digest.Digest
@@ -167,7 +168,7 @@ func extractTarGzipIn(root *os.Root, dirRel, dirPath, dirName, gzPath, checksumK
 		r = &unpackLimitReader{r: r, budget: &unpackBudget{remain: maxUnpackSize, limited: true}}
 		entryBudget = &unpackBudget{remain: maxUnpackSize, limited: true}
 	}
-	if err := extractTarDirectoryIn(root, dirRel, dirPath, dirName, r, buf, preservePermissions, entryBudget); err != nil {
+	if err := extractTarDirectoryIn(root, dirRel, dirPath, dirName, r, buf, preservePermissions, entryBudget, symlinks); err != nil {
 		return err
 	}
 	if verifier != nil {
@@ -252,14 +253,13 @@ func (l *unpackLimitReader) Read(p []byte) (int, error) {
 // because the tree can change between a check and its use. Containment is
 // enforced by root, which resolves every path component by component and
 // refuses to leave the directory it was opened on.
-func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.Reader, buf []byte, preservePermissions bool, budget *unpackBudget) error {
+func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.Reader, buf []byte, preservePermissions bool, budget *unpackBudget, symlinks *[]extractedSymlink) error {
 	tr := tar.NewReader(r)
 	var dirModes []dirMode
-	var symlinks []extractedSymlink
 	var rechecked bool
 	defer func() {
-		if !rechecked && len(symlinks) > 0 {
-			_ = recheckSymlinks(root, dirPath, symlinks)
+		if !rechecked && len(*symlinks) > 0 {
+			_ = recheckSymlinks(root, dirPath, *symlinks)
 		}
 	}()
 	for {
@@ -267,7 +267,7 @@ func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.
 		if err != nil {
 			if err == io.EOF {
 				rechecked = true
-				if err := recheckSymlinks(root, dirPath, symlinks); err != nil {
+				if err := recheckSymlinks(root, dirPath, *symlinks); err != nil {
 					return err
 				}
 				return restoreDirModes(root, dirPath, dirModes)
@@ -330,7 +330,7 @@ func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.
 			}
 			// Re-check every link, not only dangling ones: a later entry can
 			// retarget a symlink this one resolves through.
-			symlinks = append(symlinks, extractedSymlink{name: name, target: target})
+			*symlinks = append(*symlinks, extractedSymlink{name: name, target: target})
 			// os.Chtimes and os.Chmod follow symlinks, so restoring the
 			// metadata of a symlink entry would modify its target, which may
 			// resolve outside the extraction root (GHSA-jh75-xv39-vhvx).

@@ -817,6 +817,57 @@ func TestRepository_ResumeBlobUpload_TokenRefreshOn401(t *testing.T) {
 	}
 }
 
+func TestRepository_BlobUpload_SourceError(t *testing.T) {
+	// io.ErrUnexpectedEOF is what a truncated HTTP response body or gzip stream
+	// returns. It must not be taken for the end of the content.
+	readErr := errors.New("read failed")
+	for _, tt := range []struct {
+		name       string
+		source     io.Reader
+		wantErr    error
+		wantOffset int64
+	}{
+		{"truncated within a chunk", io.MultiReader(strings.NewReader("hello"), &errReader{err: io.ErrUnexpectedEOF}), io.ErrUnexpectedEOF, 4},
+		{"truncated on a chunk boundary", io.MultiReader(strings.NewReader("hell"), &errReader{err: io.ErrUnexpectedEOF}), io.ErrUnexpectedEOF, 4},
+		{"truncated before the first byte", &errReader{err: io.ErrUnexpectedEOF}, io.ErrUnexpectedEOF, 0},
+		{"error with the last bytes of a chunk", &unsafeFinalErrorReader{data: []byte("hell"), err: readErr}, readErr, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			reg := &resumableTestRegistry{t: t}
+			srv := httptest.NewServer(reg.handler())
+			defer srv.Close()
+
+			up, err := newChunkedTestRepo(t, srv, 4).NewBlobUpload(ctx)
+			if err != nil {
+				t.Fatalf("NewBlobUpload() error = %v", err)
+			}
+			if err := up.Upload(ctx, tt.source); !errors.Is(err, tt.wantErr) {
+				t.Fatalf("Upload() error = %v, want %v", err, tt.wantErr)
+			}
+			if got := up.Offset(); got != tt.wantOffset {
+				t.Errorf("Offset() = %d, want %d", got, tt.wantOffset)
+			}
+			if reg.cancelled {
+				t.Error("session was cancelled on a source error")
+			}
+
+			// The session can still be completed from Offset.
+			blob := []byte("hello world")
+			if err := up.UploadFrom(ctx, bytes.NewReader(blob)); err != nil {
+				t.Fatalf("UploadFrom() error = %v", err)
+			}
+			desc := ocispec.Descriptor{Digest: digest.FromBytes(blob), Size: int64(len(blob))}
+			if err := up.Commit(ctx, desc); err != nil {
+				t.Fatalf("Commit() error = %v", err)
+			}
+			if !bytes.Equal(reg.uploaded, blob) {
+				t.Errorf("uploaded = %q, want %q", reg.uploaded, blob)
+			}
+		})
+	}
+}
+
 func TestRepository_ResumeBlobUpload_DigestAndSizeMismatches(t *testing.T) {
 	ctx := context.Background()
 

@@ -138,7 +138,7 @@ func TestStaticCredential_MixedCredential(t *testing.T) {
 	}
 }
 
-func TestStaticCredential_CaseSensitive(t *testing.T) {
+func TestStaticCredential_CaseInsensitive(t *testing.T) {
 	ctx := context.Background()
 	registry := "Example.Com:5000"
 	expectedCred := Credential{
@@ -148,7 +148,7 @@ func TestStaticCredential_CaseSensitive(t *testing.T) {
 
 	credFunc := StaticCredentialFunc(registry, expectedCred)
 
-	// Test exact match (case-sensitive)
+	// Test exact match
 	cred, err := credFunc(ctx, testResource(registry))
 	if err != nil {
 		t.Fatalf("StaticCredentialFunc() error = %v, want nil", err)
@@ -157,13 +157,13 @@ func TestStaticCredential_CaseSensitive(t *testing.T) {
 		t.Errorf("StaticCredentialFunc() = %+v, want %+v", cred, expectedCred)
 	}
 
-	// Test different case should not match
+	// Registry host names are case-insensitive, so a different case matches.
 	cred, err = credFunc(ctx, testResource("example.com:5000"))
 	if err != nil {
 		t.Fatalf("StaticCredentialFunc() error = %v, want nil", err)
 	}
-	if cred != EmptyCredential {
-		t.Errorf("StaticCredentialFunc() = %+v, want %+v", cred, EmptyCredential)
+	if cred != expectedCred {
+		t.Errorf("StaticCredentialFunc() = %+v, want %+v", cred, expectedCred)
 	}
 }
 
@@ -217,6 +217,30 @@ func TestStaticCredential_WithPort(t *testing.T) {
 			registry:    "docker.io:443",
 			hostport:    "registry-1.docker.io",
 			shouldMatch: true,
+		},
+		{
+			name:        "upper-case docker hub alias",
+			registry:    "DOCKER.IO",
+			hostport:    "docker.io",
+			shouldMatch: true,
+		},
+		{
+			name:        "mixed-case docker hub alias",
+			registry:    "Docker.io",
+			hostport:    "registry-1.docker.io",
+			shouldMatch: true,
+		},
+		{
+			name:        "mixed-case registry",
+			registry:    "Example.COM",
+			hostport:    "example.com",
+			shouldMatch: true,
+		},
+		{
+			name:        "mixed-case registry, other host",
+			registry:    "Example.COM",
+			hostport:    "example.com.evil.test",
+			shouldMatch: false,
 		},
 		{
 			name:        "non-default port in hostport",

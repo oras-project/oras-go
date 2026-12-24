@@ -999,8 +999,9 @@ func TestExtendedVerifyGraph_WithOptions(t *testing.T) {
 		if report.OK() {
 			t.Fatal("report.OK() = true, want false")
 		}
-		// none of the manifests of the roots descs[7] and descs[9] can be read
-		checkDescriptors(t, "report.Failed", failedDescriptors(report.Failed), g.descs, []int{7, 9})
+		// none of the manifests of the roots descs[7] and descs[9], nor of the
+		// start node descs[3] (always verified as a root), can be read
+		checkDescriptors(t, "report.Failed", failedDescriptors(report.Failed), g.descs, []int{3, 7, 9})
 		checkDescriptors(t, "report.Verified", report.Verified, g.descs, nil)
 		for _, f := range report.Failed {
 			if !errors.Is(f.Err, errdef.ErrSizeExceedsLimit) {
@@ -1413,8 +1414,10 @@ func TestExtendedVerifyGraph_DropsUnrelatedPredecessors(t *testing.T) {
 			t.Error("FindSuccessors called 0 times during verification, want > 0")
 		}
 		// descs[4] was accepted as a valid root referrer, and opts.FindSuccessors
-		// pruned the subject edge during verifyGraph.
-		checkDescriptors(t, "report.Verified", report.Verified, g.descs, []int{3, 4})
+		// pruned the subject edge during verifyGraph. The target is still
+		// verified because a start node is always a root, so a pruned edge
+		// cannot leave it unverified.
+		checkDescriptors(t, "report.Verified", report.Verified, g.descs, []int{0, 1, 2, 3, 4})
 	})
 
 	t.Run("confirms predecessors with concurrency 1 without deadlock", func(t *testing.T) {

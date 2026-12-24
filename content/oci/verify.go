@@ -97,13 +97,16 @@ type VerifyReport struct {
 	// Reason wraps [errdef.ErrNotFound] and names the referrer. A missing blob
 	// is reported here only: it is not also in Failed. A subject that is
 	// absent is not reported, since a referrer may legitimately outlive it.
+	// Neither is an absent foreign (non-distributable) layer, since Copy does
+	// not store it.
 	Missing []VerifyEntry
 	// Unreferenced lists blobs that are present and verified but not
 	// reachable, by the rule [Store.GC] applies: tagged manifests and what
-	// they reference, plus untagged referrers whose subject chain reaches a
-	// tagged manifest. An untagged manifest that is not such a referrer, and
-	// everything only it references, is unreferenced. This is exactly what GC
-	// would remove, among the blobs that verified. Reason is nil.
+	// they reference, plus untagged referrers whose subject chain reaches
+	// reachable content, and what they reference in turn. An untagged manifest
+	// that is not such a referrer, and everything only it references, is
+	// unreferenced. This is exactly what GC would remove, among the blobs that
+	// verified. Reason is nil.
 	//
 	// A blob that fails verification is in Failed even if nothing references
 	// it, never here. Unreferenced is empty when reachability could not be
@@ -122,8 +125,9 @@ type VerifyReport struct {
 	// false when index.json could not be read, when a manifest, an index or a
 	// descriptor stopped the walk (see Unverifiable), when a referenced blob
 	// is present but was not hashed (it is in Unverifiable, for example a
-	// directory, a symlink, or a blob of an unsupported digest algorithm), or
-	// when Verify stopped early due to context cancellation.
+	// directory, a symlink, or a blob of an unsupported digest algorithm), when
+	// its algorithm directory is a symlink, or when Verify
+	// stopped early due to context cancellation.
 	ReachabilityComplete bool
 }
 
@@ -253,9 +257,10 @@ func Verify(ctx context.Context, fsys fs.FS, opts VerifyOptions) (*VerifyReport,
 	}
 
 	// present holds the path of every entry the sweep found in a digest
-	// directory, whatever its kind, and unlisted the algorithm directories
-	// that could not be listed. Missing is computed against them. hashed holds
-	// the entries the sweep hashes, which end up in Verified or Failed.
+	// directory, or in place of one, whatever its kind, and unlisted the
+	// algorithm directories that could not be listed. Missing is computed
+	// against them. hashed holds the entries the sweep hashes, which end up in
+	// Verified or Failed.
 	present := make(map[string]struct{})
 	unlisted := make(map[string]error)
 	hashed := make(map[string]struct{})
@@ -267,6 +272,9 @@ func Verify(ctx context.Context, fsys fs.FS, opts VerifyOptions) (*VerifyReport,
 		}
 		algPath := path.Join(ocispec.ImageBlobsDir, algDir.Name())
 		if !algDir.IsDir() {
+			if !algDir.Type().IsRegular() {
+				present[algPath] = struct{}{} // may lead to blobs, unlike a regular file
+			}
 			acc.addUnverifiable(algPath, fmt.Errorf("expected a digest algorithm directory"))
 			continue
 		}
