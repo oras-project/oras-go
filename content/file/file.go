@@ -20,8 +20,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -80,6 +82,15 @@ const (
 // In the file store, the contents described by names are location-addressed
 // by file paths. Meanwhile, the file paths are mapped to a virtual CAS
 // where all metadata are stored in the memory.
+//
+// A pushed file must not overlap another pushed name: pushing a file whose
+// path lies inside the path of another pushed name, or a name whose path
+// contains a pushed file, fails with [ErrDuplicateName]. For example, "data"
+// unpacked as a directory and "data/a.txt" pushed as a file are rejected, even
+// when the contents would not clash, because the store cannot tell which push
+// writes last. Directories unpacked into one another, such as "a" and "a/b",
+// are allowed: layers are meant to overlay each other, and the symlinks of
+// every unpacked layer are checked again after each one.
 //
 // The contents that are not described by names are stored in a fallback storage,
 // which is a limited memory CAS by default.
@@ -153,10 +164,23 @@ type Store struct {
 	digestToPath    sync.Map         // map[digest.Digest]string
 	nameToStatus    sync.Map         // map[string]*nameStatus
 	tmpFiles        sync.Map         // map[string]bool
+	pushedMu        sync.Mutex       // protects pushedPaths
+	pushedPaths     map[string]bool  // write path of pushed names -> unpacked as a directory
+
+	symlinksLock sync.Mutex
+	symlinks     map[string]layerSymlink // symlinks of unpacked layers by path
 
 	fallbackStorage content.Storage
 	resolver        content.TagResolver
 	graph           *graph.Memory
+}
+
+// layerSymlink is a symlink extracted from an unpacked layer.
+type layerSymlink struct {
+	root    string // the directory name is relative to
+	name    string
+	target  string
+	dirPath string // the extraction directory the symlink must resolve inside
 }
 
 // nameStatus contains a flag indicating if a name exists, the digest of its
@@ -281,6 +305,9 @@ func (s *Store) Close() error {
 }
 
 // Fetch fetches the content identified by the descriptor.
+// It returns [content.ErrMismatchedDigest] if the size of the file on disk
+// differs from the size in the descriptor, for example because the file was
+// replaced after it was stored. A replacement of the same size is not detected.
 func (s *Store) Fetch(ctx context.Context, target ocispec.Descriptor) (io.ReadCloser, error) {
 	if s.isClosedSet() {
 		return nil, ErrStoreClosed
@@ -303,6 +330,17 @@ func (s *Store) Fetch(ctx context.Context, target ocispec.Descriptor) (io.ReadCl
 				return nil, fmt.Errorf("%s: %s: %w", target.Digest, target.MediaType, errdef.ErrNotFound)
 			}
 			return nil, err
+		}
+
+		// hashing the file on every fetch is too expensive, so only compare sizes
+		fi, err := fp.Stat()
+		if err != nil {
+			fp.Close()
+			return nil, err
+		}
+		if fi.Size() != target.Size {
+			fp.Close()
+			return nil, fmt.Errorf("%s: %s: %s has size %d, want %d: %w", target.Digest, target.MediaType, path, fi.Size(), target.Size, content.ErrMismatchedDigest)
 		}
 
 		return fp, nil
@@ -381,12 +419,18 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 		return fmt.Errorf("failed to resolve path for writing: %w", err)
 	}
 
-	if dirAnnots.unpack && !s.SkipUnpack {
+	unpack := dirAnnots.unpack && !s.SkipUnpack
+	if err := s.reservePushedPath(name, target, unpack); err != nil {
+		return err
+	}
+
+	if unpack {
 		err = s.pushDir(name, target, expected, dirAnnots.checksumKey, dirAnnots.checksum, content)
 	} else {
 		err = s.pushFile(target, expected, content)
 	}
 	if err != nil {
+		s.releasePushedPath(target)
 		return err
 	}
 
@@ -394,6 +438,47 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 	status.exists = true
 	status.digest = expected.Digest
 	return nil
+}
+
+// reservePushedPath returns ErrDuplicateName if target lies inside, or
+// contains, a path that was pushed or is being pushed, and either of the two
+// is a file. Pushes run concurrently and in any order, so such an overlap is
+// rejected even when it would not overwrite a file. Directories unpacked into
+// one another are allowed, as layers are meant to overlay each other. Otherwise
+// it records target in the same critical section, so concurrent pushes cannot
+// both pass the check. Names that resolve to the same path are rejected by
+// status.
+func (s *Store) reservePushedPath(name, target string, unpack bool) error {
+	s.pushedMu.Lock()
+	defer s.pushedMu.Unlock()
+
+	for path, isDir := range s.pushedPaths {
+		if unpack && isDir {
+			continue
+		}
+		if isNestedPath(path, target) || isNestedPath(target, path) {
+			return fmt.Errorf("%s: overlaps %s: %w", name, path, ErrDuplicateName)
+		}
+	}
+	if s.pushedPaths == nil {
+		s.pushedPaths = make(map[string]bool)
+	}
+	s.pushedPaths[target] = unpack
+	return nil
+}
+
+// releasePushedPath removes the reservation of a push that failed.
+func (s *Store) releasePushedPath(target string) {
+	s.pushedMu.Lock()
+	defer s.pushedMu.Unlock()
+
+	delete(s.pushedPaths, target)
+}
+
+// isNestedPath returns true if path lies strictly inside the directory dir.
+// Both must be lexically clean.
+func isNestedPath(dir, path string) bool {
+	return strings.HasPrefix(path, dir+string(filepath.Separator))
 }
 
 // restoreDuplicates restores successor files with same content but different
@@ -705,10 +790,104 @@ func (s *Store) pushDir(name, target string, expected ocispec.Descriptor, checks
 
 	buf := bufPool.Get().(*[]byte)
 	defer bufPool.Put(buf)
-	if err := extractTarGzipIn(root, dirRel, target, name, gzPath, checksumKey, checksum, *buf, s.PreservePermissions, s.MaxUnpackSize); err != nil {
-		return fmt.Errorf("failed to extract tar to %s: %w", target, err)
+	var symlinks []extractedSymlink
+	if err = extractTarGzipIn(root, dirRel, target, name, gzPath, checksumKey, checksum, *buf, s.PreservePermissions, s.MaxUnpackSize, &symlinks); err != nil {
+		err = fmt.Errorf("failed to extract tar to %s: %w", target, err)
 	}
-	return nil
+	// A layer that failed halfway may already have replaced a symlink.
+	if linkErr := s.recheckLayerSymlinks(root, target, symlinks); linkErr != nil {
+		return errors.Join(err, linkErr)
+	}
+	return err
+}
+
+// recheckLayerSymlinks records the symlinks that a layer extracted to dirPath,
+// then re-validates those of every layer unpacked so far. A later layer can
+// replace a symlink that a link of an earlier layer resolves through, so that
+// the earlier link points outside its extraction directory. Such a link is
+// removed.
+func (s *Store) recheckLayerSymlinks(root *os.Root, dirPath string, extracted []extractedSymlink) error {
+	s.symlinksLock.Lock()
+	defer s.symlinksLock.Unlock()
+
+	if s.symlinks == nil {
+		s.symlinks = make(map[string]layerSymlink)
+	}
+	for _, l := range extracted {
+		// a missing target means the link was removed or replaced since
+		if target, err := root.Readlink(l.name); err == nil {
+			s.symlinks[filepath.Join(root.Name(), l.name)] = layerSymlink{
+				root:    root.Name(),
+				name:    l.name,
+				target:  target,
+				dirPath: dirPath,
+			}
+		}
+	}
+
+	// Removing a link changes how the links that go through it resolve. Find
+	// every escaping link before removing any, so that none is left dangling,
+	// and repeat, as a link can also start to escape because of a removal.
+	var errs []error
+	links := maps.Clone(s.symlinks)
+	for {
+		escaping := escapingSymlinks(links)
+		if len(escaping) == 0 {
+			return errors.Join(errs...)
+		}
+		for _, path := range escaping {
+			l := links[path]
+			delete(links, path)
+			errs = append(errs, fmt.Errorf("symlink %q to %q: %w", path, l.target, ErrPathTraversalDisallowed))
+			if err := removeLayerSymlink(l); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+}
+
+// escapingSymlinks returns the sorted paths of the links that resolve outside
+// their extraction directory.
+func escapingSymlinks(links map[string]layerSymlink) []string {
+	var paths []string
+	for path, l := range links {
+		// A link that was replaced belongs to the layer that replaced it. One
+		// that cannot be resolved, for example because it is below a regular
+		// file or an unreadable directory, does not lead anywhere.
+		if target, err := os.Readlink(path); err != nil || target != l.target {
+			continue
+		}
+		if err := checkResolvedLinkEscape(l.dirPath, path); errors.Is(err, ErrPathTraversalDisallowed) {
+			paths = append(paths, path)
+		}
+	}
+	slices.Sort(paths)
+	return paths
+}
+
+// removeLayerSymlink removes l without following a symlink out of its root.
+func removeLayerSymlink(l layerSymlink) error {
+	root, err := os.OpenRoot(l.root)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	err = removeSymlinkIn(root, l.name)
+	if !errors.Is(err, os.ErrPermission) {
+		return err
+	}
+	// The layer may have left the directory of the link read-only. Give the
+	// owner access for the removal, then restore the mode.
+	dir := filepath.Dir(l.name)
+	fi, err := root.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if err := root.Chmod(dir, fi.Mode()|0700); err != nil {
+		return err
+	}
+	return errors.Join(removeSymlinkIn(root, l.name), root.Chmod(dir, fi.Mode()))
 }
 
 // openExtractionRoot opens the directory that bounds the extraction of a

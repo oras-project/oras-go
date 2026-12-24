@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -32,6 +33,7 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3/content"
 	"github.com/oras-project/oras-go/v3/errdef"
+	"github.com/oras-project/oras-go/v3/internal/docker"
 )
 
 // layoutBuilder assembles an OCI layout in memory.
@@ -259,6 +261,128 @@ func TestVerify_Reachability_AbsentSubjectIsNotMissing(t *testing.T) {
 	report := b.verify()
 	wantPaths(t, "Missing", report.Missing)
 	wantPaths(t, "Unreferenced", report.Unreferenced)
+}
+
+func TestVerify_Reachability_AbsentForeignLayerIsNotMissing(t *testing.T) {
+	for _, mediaType := range []string{
+		ocispec.MediaTypeImageLayerNonDistributable,
+		ocispec.MediaTypeImageLayerNonDistributableGzip,
+		ocispec.MediaTypeImageLayerNonDistributableZstd,
+		docker.MediaTypeForeignLayer,
+	} {
+		t.Run(mediaType, func(t *testing.T) {
+			b := newLayoutBuilder(t)
+			config := b.blob(ocispec.MediaTypeImageConfig, []byte("config"))
+			layer := b.blob(ocispec.MediaTypeImageLayer, []byte("layer"))
+			foreign := ocispec.Descriptor{MediaType: mediaType, Digest: digestOf([]byte("elsewhere")), Size: 9}
+			b.tag(b.manifest(config, nil, foreign, layer), "v1")
+
+			report := b.verify()
+			wantPaths(t, "Missing", report.Missing)
+			wantPaths(t, "Unreferenced", report.Unreferenced)
+			wantPaths(t, "Unverifiable", report.Unverifiable)
+			if !report.OK() {
+				t.Error("OK() = false, want true")
+			}
+		})
+	}
+}
+
+func TestVerify_Reachability_UncheckedForeignLayer(t *testing.T) {
+	foreign := ocispec.Descriptor{MediaType: docker.MediaTypeForeignLayer, Digest: digestOf([]byte("elsewhere")), Size: 9}
+	malformed := foreign
+	malformed.Digest = "sha256:short"
+	for _, tt := range []struct {
+		name  string
+		layer ocispec.Descriptor
+		files fstest.MapFS
+	}{
+		{"present but not a regular file", foreign, fstest.MapFS{filePathOf(foreign): {Mode: fs.ModeDir}}},
+		{"malformed digest", malformed, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newLayoutBuilder(t)
+			maps.Copy(b.files, tt.files)
+			config := b.blob(ocispec.MediaTypeImageConfig, []byte("config"))
+			b.tag(b.manifest(config, nil, tt.layer), "v1")
+
+			report := b.verify()
+			wantPaths(t, "Missing", report.Missing)
+			if len(report.Unverifiable) != 1 || report.ReachabilityComplete {
+				t.Errorf("Unverifiable = %v, ReachabilityComplete = %v, want 1 entry and false", entryPaths(report.Unverifiable), report.ReachabilityComplete)
+			}
+		})
+	}
+}
+
+// TestVerify_Reachability_AlgorithmDirIsNotADirectory: what a symlink in place
+// of an algorithm directory holds is unchecked, so nothing under it counts as
+// absent.
+func TestVerify_Reachability_AlgorithmDirIsNotADirectory(t *testing.T) {
+	const algPath = "blobs/sha512"
+	dgst := digest.SHA512.FromString("elsewhere")
+	for _, tt := range []struct {
+		name     string
+		manifest func(b *layoutBuilder, config ocispec.Descriptor) ocispec.Descriptor
+		wantOK   bool
+	}{
+		{"foreign layer", func(b *layoutBuilder, config ocispec.Descriptor) ocispec.Descriptor {
+			return b.manifest(config, nil, ocispec.Descriptor{MediaType: docker.MediaTypeForeignLayer, Digest: dgst, Size: 9})
+		}, false},
+		{"ordinary layer", func(b *layoutBuilder, config ocispec.Descriptor) ocispec.Descriptor {
+			return b.manifest(config, nil, ocispec.Descriptor{MediaType: ocispec.MediaTypeImageLayer, Digest: dgst, Size: 9})
+		}, false},
+		{"subject", func(b *layoutBuilder, config ocispec.Descriptor) ocispec.Descriptor {
+			return b.manifest(config, &ocispec.Descriptor{MediaType: ocispec.MediaTypeImageManifest, Digest: dgst, Size: 9})
+		}, false},
+		{"not referenced", func(b *layoutBuilder, config ocispec.Descriptor) ocispec.Descriptor {
+			return b.manifest(config, nil)
+		}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newLayoutBuilder(t)
+			b.files[algPath] = &fstest.MapFile{Data: []byte("elsewhere"), Mode: fs.ModeSymlink}
+			b.tag(tt.manifest(b, b.blob(ocispec.MediaTypeImageConfig, []byte("config"))), "v1")
+
+			report := b.verify()
+			mustContainPath(t, report.Unverifiable, algPath)
+			wantPaths(t, "Missing", report.Missing)
+			if report.OK() != tt.wantOK || report.ReachabilityComplete != tt.wantOK {
+				t.Errorf("OK() = %v, ReachabilityComplete = %v, want %v", report.OK(), report.ReachabilityComplete, tt.wantOK)
+			}
+		})
+	}
+}
+
+func TestVerify_Reachability_AlgorithmDirIsARegularFile(t *testing.T) {
+	dgst := digest.SHA512.FromString("elsewhere")
+	layer := ocispec.Descriptor{MediaType: ocispec.MediaTypeImageLayer, Digest: dgst, Size: 9}
+	foreign := ocispec.Descriptor{MediaType: docker.MediaTypeForeignLayer, Digest: dgst, Size: 9}
+
+	b := newLayoutBuilder(t)
+	b.files["blobs/sha512"] = &fstest.MapFile{Data: []byte("elsewhere")}
+	config := b.blob(ocispec.MediaTypeImageConfig, []byte("config"))
+	b.tag(b.manifest(config, nil, foreign), "foreign")
+	report := b.verify()
+	mustContainPath(t, report.Unverifiable, "blobs/sha512")
+	if !report.OK() {
+		t.Error("OK() = false with an absent foreign layer, want true")
+	}
+
+	b.tag(b.manifest(config, nil, layer), "ordinary")
+	wantPaths(t, "Missing", b.verify().Missing, layer)
+}
+
+func TestVerify_Reachability_MissingLayerAlsoForeign(t *testing.T) {
+	b := newLayoutBuilder(t)
+	config := b.blob(ocispec.MediaTypeImageConfig, []byte("config"))
+	layer := ocispec.Descriptor{MediaType: ocispec.MediaTypeImageLayer, Digest: digestOf([]byte("lost")), Size: 4}
+	foreign := layer
+	foreign.MediaType = docker.MediaTypeForeignLayer
+	b.tag(b.manifest(config, nil, foreign, layer), "v1")
+
+	report := b.verify()
+	wantPaths(t, "Missing", report.Missing, layer)
 }
 
 func TestVerify_Reachability_PresentSubjectMissingLayer(t *testing.T) {

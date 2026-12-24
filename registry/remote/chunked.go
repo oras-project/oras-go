@@ -32,6 +32,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/errutil"
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/urlutil"
 )
 
 // headerOCIChunkMinLength is the response header a registry uses to advertise
@@ -121,6 +122,9 @@ func (s *blobStore) pushChunked(ctx context.Context, expected ocispec.Descriptor
 		// The session never opened; no bytes consumed, fallback is safe.
 		return fmt.Errorf("%w: %w", errChunkedUploadNotStarted, err)
 	}
+	// The upload location is chosen by the registry; have the auth client
+	// reject one that points into a blocked address range.
+	ctx = urlutil.WithRegistryOrigin(ctx, up.origin)
 
 	// Digest with the descriptor's own algorithm, not the canonical one. The
 	// allowlist is checked before the digester is built, so an algorithm this
@@ -242,17 +246,13 @@ func (s *blobStore) uploadChunks(ctx context.Context, up *chunkedUpload, content
 			cancelAt(up.location)
 			return err
 		}
-		n, readErr := io.ReadFull(content, buf)
-		if readErr == io.EOF {
-			// Clean end of stream on a chunk boundary.
-			up.buf = buf
-			return nil
-		}
-		if readErr != nil && readErr != io.ErrUnexpectedEOF {
+		n, readErr := readChunk(content, buf)
+		if readErr != nil && readErr != io.EOF {
 			cancelAt(up.location)
 			return fmt.Errorf("chunked blob push: failed to read content after %d bytes: %w", up.offset, readErr)
 		}
 		if n == 0 {
+			// Clean end of stream on a chunk boundary.
 			up.buf = buf
 			return nil
 		}
@@ -308,6 +308,19 @@ func (s *blobStore) uploadChunks(ctx context.Context, up *chunkedUpload, content
 		}
 		up.advance(next, buf[:n])
 	}
+}
+
+// readChunk reads from r until buf is full or r returns an error, which is
+// returned as is. io.ReadFull would report the end of r within a chunk as
+// io.ErrUnexpectedEOF, which is also what a truncated source returns, such as
+// an HTTP response body or a gzip stream that was cut short.
+func readChunk(r io.Reader, buf []byte) (n int, err error) {
+	for n < len(buf) && err == nil {
+		var read int
+		read, err = r.Read(buf[n:])
+		n += read
+	}
+	return n, err
 }
 
 // resyncUpload asks the registry how much of the session at location it has

@@ -2,6 +2,7 @@
 
 Owners:
   - Andrew Block (@sabre1041)
+  - Manan Agarwal (@thisis-manan)
   - Shiwei Zhang (@shizhMSFT)
   - Terry Howe (@TerryHowe)
 

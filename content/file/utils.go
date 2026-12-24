@@ -119,8 +119,9 @@ func tarDirectory(ctx context.Context, root, prefix string, w io.Writer, modTime
 // directory dirRel inside root. dirPath is the absolute path of that
 // directory. Every file system operation goes through root, so no entry can
 // be created, modified or followed outside of it, even when a symlink is
-// planted concurrently, for example by another layer.
-func extractTarGzipIn(root *os.Root, dirRel, dirPath, dirName, gzPath, checksumKey, checksum string, buf []byte, preservePermissions bool, maxUnpackSize int64) (err error) {
+// planted concurrently, for example by another layer. The symlinks that were
+// extracted are appended to symlinks, also when the extraction fails.
+func extractTarGzipIn(root *os.Root, dirRel, dirPath, dirName, gzPath, checksumKey, checksum string, buf []byte, preservePermissions bool, maxUnpackSize int64, symlinks *[]extractedSymlink) (err error) {
 	// A non-empty checksum that cannot be parsed must not silently disable
 	// the verification of the tar stream.
 	var expectedDigest digest.Digest
@@ -167,7 +168,7 @@ func extractTarGzipIn(root *os.Root, dirRel, dirPath, dirName, gzPath, checksumK
 		r = &unpackLimitReader{r: r, budget: &unpackBudget{remain: maxUnpackSize, limited: true}}
 		entryBudget = &unpackBudget{remain: maxUnpackSize, limited: true}
 	}
-	if err := extractTarDirectoryIn(root, dirRel, dirPath, dirName, r, buf, preservePermissions, entryBudget); err != nil {
+	if err := extractTarDirectoryIn(root, dirRel, dirPath, dirName, r, buf, preservePermissions, entryBudget, symlinks); err != nil {
 		return err
 	}
 	if verifier != nil {
@@ -252,13 +253,23 @@ func (l *unpackLimitReader) Read(p []byte) (int, error) {
 // because the tree can change between a check and its use. Containment is
 // enforced by root, which resolves every path component by component and
 // refuses to leave the directory it was opened on.
-func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.Reader, buf []byte, preservePermissions bool, budget *unpackBudget) error {
+func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.Reader, buf []byte, preservePermissions bool, budget *unpackBudget, symlinks *[]extractedSymlink) error {
 	tr := tar.NewReader(r)
 	var dirModes []dirMode
+	var rechecked bool
+	defer func() {
+		if !rechecked && len(*symlinks) > 0 {
+			_ = recheckSymlinks(root, dirPath, *symlinks)
+		}
+	}()
 	for {
 		header, err := tr.Next()
 		if err != nil {
 			if err == io.EOF {
+				rechecked = true
+				if err := recheckSymlinks(root, dirPath, *symlinks); err != nil {
+					return err
+				}
 				return restoreDirModes(root, dirPath, dirModes)
 			}
 			return err
@@ -317,6 +328,9 @@ func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.
 			if err := makeSymlinkIn(root, name, target, dirPath, filePath); err != nil {
 				return err
 			}
+			// Re-check every link, not only dangling ones: a later entry can
+			// retarget a symlink this one resolves through.
+			*symlinks = append(*symlinks, extractedSymlink{name: name, target: target})
 			// os.Chtimes and os.Chmod follow symlinks, so restoring the
 			// metadata of a symlink entry would modify its target, which may
 			// resolve outside the extraction root (GHSA-jh75-xv39-vhvx).
@@ -562,6 +576,121 @@ func makeDirIn(root *os.Root, name string, perm os.FileMode) error {
 	return root.MkdirAll(name, perm.Perm())
 }
 
+type extractedSymlink struct {
+	name   string
+	target string
+}
+
+// recheckSymlinks re-validates all extracted symlinks once the full archive has
+// been extracted. Later archive entries can populate or retarget intermediate
+// symlinks in a way that causes an earlier link to resolve outside the
+// extraction directory.
+func recheckSymlinks(root *os.Root, dirPath string, links []extractedSymlink) error {
+	rootDir := filepath.Clean(root.Name())
+	var errs []error
+	for _, l := range links {
+		clean := filepath.ToSlash(filepath.Clean(l.name))
+		if filepath.IsAbs(l.name) || clean == ".." || strings.HasPrefix(clean, "../") {
+			return ErrPathTraversalDisallowed
+		}
+		linkPath := filepath.Join(rootDir, l.name)
+		if !strings.HasPrefix(linkPath, rootDir+string(filepath.Separator)) {
+			return ErrPathTraversalDisallowed
+		}
+		fi, err := root.Lstat(l.name)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		if err := checkResolvedLinkEscape(dirPath, linkPath); err != nil {
+			_ = root.Remove(l.name)
+			errs = append(errs, fmt.Errorf("symlink %q to %q: %w", l.name, l.target, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// checkResolvedLinkEscape is checkLinkEscape for a link that may still be
+// dangling: it resolves the link as far as it exists instead of accepting it.
+func checkResolvedLinkEscape(base, link string) error {
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		return err
+	}
+	hops := 0
+	realLink, _, err := resolvePartial(link, &hops)
+	if err != nil {
+		return err
+	}
+	return checkRelWithinBase(realBase, realLink)
+}
+
+// resolvePartial resolves the absolute path p component by component, the way
+// the kernel does, up to the first component that does not exist, and appends
+// the rest verbatim. complete reports whether every component existed. A ".."
+// after a missing component is rejected: what it climbs out of is not known
+// until a later write creates that component.
+func resolvePartial(p string, hops *int) (resolved string, complete bool, err error) {
+	vol := filepath.VolumeName(p)
+	cur := vol + string(filepath.Separator)
+	parts := strings.Split(filepath.ToSlash(p[len(vol):]), "/")
+	for i, c := range parts {
+		switch c {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, c)
+		fi, err := os.Lstat(next)
+		if errors.Is(err, fs.ErrNotExist) {
+			return finishPartial(cur, parts[i:])
+		}
+		if err != nil {
+			return "", false, err
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", false, err
+		}
+		*hops++
+		if *hops > 40 {
+			return "", false, ErrPathTraversalDisallowed
+		}
+		if !filepath.IsAbs(target) {
+			// Concatenate rather than Join: Join would clean ".." lexically.
+			target = cur + string(filepath.Separator) + target
+		}
+		cur, complete, err = resolvePartial(target, hops)
+		if err != nil {
+			return "", false, err
+		}
+		if !complete {
+			return finishPartial(cur, parts[i+1:])
+		}
+	}
+	return cur, true, nil
+}
+
+func finishPartial(cur string, rest []string) (string, bool, error) {
+	for _, r := range rest {
+		if r == ".." {
+			return "", false, ErrPathTraversalDisallowed
+		}
+	}
+	return filepath.Join(append([]string{cur}, rest...)...), false, nil
+}
+
 // makeSymlinkIn creates the symlink name inside root, pointing to target. An
 // existing file or symlink at name is replaced, as tar does. An existing
 // directory is not: replacing a directory with a link would redirect whatever
@@ -603,7 +732,8 @@ func makeSymlinkIn(root *os.Root, name, target, dirPath, link string) error {
 
 // checkLinkEscape returns ErrPathTraversalDisallowed if the symlink link,
 // resolved the way the kernel resolves it, points outside base. A dangling
-// link is accepted: it is checked when a write goes through it.
+// link is accepted: it is checked when a write goes through it and re-checked
+// once extraction completes.
 func checkLinkEscape(base, link string) error {
 	realLink, err := filepath.EvalSymlinks(link)
 	if err != nil {
@@ -616,6 +746,10 @@ func checkLinkEscape(base, link string) error {
 	if err != nil {
 		return err
 	}
+	return checkRelWithinBase(realBase, realLink)
+}
+
+func checkRelWithinBase(realBase, realLink string) error {
 	rel, err := filepath.Rel(realBase, realLink)
 	if err != nil {
 		return ErrPathTraversalDisallowed

@@ -65,11 +65,7 @@ func requestResource(req *http.Request) properties.Resource {
 // mapped back to the name it is addressed by. Resource.Host() maps it back for
 // dialing.
 func canonicalRegistry(host string) string {
-	host = strings.ToLower(host)
-	if host == "registry-1.docker.io" {
-		return "docker.io"
-	}
-	return host
+	return urlutil.CanonicalRegistry(host)
 }
 
 // repositoryFromPath returns the repository named by a distribution API path,
