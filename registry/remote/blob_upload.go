@@ -34,6 +34,7 @@ import (
 	"github.com/oras-project/oras-go/v3/internal/ioutil"
 	"github.com/oras-project/oras-go/v3/registry/remote/auth"
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/errutil"
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/urlutil"
 	"github.com/oras-project/oras-go/v3/registry/remote/properties"
 )
 
@@ -97,6 +98,9 @@ func (r *Repository) NewBlobUpload(ctx context.Context) (*BlobUpload, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The upload location is chosen by the registry; have the auth client
+	// reject one that points into a blocked address range.
+	ctx = urlutil.WithRegistryOrigin(ctx, up.origin)
 	if up.chunk > chunkSize && up.chunk > maxChunkMinLength {
 		s.cancelUpload(ctx, up.location)
 		return nil, fmt.Errorf("chunked blob upload: advertised minimum chunk size %d exceeds limit %d", up.chunk, maxChunkMinLength)
@@ -126,6 +130,10 @@ func (r *Repository) NewBlobUpload(ctx context.Context) (*BlobUpload, error) {
 // If the registry reports that the upload session has expired or does not exist
 // (HTTP 404), the returned error wraps [errdef.ErrNotFound].
 //
+// location is treated as chosen by the registry: like an upload location in
+// [Repository.Push], it is rejected if it is on another host that is, or
+// resolves to, an address in the auth client's BlockedRealmPrefixes.
+//
 // Reference: https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#resuming-a-failed-upload
 func (r *Repository) ResumeBlobUpload(ctx context.Context, location string) (*BlobUpload, error) {
 	if err := r.checkPolicy(ctx, ""); err != nil {
@@ -139,6 +147,10 @@ func (r *Repository) ResumeBlobUpload(ctx context.Context, location string) (*Bl
 	if err != nil {
 		return nil, err
 	}
+	// The location was handed out by the registry, as is any Location the
+	// status response returns; have the auth client reject one that points
+	// into a blocked address range.
+	ctx = urlutil.WithRegistryOrigin(ctx, originURL)
 
 	var reqCtx context.Context
 	if sameHost {
@@ -404,6 +416,9 @@ func (u *BlobUpload) Cancel(ctx context.Context) error {
 // withPushScope hints the scope the session needs. A challenge may name only
 // pull, so without the hint a token fetched mid-session could not push.
 func (u *BlobUpload) withPushScope(ctx context.Context) context.Context {
+	// The upload location is chosen by the registry; have the auth client
+	// reject one that points into a blocked address range.
+	ctx = urlutil.WithRegistryOrigin(ctx, u.up.origin)
 	ctx = auth.AppendRepositoryScope(ctx, u.store.repo.reference(), auth.ActionPull, auth.ActionPush)
 	if loc := u.up.currentLocation(); !sameUploadHost(loc, u.up.origin) {
 		ctx = appendUploadHostScope(ctx, loc)

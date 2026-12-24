@@ -29,6 +29,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sync"
 	"time"
 
@@ -897,8 +898,9 @@ func (s *Store) gcIndex(ctx context.Context) (*resolver.Memory, *graph.Memory, e
 // [resolver.Memory.Map]: a tag maps to its descriptor, and an entry whose key is
 // the digest of its descriptor is an untagged manifest. The reachable content is
 // the tagged manifests and what they reference, plus the untagged manifests
-// whose chain of subjects reaches one of those. An untagged manifest that is not
-// such a referrer is not reachable.
+// whose chain of subjects reaches content that is already reachable, and what
+// they reference in turn. An untagged manifest that is not such a referrer is
+// not reachable.
 func gcReachable(ctx context.Context, fetcher content.Fetcher, refMap map[string]ocispec.Descriptor) (*resolver.Memory, *graph.Memory, error) {
 	tagResolver := resolver.NewMemory()
 	graph := graph.NewMemory()
@@ -922,15 +924,31 @@ func gcReachable(ctx context.Context, fetcher content.Fetcher, refMap map[string
 		tagged.Add(desc.Digest)
 	}
 
+	// keepReferrer adds an untagged referrer, and what it references, to the
+	// reachable content.
+	keepReferrer := func(desc ocispec.Descriptor) error {
+		if err := tagResolver.Tag(ctx, deleteAnnotationRefName(desc), desc.Digest.String()); err != nil {
+			return err
+		}
+		return graph.IndexAll(ctx, fetcher, descriptor.Plain(desc))
+	}
+
 	// index referrer manifests
+	type unreachedReferrer struct {
+		desc ocispec.Descriptor
+		// subjects is the chain of subjects of desc.
+		subjects []ocispec.Descriptor
+	}
+	var pending []unreachedReferrer
 	for ref, desc := range refMap {
 		if ref != desc.Digest.String() || tagged.Contains(desc.Digest) {
 			continue
 		}
 		// check if the referrers manifest can traverse to the existing graph
-		subject := &desc
-		for {
-			next, err := manifestutil.Subject(ctx, fetcher, *subject)
+		var subjects []ocispec.Descriptor
+		var reached bool
+		for subject := desc; !reached; {
+			next, err := manifestutil.Subject(ctx, fetcher, subject)
 			if err != nil {
 				if errors.Is(err, errdef.ErrNotFound) {
 					// The manifest or a subject in its chain is missing; the
@@ -942,18 +960,36 @@ func gcReachable(ctx context.Context, fetcher content.Fetcher, refMap map[string
 			if next == nil {
 				break
 			}
-			if graph.Exists(*next) {
-				if err := tagResolver.Tag(ctx, deleteAnnotationRefName(desc), desc.Digest.String()); err != nil {
-					return nil, nil, err
-				}
-				plain := descriptor.Plain(desc)
-				if err := graph.IndexAll(ctx, fetcher, plain); err != nil {
-					return nil, nil, err
-				}
-				break
-			}
-			subject = next
+			subjects = append(subjects, *next)
+			reached = graph.Exists(*next)
+			subject = *next
 		}
+		if reached {
+			if err := keepReferrer(desc); err != nil {
+				return nil, nil, err
+			}
+		} else if len(subjects) > 0 {
+			pending = append(pending, unreachedReferrer{desc, subjects})
+		}
+	}
+	// A referrer that is kept can bring in the subject of another one, for
+	// example when it is an index that lists the subject. Check the rest again
+	// until nothing is added, so that the result does not depend on the
+	// iteration order of refMap.
+	for added := true; added; {
+		added = false
+		var unreached []unreachedReferrer
+		for _, referrer := range pending {
+			if !slices.ContainsFunc(referrer.subjects, graph.Exists) {
+				unreached = append(unreached, referrer)
+				continue
+			}
+			if err := keepReferrer(referrer.desc); err != nil {
+				return nil, nil, err
+			}
+			added = true
+		}
+		pending = unreached
 	}
 	// Keep digest references for manifests reachable from tagged roots and
 	// referrers, so saving the rebuilt index preserves their descriptors.
