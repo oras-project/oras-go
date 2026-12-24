@@ -141,6 +141,12 @@ type Client struct {
 	// RFC 1918, IPv6 unique-local, and carrier-grade NAT addresses are
 	// allowed by default. Strict mode is
 	// append(DefaultBlockedRealmPrefixes(), PrivateRealmPrefixes()...).
+	//
+	// The same denylist applies to the target of every HTTP redirect the
+	// registry sends. A redirect is allowed if it keeps the hostname of the
+	// first request, or if that request was itself sent to a blocked address
+	// (a registry on loopback may redirect to loopback). A redirect from https
+	// to http is always rejected.
 	BlockedRealmPrefixes []netip.Prefix
 }
 
@@ -181,6 +187,13 @@ func (c *Client) sendRedirectSafe(req *http.Request, refuseCrossOriginBody bool)
 	clientCopy := *client
 	checkRedirect := client.CheckRedirect
 	clientCopy.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		// Token requests (refuseCrossOriginBody) are validated against the
+		// registry URL by realmRedirectGuard instead.
+		if len(via) > 0 && !refuseCrossOriginBody {
+			if err := validateRedirectTarget(req, via, c.BlockedRealmPrefixes); err != nil {
+				return err
+			}
+		}
 		if len(via) > 0 && leftOrigin(via, req) {
 			if refuseCrossOriginBody && req.Body != nil && req.Body != http.NoBody {
 				return fmt.Errorf("%s %q: refusing to resend a token request body to another origin", req.Method, req.URL.Redacted())
@@ -433,20 +446,30 @@ func validateRealm(ctx context.Context, realm string, registryURL *url.URL, pref
 	if registryURL != nil && strings.EqualFold(host, registryURL.Hostname()) {
 		return nil
 	}
-	prefixes = resolveBlockedPrefixes(prefixes)
+	if reason := blockedHostReason(ctx, host, resolveBlockedPrefixes(prefixes)); reason != "" {
+		return fmt.Errorf("bearer realm host %q %s", host, reason)
+	}
+	return nil
+}
+
+// blockedHostReason reports why host is a blocked destination: it is, or
+// resolves to, an address in prefixes. It returns "" if host is allowed.
+// IPv4-mapped, NAT64, and 6to4 addresses are unwrapped before matching. A host
+// name that cannot be resolved is allowed; see validateRealm.
+func blockedHostReason(ctx context.Context, host string, prefixes []netip.Prefix) string {
 	if len(prefixes) == 0 {
-		return nil
+		return ""
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
 		if prefix, ok := blockedPrefix(addr, prefixes); ok {
-			return fmt.Errorf("bearer realm host %q is %s, in blocked prefix %s", host, unwrapRealmAddr(addr), prefix)
+			return fmt.Sprintf("is %s, in blocked prefix %s", unwrapRealmAddr(addr), prefix)
 		}
-		return nil
+		return ""
 	}
 	addrs, err := lookupIPAddr(ctx, host)
 	if err != nil {
-		// Do not reject on lookup failure; see the function comment.
-		return nil
+		// Do not reject on lookup failure; see validateRealm.
+		return ""
 	}
 	for _, ipAddr := range addrs {
 		addr, ok := netip.AddrFromSlice(ipAddr.IP)
@@ -454,8 +477,61 @@ func validateRealm(ctx context.Context, realm string, registryURL *url.URL, pref
 			continue
 		}
 		if prefix, ok := blockedPrefix(addr, prefixes); ok {
-			return fmt.Errorf("bearer realm host %q resolves to %s, in blocked prefix %s", host, unwrapRealmAddr(addr), prefix)
+			return fmt.Sprintf("resolves to %s, in blocked prefix %s", unwrapRealmAddr(addr), prefix)
 		}
+	}
+	return ""
+}
+
+// validateRegistryTarget rejects a destination that the registry chose for
+// the client, such as the target of a redirect, when it would have the client
+// reach an address only the client itself can reach:
+//
+//   - schemes other than http or https,
+//   - http once https was used (TLS downgrade),
+//   - hosts that are, or resolve to, an address in prefixes (nil uses
+//     DefaultBlockedRealmPrefixes; an empty non-nil slice blocks nothing).
+//
+// origin is the request that led to target. The address check is skipped
+// when target has the same hostname as origin, and when origin is itself in
+// a blocked prefix: a registry the user reaches on loopback may redirect to
+// loopback without gaining anything. Private addresses are not blocked by
+// default, so a registry may still redirect to an internal host reachable
+// over a VPN. The check does not defend against DNS rebinding.
+func validateRegistryTarget(ctx context.Context, target, origin *url.URL, usedHTTPS bool, prefixes []netip.Prefix) error {
+	switch target.Scheme {
+	case "https":
+		// always allowed
+	case "http":
+		if usedHTTPS {
+			return fmt.Errorf("destination %q uses http but https was used before", target.Redacted())
+		}
+	default:
+		return fmt.Errorf("destination %q uses unsupported scheme %q", target.Redacted(), target.Scheme)
+	}
+	if strings.EqualFold(target.Hostname(), origin.Hostname()) {
+		return nil
+	}
+	prefixes = resolveBlockedPrefixes(prefixes)
+	if blockedHostReason(ctx, origin.Hostname(), prefixes) != "" {
+		return nil
+	}
+	if reason := blockedHostReason(ctx, target.Hostname(), prefixes); reason != "" {
+		return fmt.Errorf("destination host %q %s", target.Hostname(), reason)
+	}
+	return nil
+}
+
+// validateRedirectTarget applies validateRegistryTarget to a redirect hop,
+// measured against the first request of the chain. The hop is rejected as a
+// downgrade if any earlier hop used https.
+func validateRedirectTarget(req *http.Request, via []*http.Request, prefixes []netip.Prefix) error {
+	usedHTTPS := false
+	for _, r := range via {
+		usedHTTPS = usedHTTPS || r.URL.Scheme == "https"
+	}
+	if err := validateRegistryTarget(req.Context(), req.URL, via[0].URL, usedHTTPS, prefixes); err != nil {
+		return fmt.Errorf("redirect rejected: %w", err)
 	}
 	return nil
 }

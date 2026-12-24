@@ -223,14 +223,30 @@ func findRoots(ctx context.Context, storage content.ReadOnlyGraphStorage, node o
 
 		// The current node has predecessor nodes, which means it is NOT a root node.
 		// Push the predecessor nodes to the stack and keep finding from there.
+		pushed := false
 		for _, predecessor := range predecessors {
 			predecessorKey := descriptor.FromOCI(predecessor)
 			if !visited.Contains(predecessorKey) {
 				// push the predecessor node with increased depth
 				stack.Push(copyutil.NodeInfo{Node: predecessor, Depth: current.Depth + 1})
+				pushed = true
 			}
 		}
+		// If every predecessor was already visited, the predecessors may
+		// form a cycle back to this node (e.g. a registry listing a node
+		// as its own referrer), in which case no root would ever reach
+		// it. Treat the node as a root so its sub-DAG is not dropped.
+		if !pushed {
+			addRoot(currentKey, currentNode)
+		}
 	}
+
+	// Always include the start node as a root. Predecessors may come from an
+	// untrusted source (e.g. a registry's referrers API) that lists
+	// descriptors which do not actually reference the start node, so the
+	// start node cannot rely on being reached from another root. Nodes
+	// shared between roots are handled once by the caller's status tracker.
+	addRoot(descriptor.FromOCI(node), node)
 
 	roots := make([]ocispec.Descriptor, 0, len(rootMap))
 	for _, root := range rootMap {

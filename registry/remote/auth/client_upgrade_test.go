@@ -164,6 +164,7 @@ func TestClient_Do_HTTPSUpgradeBoundaries(t *testing.T) {
 		urls     []string
 		host     string
 		wantAuth bool
+		wantErr  string
 	}{
 		{name: "standard ports", urls: []string{initial, target}, wantAuth: true},
 		{name: "explicit standard ports", urls: []string{
@@ -181,7 +182,7 @@ func TestClient_Do_HTTPSUpgradeBoundaries(t *testing.T) {
 		{name: "host detour", urls: []string{initial, "http://other.example.com/v2/team/image/manifests/latest", target}},
 		{name: "port detour", urls: []string{initial, "http://registry.example.com:8080/v2/team/image/manifests/latest", target}},
 		{name: "repository detour", urls: []string{initial, "http://registry.example.com/v2/other/image/manifests/latest", target}, wantAuth: true},
-		{name: "HTTPS downgrade", urls: []string{initial, target, "http://registry.example.com/v2/team/image/manifests/next", "https://registry.example.com/v2/team/image/manifests/next"}},
+		{name: "HTTPS downgrade", urls: []string{initial, target, "http://registry.example.com/v2/team/image/manifests/next", "https://registry.example.com/v2/team/image/manifests/next"}, wantErr: "uses http but https was used before"},
 		{name: "userinfo", urls: []string{initial, "https://user:password@registry.example.com/v2/team/image/manifests/latest"}},
 		{name: "overridden host", urls: []string{initial, target}, host: "other.example.com"},
 	}
@@ -234,6 +235,16 @@ func TestClient_Do_HTTPSUpgradeBoundaries(t *testing.T) {
 				req.Host = tt.host
 			}
 			resp, err := client.Do(req)
+			if tt.wantErr != "" {
+				if err == nil {
+					resp.Body.Close()
+					t.Fatalf("Client.Do() error = nil, want %q", tt.wantErr)
+				}
+				if !strings.Contains(err.Error(), tt.wantErr) || credentialsResolved != 0 {
+					t.Errorf("Client.Do() error = %v, credential lookups = %d, want %q and 0", err, credentialsResolved, tt.wantErr)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
