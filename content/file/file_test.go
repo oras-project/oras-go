@@ -1824,6 +1824,8 @@ func TestStore_File_Push_DuplicateName_NestedTitle(t *testing.T) {
 		},
 	}
 
+	// Directories unpacked into one another overlay each other: the later
+	// layer wins.
 	t.Run("unpacked directory under an unpacked directory", func(t *testing.T) {
 		workDir := t.TempDir()
 		s, err := New(workDir)
@@ -1836,16 +1838,21 @@ func TestStore_File_Push_DuplicateName_NestedTitle(t *testing.T) {
 		if err := s.Push(ctx, nestedLayerDesc, bytes.NewReader(nestedLayer)); err != nil {
 			t.Fatal("Store.Push() error =", err)
 		}
-		err = s.Push(ctx, subLayerDesc, bytes.NewReader(subLayer))
-		if !errors.Is(err, ErrDuplicateName) {
-			t.Errorf("Store.Push() error = %v, want %v", err, ErrDuplicateName)
+		if err := s.Push(ctx, subLayerDesc, bytes.NewReader(subLayer)); err != nil {
+			t.Fatal("Store.Push() error =", err)
 		}
 		got, err := os.ReadFile(filepath.Join(workDir, "data", "sub", "a.txt"))
 		if err != nil {
 			t.Fatal("ReadFile() error =", err)
 		}
-		if string(got) != "from layer" {
-			t.Errorf("data/sub/a.txt = %q, want %q", got, "from layer")
+		if string(got) != "from sub layer" {
+			t.Errorf("data/sub/a.txt = %q, want %q", got, "from sub layer")
+		}
+
+		// a file under the overlaid directories is still rejected
+		err = s.Push(ctx, fileDesc("data/sub/b.txt"), bytes.NewReader(fileContent))
+		if !errors.Is(err, ErrDuplicateName) {
+			t.Errorf("Store.Push() error = %v, want %v", err, ErrDuplicateName)
 		}
 	})
 
@@ -1861,16 +1868,15 @@ func TestStore_File_Push_DuplicateName_NestedTitle(t *testing.T) {
 		if err := s.Push(ctx, subLayerDesc, bytes.NewReader(subLayer)); err != nil {
 			t.Fatal("Store.Push() error =", err)
 		}
-		err = s.Push(ctx, nestedLayerDesc, bytes.NewReader(nestedLayer))
-		if !errors.Is(err, ErrDuplicateName) {
-			t.Errorf("Store.Push() error = %v, want %v", err, ErrDuplicateName)
+		if err := s.Push(ctx, nestedLayerDesc, bytes.NewReader(nestedLayer)); err != nil {
+			t.Fatal("Store.Push() error =", err)
 		}
 		got, err := os.ReadFile(filepath.Join(workDir, "data", "sub", "a.txt"))
 		if err != nil {
 			t.Fatal("ReadFile() error =", err)
 		}
-		if string(got) != "from sub layer" {
-			t.Errorf("data/sub/a.txt = %q, want %q", got, "from sub layer")
+		if string(got) != "from layer" {
+			t.Errorf("data/sub/a.txt = %q, want %q", got, "from layer")
 		}
 	})
 }
