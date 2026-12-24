@@ -81,6 +81,12 @@ const (
 // by file paths. Meanwhile, the file paths are mapped to a virtual CAS
 // where all metadata are stored in the memory.
 //
+// Names are pushed to separate paths: pushing a name whose path lies inside
+// the path of another pushed name, or contains it, fails with
+// [ErrDuplicateName]. This applies to files and unpacked directories alike,
+// for example "data" and "data/a.txt", even when the contents would not
+// clash, because the store cannot tell which push writes last.
+//
 // The contents that are not described by names are stored in a fallback storage,
 // which is a limited memory CAS by default.
 // As all the metadata are stored in the memory, the file store
@@ -154,7 +160,7 @@ type Store struct {
 	nameToStatus    sync.Map         // map[string]*nameStatus
 	tmpFiles        sync.Map         // map[string]bool
 	pushedMu        sync.Mutex       // protects pushedPaths
-	pushedPaths     map[string]bool  // write path of pushed names -> unpacked as a directory
+	pushedPaths     map[string]bool  // write paths of pushed names
 
 	fallbackStorage content.Storage
 	resolver        content.TagResolver
@@ -398,7 +404,7 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 	}
 
 	unpack := dirAnnots.unpack && !s.SkipUnpack
-	if err := s.reservePushedPath(name, target, unpack); err != nil {
+	if err := s.reservePushedPath(name, target); err != nil {
 		return err
 	}
 
@@ -418,29 +424,30 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 	return nil
 }
 
-// reservePushedPath returns ErrDuplicateName if writing to target would
-// overlap a path that was pushed, or is being pushed: target lies inside a
-// directory that was unpacked, or, when target is unpacked as a directory, a
-// pushed file lies inside it. Otherwise it records target in the same critical
-// section, so concurrent pushes cannot both pass the check. Directories
-// unpacked into one another are allowed, as layers are meant to overlay each
-// other. Names that resolve to the same path are rejected by status.
-func (s *Store) reservePushedPath(name, target string, unpack bool) error {
+// reservePushedPath returns ErrDuplicateName if target lies inside, or
+// contains, a path that was pushed or is being pushed, whether as a file or as
+// an unpacked directory. Pushes run concurrently and in any order, so any
+// overlap is rejected, not only one that would overwrite a file. Otherwise it
+// records target in the same critical section, so concurrent pushes cannot
+// both pass the check. Names that resolve to the same path are rejected by
+// status.
+func (s *Store) reservePushedPath(name, target string) error {
 	s.pushedMu.Lock()
 	defer s.pushedMu.Unlock()
 
-	for path, isDir := range s.pushedPaths {
-		if (!unpack && isDir && isNestedPath(path, target)) || (unpack && !isDir && isNestedPath(target, path)) {
+	for path := range s.pushedPaths {
+		if isNestedPath(path, target) || isNestedPath(target, path) {
 			return fmt.Errorf("%s: overlaps %s: %w", name, path, ErrDuplicateName)
 		}
 	}
 	if s.pushedPaths == nil {
 		s.pushedPaths = make(map[string]bool)
 	}
-	s.pushedPaths[target] = unpack
+	s.pushedPaths[target] = true
 	return nil
 }
 
+// releasePushedPath removes the reservation of a push that failed.
 func (s *Store) releasePushedPath(target string) {
 	s.pushedMu.Lock()
 	defer s.pushedMu.Unlock()
