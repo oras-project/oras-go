@@ -576,6 +576,13 @@ func makeDirIn(root *os.Root, name string, perm os.FileMode) error {
 	return root.MkdirAll(name, perm.Perm())
 }
 
+// dirPrefix returns the prefix of every path inside dir, which must be lexically
+// clean. Only the root of a file system already ends with a separator.
+func dirPrefix(dir string) string {
+	sep := string(filepath.Separator)
+	return strings.TrimSuffix(dir, sep) + sep
+}
+
 type extractedSymlink struct {
 	name   string
 	target string
@@ -587,6 +594,7 @@ type extractedSymlink struct {
 // extraction directory.
 func recheckSymlinks(root *os.Root, dirPath string, links []extractedSymlink) error {
 	rootDir := filepath.Clean(root.Name())
+	rootPrefix := dirPrefix(rootDir)
 	var errs []error
 	for _, l := range links {
 		clean := filepath.ToSlash(filepath.Clean(l.name))
@@ -594,7 +602,7 @@ func recheckSymlinks(root *os.Root, dirPath string, links []extractedSymlink) er
 			return ErrPathTraversalDisallowed
 		}
 		linkPath := filepath.Join(rootDir, l.name)
-		if !strings.HasPrefix(linkPath, rootDir+string(filepath.Separator)) {
+		if !strings.HasPrefix(linkPath, rootPrefix) {
 			return ErrPathTraversalDisallowed
 		}
 		fi, err := root.Lstat(l.name)
