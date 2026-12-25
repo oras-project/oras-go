@@ -23,6 +23,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3/registry/remote/policy"
+	"github.com/oras-project/oras-go/v3/registry/remote/properties"
 )
 
 // inPolicyEvaluationKey is a context key set while the policy verifies an
@@ -187,11 +188,20 @@ func (r *Repository) checkDescriptorPolicy(ctx context.Context, desc ocispec.Des
 
 // policyImageReference builds the policy image reference for the given
 // caller reference, falling back to the repository reference when empty.
+//
+// The policy is evaluated against the name the caller used. When a
+// registries.conf location rewrite changed the registry or repository, that
+// is the source reference rather than the rewritten location, which is used
+// only for network requests.
 func (r *Repository) policyImageReference(reference string) policy.ImageReference {
-	repoRef := r.Reference()
+	repoRef := r.policyRepositoryReference()
 	ref := repoRef.String()
 	if reference != "" {
 		if parsed, err := r.ParseReference(reference); err == nil {
+			// ParseReference re-roots the reference onto the rewritten
+			// location; evaluate it under the source name instead.
+			parsed.Registry = repoRef.Registry
+			parsed.Repository = repoRef.Repository
 			// Policy verifiers historically receive the digest without a tag.
 			if parsed.Digest != "" {
 				parsed.Tag = ""
@@ -206,6 +216,18 @@ func (r *Repository) policyImageReference(reference string) policy.ImageReferenc
 		Scope:     repoRef.Registry + "/" + repoRef.Repository,
 		Reference: ref,
 	}
+}
+
+// policyRepositoryReference returns the repository reference the policy is
+// evaluated against: the source reference before a location rewrite when one
+// is set, otherwise the repository reference.
+func (r *Repository) policyRepositoryReference() properties.Reference {
+	repoRef := r.Reference()
+	if r.sourceReference.Registry != "" && r.sourceReference.Repository != "" {
+		repoRef.Registry = r.sourceReference.Registry
+		repoRef.Repository = r.sourceReference.Repository
+	}
+	return repoRef
 }
 
 // policyDigest returns the digest carried by reference, if any.
