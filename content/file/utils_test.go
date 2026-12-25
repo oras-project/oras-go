@@ -472,6 +472,85 @@ func Test_extractTarDirectory(t *testing.T) {
 	}
 }
 
+// Test_recheckSymlinks checks that a link is accepted or refused in the same
+// way for every spelling of the root, the root of the file system included.
+func Test_recheckSymlinks(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirPath := filepath.Join(dir, "a")
+	for _, d := range []string{dirPath, filepath.Join(dir, "ab")} {
+		if err := os.Mkdir(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "file.txt"), []byte("test"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sep := string(filepath.Separator)
+	roots := []struct {
+		name string
+		path string
+	}{
+		{"file system root", filepath.VolumeName(dir) + sep},
+		{"directory", dir},
+		{"directory with trailing separator", dir + sep},
+	}
+	links := []struct {
+		name    string
+		target  string
+		wantErr error
+	}{
+		{"inside", "file.txt", nil},
+		{"dangling", "missing.txt", nil},
+		{"parent", "..", ErrPathTraversalDisallowed},
+		{"sibling with the same prefix", filepath.Join("..", "ab", "file.txt"), ErrPathTraversalDisallowed},
+	}
+	for _, r := range roots {
+		for _, l := range links {
+			t.Run(r.name+"/"+l.name, func(t *testing.T) {
+				root, err := os.OpenRoot(r.path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer root.Close()
+				link := filepath.Join(dirPath, "link")
+				if err := os.Symlink(l.target, link); err != nil {
+					t.Skip("symlinks not available:", err)
+				}
+				defer os.Remove(link)
+				name, err := filepath.Rel(r.path, link)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				err = recheckSymlinks(root, dirPath, []extractedSymlink{{name: name, target: l.target}})
+				if !errors.Is(err, l.wantErr) {
+					t.Errorf("recheckSymlinks() error = %v, want %v", err, l.wantErr)
+				}
+				_, err = os.Lstat(link)
+				if removed := os.IsNotExist(err); removed != (l.wantErr != nil) {
+					t.Errorf("link removed = %v, want %v", removed, l.wantErr != nil)
+				}
+			})
+		}
+
+		t.Run(r.name+"/name outside the root", func(t *testing.T) {
+			root, err := os.OpenRoot(r.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			for _, name := range []string{"..", filepath.Join("..", "ab", "link"), filepath.Join(dir, "ab", "link")} {
+				if err := recheckSymlinks(root, dirPath, []extractedSymlink{{name: name}}); !errors.Is(err, ErrPathTraversalDisallowed) {
+					t.Errorf("recheckSymlinks(%q) error = %v, want %v", name, err, ErrPathTraversalDisallowed)
+				}
+			}
+		})
+	}
+}
+
 func Test_extractTarDirectory_HardLink(t *testing.T) {
 	t.Run("hard link with a good path should be extracted", func(t *testing.T) {
 		tempDir := t.TempDir()
