@@ -376,7 +376,7 @@ func (s *Store) releasePushedPath(target string) {
 // isNestedPath returns true if path lies strictly inside the directory dir.
 // Both must be lexically clean.
 func isNestedPath(dir, path string) bool {
-	return strings.HasPrefix(path, dir+string(filepath.Separator))
+	return path != dir && strings.HasPrefix(path, dirPrefix(dir))
 }
 
 // restoreDuplicates restores successor files with same content but different
