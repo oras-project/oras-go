@@ -32,6 +32,7 @@ import (
 	"github.com/oras-project/oras-go/v3/content"
 	"github.com/oras-project/oras-go/v3/errdef"
 	"github.com/oras-project/oras-go/v3/registry"
+	"github.com/oras-project/oras-go/v3/registry/remote/errcode"
 )
 
 func Test_BlobStore_FetchAt(t *testing.T) {
@@ -228,41 +229,45 @@ func Test_BlobStore_FetchAt_BadResponse(t *testing.T) {
 		body         []byte
 		digestHeader string
 		wantErr      error
-		wantAnyErr   bool
 	}{
 		{
 			name:         "wrong start",
 			status:       http.StatusPartialContent,
 			contentRange: "bytes 0-10/11",
 			body:         blob[offset:],
-			wantAnyErr:   true,
+			wantErr:      errdef.ErrRangeNotSupported,
 		},
 		{
 			name:         "wrong end",
 			status:       http.StatusPartialContent,
 			contentRange: "bytes 6-9/11",
 			body:         blob[offset:],
-			wantAnyErr:   true,
+			wantErr:      errdef.ErrRangeNotSupported,
 		},
 		{
 			name:         "wrong total",
 			status:       http.StatusPartialContent,
 			contentRange: "bytes 6-10/12",
 			body:         blob[offset:],
-			wantAnyErr:   true,
+			wantErr:      errdef.ErrRangeNotSupported,
 		},
 		{
 			name:         "missing Content-Range",
 			status:       http.StatusPartialContent,
 			contentRange: "",
 			body:         blob[offset:],
-			wantAnyErr:   true,
+			wantErr:      errdef.ErrRangeNotSupported,
 		},
 		{
-			name:       "range ignored",
-			status:     http.StatusOK,
-			body:       blob,
-			wantAnyErr: true,
+			name:    "range ignored",
+			status:  http.StatusOK,
+			body:    blob,
+			wantErr: errdef.ErrRangeNotSupported,
+		},
+		{
+			name:    "range not satisfiable",
+			status:  http.StatusRequestedRangeNotSatisfiable,
+			wantErr: errdef.ErrRangeNotSupported,
 		},
 		{
 			name:    "not found",
@@ -327,12 +332,8 @@ func Test_BlobStore_FetchAt_BadResponse(t *testing.T) {
 				if !errors.Is(err, tt.wantErr) {
 					t.Fatalf("FetchAt() error = %v, want %v", err, tt.wantErr)
 				}
-				return
-			}
-			if tt.wantAnyErr {
-				if err == nil {
-					rc.Close()
-					t.Fatal("FetchAt() error = nil, want error")
+				if got, want := errors.Is(err, errdef.ErrRangeNotSupported), tt.wantErr == errdef.ErrRangeNotSupported; got != want {
+					t.Fatalf("FetchAt() error = %v, wraps ErrRangeNotSupported = %v, want %v", err, got, want)
 				}
 				return
 			}
@@ -342,6 +343,123 @@ func Test_BlobStore_FetchAt_BadResponse(t *testing.T) {
 			rc.Close()
 		})
 	}
+}
+
+// Test_BlobStore_FetchAt_ErrorResponse checks that the error response of the
+// registry stays available, and that only a 416 is reported as an unsupported
+// range.
+func Test_BlobStore_FetchAt_ErrorResponse(t *testing.T) {
+	blobDesc := ocispec.Descriptor{
+		MediaType: "test",
+		Digest:    digest.FromString("hello world"),
+		Size:      11,
+	}
+	tests := []struct {
+		status    int
+		wantRange bool
+	}{
+		{status: http.StatusRequestedRangeNotSatisfiable, wantRange: true},
+		{status: http.StatusBadRequest},
+		{status: http.StatusUnauthorized},
+		{status: http.StatusForbidden},
+		{status: http.StatusInternalServerError},
+	}
+	for _, tt := range tests {
+		t.Run(http.StatusText(tt.status), func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(`{"errors":[{"code":"TEST","message":"test message"}]}`))
+			}))
+			defer ts.Close()
+
+			repo := newFetchAtRepository(t, ts)
+			repo.Registry.Client = http.DefaultClient // no retries
+			_, err := repo.FetchAt(t.Context(), blobDesc, 6)
+			var respErr *errcode.ErrorResponse
+			if !errors.As(err, &respErr) || respErr.StatusCode != tt.status || len(respErr.Errors) != 1 {
+				t.Fatalf("FetchAt() error = %v, want an ErrorResponse of status %d with its error", err, tt.status)
+			}
+			if got := errors.Is(err, errdef.ErrRangeNotSupported); got != tt.wantRange {
+				t.Errorf("FetchAt() error = %v, wraps ErrRangeNotSupported = %v, want %v", err, got, tt.wantRange)
+			}
+		})
+	}
+}
+
+// Test_BlobStore_FetchAt_NotRangeError checks that failures other than an
+// unsupported range are not reported as one.
+func Test_BlobStore_FetchAt_NotRangeError(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		panic(http.ErrAbortHandler)
+	}))
+	defer ts.Close()
+	repo := newFetchAtRepository(t, ts)
+	repo.Registry.Client = http.DefaultClient // no retries
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	dgst := digest.FromString("hello world")
+
+	tests := []struct {
+		name    string
+		ctx     context.Context
+		digest  digest.Digest
+		offset  int64
+		wantErr error
+	}{
+		{name: "connection dropped", ctx: t.Context(), digest: dgst, offset: 6},
+		{name: "canceled", ctx: canceled, digest: dgst, offset: 6, wantErr: context.Canceled},
+		{name: "invalid offset", ctx: t.Context(), digest: dgst, offset: 12},
+		{name: "unsupported digest algorithm", ctx: t.Context(), digest: "sha999:abcd", offset: 6, wantErr: errdef.ErrUnsupported},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := repo.FetchAt(tt.ctx, ocispec.Descriptor{Digest: tt.digest, Size: 11}, tt.offset)
+			if err == nil || (tt.wantErr != nil && !errors.Is(err, tt.wantErr)) {
+				t.Fatalf("FetchAt() error = %v, want %v", err, tt.wantErr)
+			}
+			if errors.Is(err, errdef.ErrRangeNotSupported) {
+				t.Errorf("FetchAt() error = %v, should not wrap ErrRangeNotSupported", err)
+			}
+		})
+	}
+}
+
+func TestRepository_FetchAt_MirrorIgnoresRange(t *testing.T) {
+	blob := []byte("hello world")
+	blobDesc := ocispec.Descriptor{Digest: digest.FromBytes(blob), Size: int64(len(blob))}
+	const offset int64 = 6
+	ignoresRange := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(blob)
+	}))
+	defer ignoresRange.Close()
+	servesRange := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Range", "bytes 6-10/11")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(blob[offset:])
+	}))
+	defer servesRange.Close()
+
+	newMirrored := func(primary *httptest.Server) *Repository {
+		repo := newFetchAtRepository(t, primary)
+		repo.mirrors = []mirrorRepository{{Repository: newFetchAtRepository(t, ignoresRange), pullFromMirror: PullFromMirrorAll}}
+		return repo
+	}
+
+	t.Run("primary serves the range", func(t *testing.T) {
+		rc, err := newMirrored(servesRange).FetchAt(t.Context(), blobDesc, offset)
+		if err != nil {
+			t.Fatalf("FetchAt() error = %v", err)
+		}
+		defer rc.Close()
+		if got, err := io.ReadAll(rc); err != nil || !bytes.Equal(got, blob[offset:]) {
+			t.Errorf("FetchAt() = %q, %v, want %q", got, err, blob[offset:])
+		}
+	})
+	t.Run("primary ignores the range", func(t *testing.T) {
+		if _, err := newMirrored(ignoresRange).FetchAt(t.Context(), blobDesc, offset); !errors.Is(err, errdef.ErrRangeNotSupported) {
+			t.Errorf("FetchAt() error = %v, want %v", err, errdef.ErrRangeNotSupported)
+		}
+	})
 }
 
 func newFetchAtRepository(t *testing.T, ts *httptest.Server) *Repository {

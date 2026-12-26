@@ -512,6 +512,11 @@ func (r *Repository) fetch(ctx context.Context, target ocispec.Descriptor) (io.R
 // configured, they are tried in order before the primary.
 // A partial read cannot be verified against target.Digest by itself; the
 // caller must hash any prefix already held together with the remainder.
+//
+// An error wrapping [errdef.ErrRangeNotSupported] is returned if the registry
+// ignores the requested range, answers with 416 Range Not Satisfiable, or
+// returns a missing or mismatched Content-Range. The whole blob may still be
+// available, so the caller can fetch it from offset 0 instead.
 func (r *Repository) FetchAt(ctx context.Context, target ocispec.Descriptor, offset int64) (io.ReadCloser, error) {
 	if err := r.checkPolicy(ctx, ""); err != nil {
 		return nil, err
@@ -1243,14 +1248,17 @@ func (s *blobStore) fetchAt(ctx context.Context, target ocispec.Descriptor, offs
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
 		if err := httputil.CheckPartialContentRange(resp.Header.Get("Content-Range"), offset, target.Size); err != nil {
-			return nil, fmt.Errorf("%s %q: %w", resp.Request.Method, resp.Request.URL, err)
+			return nil, fmt.Errorf("%s %q: %w: %w", resp.Request.Method, resp.Request.URL, errdef.ErrRangeNotSupported, err)
 		}
 		if err := verifyPullDigestHeader(resp, target.Digest); err != nil {
 			return nil, err
 		}
 		return httputil.NewReadSeekCloserAt(s.repo.client(), req, resp.Body, target.Size, offset), nil
 	case http.StatusOK:
-		return nil, fmt.Errorf("%s %q: registry ignored Range request", resp.Request.Method, resp.Request.URL)
+		return nil, fmt.Errorf("%s %q: %w: registry ignored Range request", resp.Request.Method, resp.Request.URL, errdef.ErrRangeNotSupported)
+	case http.StatusRequestedRangeNotSatisfiable:
+		// offset is within target.Size, so the range itself is valid
+		return nil, fmt.Errorf("%w: %w", errdef.ErrRangeNotSupported, errutil.ParseErrorResponse(resp))
 	case http.StatusNotFound:
 		return nil, fmt.Errorf("%s: %w", target.Digest, errdef.ErrNotFound)
 	default:

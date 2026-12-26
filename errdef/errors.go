@@ -26,6 +26,7 @@ var (
 	ErrInvalidScope       = errors.New("invalid scope")
 	ErrMissingReference   = errors.New("missing reference")
 	ErrNotFound           = errors.New("not found")
+	ErrRangeNotSupported  = errors.New("range not supported")
 	ErrSizeExceedsLimit   = errors.New("size exceeds limit")
 	ErrTooManyPages       = errors.New("too many pages")
 	ErrUnsupported        = errors.New("unsupported")

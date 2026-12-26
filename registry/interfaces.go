@@ -134,6 +134,9 @@ type BlobFetchAt interface {
 	// an empty reader and sends no request. A partial read cannot be verified
 	// against target.Digest by itself; the caller must hash any prefix already
 	// held together with the remainder.
+	// If the registry does not serve the requested range, the error should wrap
+	// errdef.ErrRangeNotSupported, so that the caller can fetch the whole blob
+	// instead.
 	FetchAt(ctx context.Context, target ocispec.Descriptor, offset int64) (io.ReadCloser, error)
 }
 
