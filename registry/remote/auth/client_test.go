@@ -155,6 +155,40 @@ func TestClient_Do_Basic_Auth(t *testing.T) {
 	}
 }
 
+func TestClient_Do_MultipleChallenges(t *testing.T) {
+	username := "test_user"
+	password := "test_password"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if u, p, ok := r.BasicAuth(); !ok || u != username || p != password {
+			w.Header().Add("Www-Authenticate", "Negotiate")
+			w.Header().Add("Www-Authenticate", `Basic realm="Test Server"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer ts.Close()
+
+	client := &Client{
+		Credential: func(context.Context, string) (Credential, error) {
+			return Credential{
+				Username: username,
+				Password: password,
+			}, nil
+		},
+	}
+	req, err := http.NewRequest(http.MethodGet, ts.URL, nil)
+	if err != nil {
+		t.Fatalf("failed to create test request: %v", err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("Client.Do() error = %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("Client.Do() = %v, want %v", resp.StatusCode, http.StatusOK)
+	}
+}
+
 func TestClient_Do_Basic_Auth_Cached(t *testing.T) {
 	username := "test_user"
 	password := "test_password"

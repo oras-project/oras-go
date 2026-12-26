@@ -649,8 +649,13 @@ func (c *Client) Do(originalReq *http.Request) (*http.Response, error) {
 	}
 
 	// attempt again with credentials for recognized schemes
-	challenge := resp.Header.Get("Www-Authenticate")
-	scheme, params := parseChallenge(challenge)
+	scheme = SchemeUnknown
+	var params map[string]string
+	for _, challenge := range resp.Header.Values("Www-Authenticate") {
+		if scheme, params = parseChallenge(challenge); scheme != SchemeUnknown {
+			break
+		}
+	}
 	switch scheme {
 	case SchemeBasic:
 		resp.Body.Close()
