@@ -4467,6 +4467,82 @@ func TestClient_Do_Basic_Auth_CrossRepositoryRedirectBeforeAuth(t *testing.T) {
 	}
 }
 
+func TestClient_Do_RedirectToUnresolvableV2PathDropsAuthorization(t *testing.T) {
+	const sourcePath = "/v2/team-a/image/manifests/latest"
+	tests := []struct {
+		name     string
+		location string
+	}{
+		{
+			name:     "uppercase repository name",
+			location: "/v2/TEAM-B/image/manifests/latest",
+		},
+		{
+			name:     "double slash after /v2",
+			location: "/v2//team-b/image/manifests/latest",
+		},
+		{
+			name:     "catalog endpoint",
+			location: "/v2/_catalog",
+		},
+		{
+			name:     "base /v2/ endpoint",
+			location: "/v2/",
+		},
+		{
+			name:     "base /v2 endpoint",
+			location: "/v2",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var targetReached atomic.Bool
+			var gotAuth atomic.Value
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == sourcePath {
+					if r.Header.Get(headerAuthorization) == "" {
+						w.Header().Set(headerWWWAuthenticate, `Basic realm="team-a"`)
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					w.Header().Set("Location", tt.location)
+					w.WriteHeader(http.StatusTemporaryRedirect)
+					return
+				}
+				targetReached.Store(true)
+				gotAuth.Store(r.Header.Get(headerAuthorization))
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer ts.Close()
+
+			client := &Client{
+				CredentialFunc: func(ctx context.Context, resource properties.Resource) (credentials.Credential, error) {
+					return credentials.Credential{Username: "team-a", Password: "secret"}, nil
+				},
+			}
+			req, err := http.NewRequest(http.MethodGet, ts.URL+sourcePath, nil)
+			if err != nil {
+				t.Fatalf("http.NewRequest() error = %v", err)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("Client.Do() error = %v", err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("Client.Do() status = %v, want %v", resp.StatusCode, http.StatusOK)
+			}
+			if !targetReached.Load() {
+				t.Fatalf("redirect target %q was not reached", tt.location)
+			}
+			if got, _ := gotAuth.Load().(string); got != "" {
+				t.Errorf("redirect target %q received Authorization %q, want empty", tt.location, got)
+			}
+		})
+	}
+}
+
 // TestClient_send_PreservesCheckRedirect verifies that a caller-provided
 // CheckRedirect callback on the underlying HTTP client is still invoked.
 func TestClient_send_PreservesCheckRedirect(t *testing.T) {
