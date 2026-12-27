@@ -68,17 +68,17 @@ type ReferrersError struct {
 	Err error
 }
 
-// Error returns error msg of IgnorableError.
+// Error returns the error message of ReferrersError.
 func (e *ReferrersError) Error() string {
 	return e.Err.Error()
 }
 
-// Unwrap returns the inner error of IgnorableError.
+// Unwrap returns the wrapped error.
 func (e *ReferrersError) Unwrap() error {
-	return errors.Unwrap(e.Err)
+	return e.Err
 }
 
-// IsIndexDelete tells if e is kind of error related to referrers
+// IsReferrersIndexDelete tells if e is kind of error related to referrers
 // index deletion.
 func (e *ReferrersError) IsReferrersIndexDelete() bool {
 	return e.Op == opDeleteReferrersIndex
