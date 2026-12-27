@@ -18,6 +18,7 @@ package auth
 import (
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/urlutil"
@@ -96,11 +97,30 @@ func repositoryFromPath(path string) string {
 	return repository
 }
 
-// crossesRepository reports whether a and b address different repositories
-// under the distribution API. A URL that does not address a repository is not
-// a repository boundary.
+// isDistributionAPIPath reports whether p addresses the distribution API
+// (/v2 or /v2/...), either directly or after cleaning redundant slashes.
+func isDistributionAPIPath(p string) bool {
+	for _, candidate := range [2]string{p, path.Clean(p)} {
+		if strings.EqualFold(candidate, "/v2") ||
+			(len(candidate) >= len(apiPrefix) && strings.EqualFold(candidate[:len(apiPrefix)], apiPrefix)) {
+			return true
+		}
+	}
+	return false
+}
+
+// crossesRepository reports whether a redirect from a to b leaves the
+// repository named by a. Destinations outside the distribution API (such as
+// blob storage paths) are not treated as repository boundaries, while paths
+// under /v2/ that do not resolve to the same repository are.
 func crossesRepository(a, b *url.URL) bool {
 	from := repositoryFromPath(a.Path)
+	if from == "" {
+		return false
+	}
 	to := repositoryFromPath(b.Path)
-	return from != "" && to != "" && from != to
+	if to != "" {
+		return from != to
+	}
+	return isDistributionAPIPath(b.Path)
 }

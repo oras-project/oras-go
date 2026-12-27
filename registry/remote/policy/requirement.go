@@ -178,6 +178,9 @@ func validateSignedIdentity(si *SignedIdentity) error {
 type PRSigstoreSigned struct {
 	// KeyPath is the path to the public key
 	KeyPath string `json:"keyPath,omitempty"`
+	// KeyPaths is a list of public key paths. A signature made by any of the
+	// keys is accepted.
+	KeyPaths []string `json:"keyPaths,omitempty"`
 	// KeyData is inline public key data
 	KeyData []byte `json:"keyData,omitempty"`
 	// KeyDatas is a list of base64-encoded public key data
@@ -200,7 +203,7 @@ func (r *PRSigstoreSigned) Type() string {
 // Validate validates the requirement
 func (r *PRSigstoreSigned) Validate() error {
 	// Validate that at least one verification method is provided
-	hasKey := r.KeyPath != "" || len(r.KeyData) > 0 || len(r.KeyDatas) > 0 || r.Fulcio != nil
+	hasKey := r.KeyPath != "" || len(r.KeyPaths) > 0 || len(r.KeyData) > 0 || len(r.KeyDatas) > 0 || r.Fulcio != nil
 	if !hasKey {
 		return fmt.Errorf("at least one verification method must be specified")
 	}
