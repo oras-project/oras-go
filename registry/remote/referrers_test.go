@@ -17,12 +17,15 @@ package remote
 
 import (
 	"errors"
+	"fmt"
+	"net/http"
 	"reflect"
 	"testing"
 
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2/internal/spec"
+	"oras.land/oras-go/v2/registry/remote/errcode"
 )
 
 func Test_buildReferrersTag(t *testing.T) {
@@ -603,4 +606,48 @@ func Test_removeEmptyDescriptors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReferrersError_Unwrap(t *testing.T) {
+	sentinel := errors.New("delete failed")
+	respErr := &errcode.ErrorResponse{
+		Method:     http.MethodDelete,
+		StatusCode: http.StatusForbidden,
+	}
+	wrapped := fmt.Errorf("failed to delete dangling referrers index: %w", sentinel)
+
+	t.Run("direct sentinel error", func(t *testing.T) {
+		err := &ReferrersError{Op: opDeleteReferrersIndex, Err: sentinel}
+		if got := errors.Unwrap(err); got != sentinel {
+			t.Errorf("errors.Unwrap() = %v, want %v", got, sentinel)
+		}
+		if !errors.Is(err, sentinel) {
+			t.Errorf("errors.Is(err, sentinel) = false, want true")
+		}
+	})
+
+	t.Run("direct typed error", func(t *testing.T) {
+		err := &ReferrersError{Op: opDeleteReferrersIndex, Err: respErr}
+		var got *errcode.ErrorResponse
+		if !errors.As(err, &got) || got != respErr {
+			t.Errorf("errors.As(err, &ErrorResponse) = %v (%v), want %v", got != nil, got, respErr)
+		}
+	})
+
+	t.Run("wrapped error chain", func(t *testing.T) {
+		err := &ReferrersError{Op: opDeleteReferrersIndex, Err: wrapped}
+		if got := errors.Unwrap(err); got != wrapped {
+			t.Errorf("errors.Unwrap() = %v, want %v", got, wrapped)
+		}
+		if !errors.Is(err, sentinel) {
+			t.Errorf("errors.Is(err, sentinel) = false, want true")
+		}
+	})
+
+	t.Run("nil inner error", func(t *testing.T) {
+		err := &ReferrersError{Op: opDeleteReferrersIndex}
+		if got := errors.Unwrap(err); got != nil {
+			t.Errorf("errors.Unwrap() = %v, want nil", got)
+		}
+	})
 }
