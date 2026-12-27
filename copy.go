@@ -136,6 +136,9 @@ type CopyGraphOptions struct {
 	// MountFrom returns the candidate repositories that desc may be mounted from.
 	// The OCI references will be tried in turn.  If mounting fails on all of them,
 	// then it falls back to a copy.
+	// Mounting fails if the registry declines the mount (202) or denies it (401
+	// or 403). Any other error is returned without trying the remaining
+	// references or falling back to a copy.
 	MountFrom func(ctx context.Context, desc ocispec.Descriptor) ([]string, error)
 	// OnMounted will be invoked when desc is mounted.
 	OnMounted func(ctx context.Context, desc ocispec.Descriptor) error

@@ -2313,13 +2313,16 @@ func TestCopyGraph_MountFromRejected(t *testing.T) {
 		name          string
 		mountFrom     []string
 		uploadStatus  int
+		putStatus     int
 		wantEvents    []string
+		wantErrOp     string
 		wantErrStatus int
 	}{
 		{
 			name:         "falls back to copy",
 			mountFrom:    []string{"denied"},
 			uploadStatus: http.StatusAccepted,
+			putStatus:    http.StatusCreated,
 			wantEvents:   []string{"mount denied", "PreCopy", "upload", "PostCopy"},
 		},
 		{
@@ -2333,6 +2336,16 @@ func TestCopyGraph_MountFromRejected(t *testing.T) {
 			mountFrom:     []string{"denied"},
 			uploadStatus:  http.StatusForbidden,
 			wantEvents:    []string{"mount denied", "PreCopy"},
+			wantErrOp:     "Push",
+			wantErrStatus: http.StatusForbidden,
+		},
+		{
+			name:          "does not copy again if the upload of a declined mount is denied",
+			mountFrom:     []string{"declined"},
+			uploadStatus:  http.StatusAccepted,
+			putStatus:     http.StatusForbidden,
+			wantEvents:    []string{"mount declined", "PreCopy", "upload"},
+			wantErrOp:     "Mount",
 			wantErrStatus: http.StatusForbidden,
 		},
 	}
@@ -2351,6 +2364,9 @@ func TestCopyGraph_MountFromRejected(t *testing.T) {
 						w.WriteHeader(http.StatusUnauthorized)
 					case "forbidden":
 						w.WriteHeader(http.StatusForbidden)
+					case "declined":
+						w.Header().Set("Location", "/v2/test/blobs/uploads/1")
+						w.WriteHeader(http.StatusAccepted)
 					default:
 						w.WriteHeader(http.StatusCreated)
 					}
@@ -2363,7 +2379,7 @@ func TestCopyGraph_MountFromRejected(t *testing.T) {
 						t.Errorf("uploaded content = %q, %v, want %q", got, err, blob)
 					}
 					events = append(events, "upload")
-					w.WriteHeader(http.StatusCreated)
+					w.WriteHeader(tt.putStatus)
 				default:
 					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
 					w.WriteHeader(http.StatusInternalServerError)
@@ -2397,9 +2413,9 @@ func TestCopyGraph_MountFromRejected(t *testing.T) {
 			} else {
 				var copyErr *oras.CopyError
 				var errResp *errcode.ErrorResponse
-				if !errors.As(err, &copyErr) || copyErr.Op != "Push" ||
+				if !errors.As(err, &copyErr) || copyErr.Op != tt.wantErrOp ||
 					!errors.As(err, &errResp) || errResp.StatusCode != tt.wantErrStatus {
-					t.Fatalf("CopyGraph() error = %v, want Push error with status %d", err, tt.wantErrStatus)
+					t.Fatalf("CopyGraph() error = %v, want %s error with status %d", err, tt.wantErrOp, tt.wantErrStatus)
 				}
 			}
 			if !reflect.DeepEqual(events, tt.wantEvents) {
