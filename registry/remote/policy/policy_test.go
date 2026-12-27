@@ -929,6 +929,32 @@ func TestPolicyRequirements_JSONRoundTrip(t *testing.T) {
 	}
 }
 
+// A sigstoreSigned requirement may list its public keys in keyPaths.
+func TestLoadPolicy_SigstoreSignedKeyPaths(t *testing.T) {
+	const requirement = `{"keyPaths":["/keys/one.pub","/keys/two.pub"],"type":"sigstoreSigned"}`
+	path := filepath.Join(t.TempDir(), "policy.json")
+	data := `{"default":[{"type":"reject"}],"transports":{"docker":{"example.com":[` + requirement + `]}}}`
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatalf("failed to write policy file: %v", err)
+	}
+
+	policy, err := LoadPolicy(path)
+	if err != nil {
+		t.Fatalf("LoadPolicy() error = %v", err)
+	}
+	if _, err := NewEvaluator(policy); err != nil {
+		t.Errorf("NewEvaluator() error = %v", err)
+	}
+
+	got, err := json.Marshal(policy.GetRequirementsForImage(TransportNameDocker, "example.com/repo"))
+	if err != nil {
+		t.Fatalf("Marshal() error = %v", err)
+	}
+	if want := "[" + requirement + "]"; string(got) != want {
+		t.Errorf("requirements = %s, want %s", got, want)
+	}
+}
+
 // Test UnmarshalJSON with invalid data
 func TestPolicyRequirements_UnmarshalJSON_Errors(t *testing.T) {
 	tests := []struct {
