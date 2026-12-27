@@ -45,6 +45,7 @@ import (
 	"github.com/oras-project/oras-go/v3/internal/spec"
 	"github.com/oras-project/oras-go/v3/registry/remote"
 	"github.com/oras-project/oras-go/v3/registry/remote/auth"
+	"github.com/oras-project/oras-go/v3/registry/remote/errcode"
 	"github.com/oras-project/oras-go/v3/registry/remote/policy"
 )
 
@@ -2297,6 +2298,131 @@ func TestCopyGraph_WithOptions(t *testing.T) {
 			t.Errorf("count(PostCopy()) = %d, want %d", got, expected)
 		}
 	})
+}
+
+func TestCopyGraph_MountFromRejected(t *testing.T) {
+	ctx := context.Background()
+	blob := []byte("hello world")
+	desc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageLayer, blob)
+	src := cas.NewMemory()
+	if err := src.Push(ctx, desc, bytes.NewReader(blob)); err != nil {
+		t.Fatalf("failed to push test content: %v", err)
+	}
+
+	tests := []struct {
+		name          string
+		mountFrom     []string
+		uploadStatus  int
+		putStatus     int
+		wantEvents    []string
+		wantErrOp     string
+		wantErrStatus int
+	}{
+		{
+			name:         "falls back to copy",
+			mountFrom:    []string{"denied"},
+			uploadStatus: http.StatusAccepted,
+			putStatus:    http.StatusCreated,
+			wantEvents:   []string{"mount denied", "PreCopy", "upload", "PostCopy"},
+		},
+		{
+			name:         "tries the next repository",
+			mountFrom:    []string{"forbidden", "source"},
+			uploadStatus: http.StatusAccepted,
+			wantEvents:   []string{"mount forbidden", "mount source", "OnMounted"},
+		},
+		{
+			name:          "reports the error of the copy",
+			mountFrom:     []string{"denied"},
+			uploadStatus:  http.StatusForbidden,
+			wantEvents:    []string{"mount denied", "PreCopy"},
+			wantErrOp:     "Push",
+			wantErrStatus: http.StatusForbidden,
+		},
+		{
+			name:          "does not copy again if the upload of a declined mount is denied",
+			mountFrom:     []string{"declined"},
+			uploadStatus:  http.StatusAccepted,
+			putStatus:     http.StatusForbidden,
+			wantEvents:    []string{"mount declined", "PreCopy", "upload"},
+			wantErrOp:     "Mount",
+			wantErrStatus: http.StatusForbidden,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var events []string
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				from := r.URL.Query().Get("from")
+				switch {
+				case r.Method == http.MethodHead:
+					w.WriteHeader(http.StatusNotFound)
+				case r.Method == http.MethodPost && from != "":
+					events = append(events, "mount "+from)
+					switch from {
+					case "denied":
+						w.WriteHeader(http.StatusUnauthorized)
+					case "forbidden":
+						w.WriteHeader(http.StatusForbidden)
+					case "declined":
+						w.Header().Set("Location", "/v2/test/blobs/uploads/1")
+						w.WriteHeader(http.StatusAccepted)
+					default:
+						w.WriteHeader(http.StatusCreated)
+					}
+				case r.Method == http.MethodPost:
+					w.Header().Set("Location", "/v2/test/blobs/uploads/1")
+					w.WriteHeader(tt.uploadStatus)
+				case r.Method == http.MethodPut:
+					got, err := io.ReadAll(r.Body)
+					if err != nil || !bytes.Equal(got, blob) {
+						t.Errorf("uploaded content = %q, %v, want %q", got, err, blob)
+					}
+					events = append(events, "upload")
+					w.WriteHeader(tt.putStatus)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}))
+			defer ts.Close()
+			dst, err := remote.NewRepository(strings.TrimPrefix(ts.URL, "http://") + "/test")
+			if err != nil {
+				t.Fatalf("NewRepository() error = %v", err)
+			}
+			dst.Registry.PlainHTTP = true
+
+			record := func(event string) func(context.Context, ocispec.Descriptor) error {
+				return func(context.Context, ocispec.Descriptor) error {
+					events = append(events, event)
+					return nil
+				}
+			}
+			err = oras.CopyGraph(ctx, src, dst, desc, oras.CopyGraphOptions{
+				PreCopy:   record("PreCopy"),
+				PostCopy:  record("PostCopy"),
+				OnMounted: record("OnMounted"),
+				MountFrom: func(context.Context, ocispec.Descriptor) ([]string, error) {
+					return tt.mountFrom, nil
+				},
+			})
+			if tt.wantErrStatus == 0 {
+				if err != nil {
+					t.Fatalf("CopyGraph() error = %v", err)
+				}
+			} else {
+				var copyErr *oras.CopyError
+				var errResp *errcode.ErrorResponse
+				if !errors.As(err, &copyErr) || copyErr.Op != tt.wantErrOp ||
+					!errors.As(err, &errResp) || errResp.StatusCode != tt.wantErrStatus {
+					t.Fatalf("CopyGraph() error = %v, want %s error with status %d", err, tt.wantErrOp, tt.wantErrStatus)
+				}
+			}
+			if !reflect.DeepEqual(events, tt.wantEvents) {
+				t.Errorf("events = %v, want %v", events, tt.wantEvents)
+			}
+		})
+	}
 }
 
 func TestCopyGraph_InvalidSuccessorDescriptor(t *testing.T) {

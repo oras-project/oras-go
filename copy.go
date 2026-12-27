@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -135,6 +136,9 @@ type CopyGraphOptions struct {
 	// MountFrom returns the candidate repositories that desc may be mounted from.
 	// The OCI references will be tried in turn.  If mounting fails on all of them,
 	// then it falls back to a copy.
+	// Mounting fails if the registry declines the mount (202) or denies it (401
+	// or 403). Any other error is returned without trying the remaining
+	// references or falling back to a copy.
 	MountFrom func(ctx context.Context, desc ocispec.Descriptor) ([]string, error)
 	// OnMounted will be invoked when desc is mounted.
 	OnMounted func(ctx context.Context, desc ocispec.Descriptor) error
@@ -428,6 +432,13 @@ func isMissingReferencedContentError(err error) bool {
 	return false
 }
 
+// isAccessDeniedError reports whether err is a 401 or 403 registry response.
+func isAccessDeniedError(err error) bool {
+	var errResp *errcode.ErrorResponse
+	return errors.As(err, &errResp) &&
+		(errResp.StatusCode == http.StatusUnauthorized || errResp.StatusCode == http.StatusForbidden)
+}
+
 // mountOrCopyNode tries to mount the node, if not falls back to copying.
 func mountOrCopyNode(ctx context.Context, src content.ReadOnlyStorage, dst content.Storage, desc ocispec.Descriptor, opts CopyGraphOptions) error {
 	// Need MountFrom and it must be a blob
@@ -480,6 +491,14 @@ func mountOrCopyNode(ctx context.Context, src content.ReadOnlyStorage, dst conte
 			if errors.Is(err, SkipNode) {
 				// PreCopy made the blob available in the target
 				return nil
+			}
+			if !mountFailed && isAccessDeniedError(err) {
+				// The registry denied the mount, e.g. because the credential
+				// for dst cannot pull from sourceRepository.
+				if i < len(sourceRepositories)-1 {
+					continue
+				}
+				return copyNode(ctx, src, dst, desc, opts)
 			}
 			return newCopyError("Mount", CopyErrorOriginDestination, desc, err)
 		}
