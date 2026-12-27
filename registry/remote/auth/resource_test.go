@@ -225,6 +225,53 @@ func Test_crossesRepository(t *testing.T) {
 			from: "/storage/sha256:deadbeef",
 			to:   "/v2/team-a/image/blobs/sha256:deadbeef",
 		},
+		{
+			name: "repository to uppercase repository under /v2/",
+			from: "/v2/team-a/image/manifests/latest",
+			to:   "/v2/TEAM-B/image/manifests/latest",
+			want: true,
+		},
+		{
+			name: "repository to double-slash path under /v2/",
+			from: "/v2/team-a/image/manifests/latest",
+			to:   "/v2//team-b/image/manifests/latest",
+			want: true,
+		},
+		{
+			name: "repository to catalog endpoint",
+			from: "/v2/team-a/image/manifests/latest",
+			to:   "/v2/_catalog",
+			want: true,
+		},
+		{
+			name: "repository to base /v2/ endpoint",
+			from: "/v2/team-a/image/manifests/latest",
+			to:   "/v2/",
+			want: true,
+		},
+		{
+			name: "repository to base /v2 endpoint without trailing slash",
+			from: "/v2/team-a/image/manifests/latest",
+			to:   "/v2",
+			want: true,
+		},
+		{
+			name: "repository to leading double-slash /v2/ path",
+			from: "/v2/team-a/image/manifests/latest",
+			to:   "//v2/team-b/image/manifests/latest",
+			want: true,
+		},
+		{
+			name: "repository to uppercase /V2/ prefix",
+			from: "/v2/team-a/image/manifests/latest",
+			to:   "/V2/team-b/image/manifests/latest",
+			want: true,
+		},
+		{
+			name: "repository to non-api path starting with /v2 prefix",
+			from: "/v2/team-a/image/blobs/sha256:deadbeef",
+			to:   "/v2storage/sha256:deadbeef",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
