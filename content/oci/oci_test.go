@@ -2001,6 +2001,93 @@ func TestStore_Tags(t *testing.T) {
 	}
 }
 
+func TestStore_Tags_callbackCanDelete(t *testing.T) {
+	tempDir := t.TempDir()
+	s, err := New(tempDir)
+	if err != nil {
+		t.Fatal("New() error =", err)
+	}
+	ctx := context.Background()
+
+	// Push a minimal manifest with a tag.
+	config := []byte("config")
+	configDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageConfig,
+		Digest:    digest.FromBytes(config),
+		Size:      int64(len(config)),
+	}
+	layer := []byte("layer")
+	layerDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageLayer,
+		Digest:    digest.FromBytes(layer),
+		Size:      int64(len(layer)),
+	}
+	manifestJSON, err := json.Marshal(ocispec.Manifest{
+		Config: configDesc,
+		Layers: []ocispec.Descriptor{layerDesc},
+	})
+	if err != nil {
+		t.Fatal("json.Marshal() error =", err)
+	}
+	manifestDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageManifest,
+		Digest:    digest.FromBytes(manifestJSON),
+		Size:      int64(len(manifestJSON)),
+	}
+	for _, blob := range []struct {
+		desc ocispec.Descriptor
+		data []byte
+	}{
+		{configDesc, config},
+		{layerDesc, layer},
+		{manifestDesc, manifestJSON},
+	} {
+		if err := s.Push(ctx, blob.desc, bytes.NewReader(blob.data)); err != nil {
+			t.Fatalf("Store.Push() error = %v", err)
+		}
+	}
+	if err := s.Tag(ctx, manifestDesc, "v1"); err != nil {
+		t.Fatalf("Store.Tag() error = %v", err)
+	}
+
+	// Delete and GC both take the store write lock. They must not deadlock when
+	// called from the Tags callback.
+	done := make(chan error, 1)
+	go func() {
+		done <- s.Tags(ctx, "", func(tags []string) error {
+			if !reflect.DeepEqual(tags, []string{"v1"}) {
+				return fmt.Errorf("Store.Tags() callback got %v, want [v1]", tags)
+			}
+			if err := s.Delete(ctx, manifestDesc); err != nil {
+				return fmt.Errorf("Store.Delete() in Tags callback: %w", err)
+			}
+			if err := s.GC(ctx); err != nil {
+				return fmt.Errorf("Store.GC() in Tags callback: %w", err)
+			}
+			return nil
+		})
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Store.Tags() error = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Store.Tags() deadlocked while its callback called Delete and GC")
+	}
+
+	var got []string
+	if err := s.Tags(ctx, "", func(tags []string) error {
+		got = tags
+		return nil
+	}); err != nil {
+		t.Fatalf("Store.Tags() error = %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("Store.Tags() after Delete = %v, want no tags", got)
+	}
+}
+
 func TestStore_BasicDelete(t *testing.T) {
 	content := []byte("test delete")
 	desc := ocispec.Descriptor{
