@@ -268,6 +268,14 @@ func resolveBlob(fsys fs.FS, dgst string) (ocispec.Descriptor, error) {
 //
 // See also `Tags()` in the package `registry`.
 func listTags(tagResolver *resolver.Memory, last string, fn func(tags []string) error) error {
+	return fn(tagList(tagResolver, last))
+}
+
+// tagList returns the tags in ascending order.
+// If `last` is NOT empty, the entries in the response start after the tag
+// specified by `last`. Otherwise, the response starts from the top of the tags
+// list.
+func tagList(tagResolver *resolver.Memory, last string) []string {
 	var tags []string
 
 	for tag, desc := range tagResolver.All() {
@@ -280,8 +288,7 @@ func listTags(tagResolver *resolver.Memory, last string, fn func(tags []string) 
 		tags = append(tags, tag)
 	}
 	slices.Sort(tags)
-
-	return fn(tags)
+	return tags
 }
 
 // deleteAnnotationRefName deletes the AnnotationRefName from the annotation map
