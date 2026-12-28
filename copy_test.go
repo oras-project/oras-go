@@ -265,6 +265,107 @@ func TestCopy_ExistedRoot(t *testing.T) {
 	}
 }
 
+func TestCopy_PreCopySkipNode_TagsRoot(t *testing.T) {
+	ctx := context.Background()
+	src := memory.New()
+
+	configBlob := []byte("{}")
+	configDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageConfig,
+		Digest:    digest.FromBytes(configBlob),
+		Size:      int64(len(configBlob)),
+	}
+	if err := src.Push(ctx, configDesc, bytes.NewReader(configBlob)); err != nil {
+		t.Fatal(err)
+	}
+	manifest := ocispec.Manifest{
+		MediaType: ocispec.MediaTypeImageManifest,
+		Config:    configDesc,
+		Layers:    []ocispec.Descriptor{},
+	}
+	manifestJSON, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageManifest,
+		Digest:    digest.FromBytes(manifestJSON),
+		Size:      int64(len(manifestJSON)),
+	}
+	if err := src.Push(ctx, root, bytes.NewReader(manifestJSON)); err != nil {
+		t.Fatal(err)
+	}
+	const srcRef, dstRef = "src", "dst"
+	if err := src.Tag(ctx, root, srcRef); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range []struct {
+		name   string
+		newDst func() (*memory.Store, oras.Target)
+	}{
+		{"tagger", func() (*memory.Store, oras.Target) {
+			s := memory.New()
+			return s, s
+		}},
+		{"reference pusher", func() (*memory.Store, oras.Target) {
+			s := memory.New()
+			return s, &referencePusherStore{s}
+		}},
+	} {
+		for _, skip := range []struct {
+			name string
+			err  error
+		}{
+			{"SkipNode", oras.SkipNode},
+			{"wrapped SkipNode", fmt.Errorf("root handled by caller: %w", oras.SkipNode)},
+		} {
+			t.Run(tt.name+"/"+skip.name, func(t *testing.T) {
+				// a fresh destination, so the root is not already there
+				store, dst := tt.newDst()
+				opts := oras.DefaultCopyOptions
+				opts.PreCopy = func(ctx context.Context, desc ocispec.Descriptor) error {
+					if desc.Digest != root.Digest {
+						return nil
+					}
+					if err := store.Push(ctx, desc, bytes.NewReader(manifestJSON)); err != nil {
+						return err
+					}
+					return skip.err
+				}
+				opts.PostCopy = func(ctx context.Context, desc ocispec.Descriptor) error {
+					if desc.Digest == root.Digest {
+						t.Error("PostCopy() called for the skipped root")
+					}
+					return nil
+				}
+				if _, err := oras.Copy(ctx, src, srcRef, dst, dstRef, opts); err != nil {
+					t.Fatalf("Copy() error = %v", err)
+				}
+				got, err := dst.Resolve(ctx, dstRef)
+				if err != nil {
+					t.Fatalf("dst.Resolve(%q) error = %v", dstRef, err)
+				}
+				if !reflect.DeepEqual(got, root) {
+					t.Errorf("dst.Resolve(%q) = %v, want %v", dstRef, got, root)
+				}
+			})
+		}
+	}
+}
+
+// referencePusherStore is a memory store that implements registry.ReferencePusher.
+type referencePusherStore struct {
+	*memory.Store
+}
+
+func (s *referencePusherStore) PushReference(ctx context.Context, expected ocispec.Descriptor, r io.Reader, reference string) error {
+	if err := s.Push(ctx, expected, r); err != nil && !errors.Is(err, errdef.ErrAlreadyExists) {
+		return err
+	}
+	return s.Tag(ctx, expected, reference)
+}
+
 func TestCopyGraph_FullCopy(t *testing.T) {
 	src := cas.NewMemory()
 	dst := cas.NewMemory()
@@ -1481,6 +1582,35 @@ func TestCopyGraph_WithOptions(t *testing.T) {
 		// 7 (exists) - 1 (skipped) = 6 pushes expected
 		if got, expected := dst.numPush.Load(), int64(6); got != expected {
 			// If we get >=7 then SkipNode did not short circuit the push like it is supposed to do.
+			t.Errorf("count(Push()) = %d, want %d", got, expected)
+		}
+	})
+
+	t.Run("SkipNode wrapped", func(t *testing.T) {
+		// a wrapped SkipNode returned by PreCopy is honoured too
+		root = descs[6]
+		dst := &countingStorage{storage: cas.NewMemory()}
+		opts = oras.CopyGraphOptions{
+			PreCopy: func(ctx context.Context, desc ocispec.Descriptor) error {
+				if descs[1].Digest == desc.Digest {
+					rc, err := src.Fetch(ctx, desc)
+					if err != nil {
+						t.Fatalf("Failed to fetch: %v", err)
+					}
+					defer rc.Close()
+					if err := dst.storage.Push(ctx, desc, rc); err != nil { // bypass the counters
+						t.Fatalf("Failed to push: %v", err)
+					}
+					return fmt.Errorf("blob handled by caller: %w", oras.SkipNode)
+				}
+				return nil
+			},
+		}
+		if err := oras.CopyGraph(ctx, src, dst, root, opts); err != nil {
+			t.Fatalf("CopyGraph() error = %v", err)
+		}
+		// 7 (exists) - 1 (skipped) = 6 pushes expected
+		if got, expected := dst.numPush.Load(), int64(6); got != expected {
 			t.Errorf("count(Push()) = %d, want %d", got, expected)
 		}
 	})
