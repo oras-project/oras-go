@@ -52,6 +52,12 @@ func Login(ctx context.Context, store credentials.Putter, reg *Registry, cred cr
 	// Registry only contains copyable configuration. Make a local copy so
 	// authentication changes do not modify the caller's registry.
 	regClone := *reg
+	// Validate against the same normalized registry the credential is stored
+	// for. Host names are case-insensitive: without this, a directly
+	// constructed registry such as "DOCKER.IO" would ping the upper-case host
+	// (which may redirect to a non-registry page) and then store the result
+	// under the Docker Hub key for "docker.io".
+	regClone.Reference.Registry = resource.Registry
 	// we use the original client if applicable, otherwise use a default client
 	var authClient *auth.Client
 	if reg.Client == nil {
@@ -66,7 +72,7 @@ func Login(ctx context.Context, store credentials.Putter, reg *Registry, cred cr
 	authClient.Cache = nil
 	regClone.Client = authClient
 	// update credentials with the client
-	authClient.CredentialFunc = credentials.StaticCredentialFunc(reg.Reference.Registry, cred)
+	authClient.CredentialFunc = credentials.StaticCredentialFunc(regClone.Reference.Registry, cred)
 	// validate and store the credential
 	if err := regClone.Ping(ctx); err != nil {
 		return fmt.Errorf("failed to validate the credentials for %s: %w", resource, err)
