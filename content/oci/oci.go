@@ -168,9 +168,16 @@ func (s *Store) Delete(ctx context.Context, target ocispec.Descriptor) error {
 	defer s.sync.Unlock()
 
 	deleteQueue := []ocispec.Descriptor{target}
+	deleted := set.New[digest.Digest]()
 	for len(deleteQueue) > 0 {
 		head := deleteQueue[0]
 		deleteQueue = deleteQueue[1:]
+		// A node can be queued twice, for example a referrer of a deleted
+		// manifest that is also left dangling by another deleted node.
+		if deleted.Contains(head.Digest) {
+			continue
+		}
+		deleted.Add(head.Digest)
 
 		// get referrers if applicable
 		if s.AutoGC && descriptor.IsManifest(head) {
@@ -184,7 +191,12 @@ func (s *Store) Delete(ctx context.Context, target ocispec.Descriptor) error {
 		// delete the head of queue
 		danglings, err := s.delete(ctx, head)
 		if err != nil {
-			return err
+			// A dangling node that is already missing counts as deleted, so the
+			// rest of the queue can still be removed. ErrNotFound for the
+			// requested target itself stays an error.
+			if head.Digest == target.Digest || !errors.Is(err, errdef.ErrNotFound) {
+				return err
+			}
 		}
 		if s.AutoGC {
 			for _, d := range danglings {
@@ -217,7 +229,9 @@ func (s *Store) delete(ctx context.Context, target ocispec.Descriptor) ([]ocispe
 		}
 	}
 	if err := s.storage.Delete(ctx, target); err != nil {
-		return nil, err
+		// Return the successors removed from the graph even when the file was
+		// already missing, so Delete can continue with them.
+		return danglings, err
 	}
 	return danglings, nil
 }
@@ -339,9 +353,12 @@ func (s *Store) Predecessors(ctx context.Context, node ocispec.Descriptor) ([]oc
 // See also `Tags()` in the package `registry`.
 func (s *Store) Tags(ctx context.Context, last string, fn func(tags []string) error) error {
 	s.sync.RLock()
-	defer s.sync.RUnlock()
+	tags := tagList(s.tagResolver, last)
+	s.sync.RUnlock()
 
-	return listTags(s.tagResolver, last, fn)
+	// Call fn without holding the lock: a callback may call methods that take
+	// the write lock, such as Delete or GC.
+	return fn(tags)
 }
 
 // ensureOCILayoutFile ensures the `oci-layout` file.
