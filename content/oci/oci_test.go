@@ -2418,6 +2418,88 @@ func TestStore_DeleteWithAutoGC(t *testing.T) {
 	}
 }
 
+func TestStore_Delete_MissingDanglingBlob(t *testing.T) {
+	tempDir := t.TempDir()
+	s, err := New(tempDir)
+	if err != nil {
+		t.Fatal("New() error =", err)
+	}
+	ctx := context.Background()
+
+	config := []byte("config")
+	configDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageConfig, config)
+	layer1 := []byte("layer one")
+	layer1Desc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageLayer, layer1)
+	layer2 := []byte("layer two")
+	layer2Desc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageLayer, layer2)
+	manifest := ocispec.Manifest{
+		Config: configDesc,
+		Layers: []ocispec.Descriptor{layer1Desc, layer2Desc},
+	}
+	manifest.SchemaVersion = 2
+	manifestJSON, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal("json.Marshal() error =", err)
+	}
+	manifestDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, manifestJSON)
+
+	for _, blob := range []struct {
+		desc ocispec.Descriptor
+		data []byte
+	}{
+		{configDesc, config},
+		{layer1Desc, layer1},
+		{layer2Desc, layer2},
+		{manifestDesc, manifestJSON},
+	} {
+		if err := s.Push(ctx, blob.desc, bytes.NewReader(blob.data)); err != nil {
+			t.Fatalf("Store.Push() error = %v", err)
+		}
+	}
+	if err := s.Tag(ctx, manifestDesc, "v1"); err != nil {
+		t.Fatalf("Store.Tag() error = %v", err)
+	}
+
+	// Remove a dangling layer from disk before deleting the manifest.
+	missingPath := filepath.Join(tempDir, ocispec.ImageBlobsDir, layer1Desc.Digest.Algorithm().String(), layer1Desc.Digest.Encoded())
+	if err := os.Remove(missingPath); err != nil {
+		t.Fatalf("os.Remove() error = %v", err)
+	}
+	// Reopen the store, as a caller would after the blob went missing.
+	s, err = New(tempDir)
+	if err != nil {
+		t.Fatal("New() after removing blob error =", err)
+	}
+
+	if err := s.Delete(ctx, manifestDesc); err != nil {
+		t.Fatalf("Store.Delete() error = %v, want nil for an already-missing dangling blob", err)
+	}
+	for _, desc := range []ocispec.Descriptor{configDesc, layer1Desc, layer2Desc, manifestDesc} {
+		exists, err := s.Exists(ctx, desc)
+		if err != nil {
+			t.Fatalf("Store.Exists() error = %v", err)
+		}
+		if exists {
+			t.Errorf("Store.Exists(%s) = true after Delete, want false", desc.Digest)
+		}
+	}
+	var tags []string
+	if err := s.Tags(ctx, "", func(got []string) error {
+		tags = got
+		return nil
+	}); err != nil {
+		t.Fatalf("Store.Tags() error = %v", err)
+	}
+	if len(tags) != 0 {
+		t.Errorf("Store.Tags() = %v after Delete, want none", tags)
+	}
+
+	// A missing requested target is still ErrNotFound.
+	if err := s.Delete(ctx, manifestDesc); !errors.Is(err, errdef.ErrNotFound) {
+		t.Errorf("Store.Delete() of a missing target error = %v, want %v", err, errdef.ErrNotFound)
+	}
+}
+
 // A manifest whose tag has moved to another manifest is no longer tagged, so
 // deleting its parent with AutoGC must delete it as a dangling node.
 func TestStore_DeleteWithAutoGCAfterRetag(t *testing.T) {
@@ -2506,6 +2588,70 @@ func TestStore_DeleteWithAutoGCAfterRetag(t *testing.T) {
 	}
 	if !content.Equal(got, descs[4]) {
 		t.Errorf("Store.Resolve(%q) = %v, want %v", ref, got, descs[4])
+	}
+}
+
+// A referrer of the deleted manifest that is also left dangling by another
+// deleted referrer is queued twice. Delete with AutoGC must delete it once and
+// not fail with ErrNotFound on the second attempt.
+func TestStore_DeleteWithAutoGCReferrerQueuedTwice(t *testing.T) {
+	var blobs [][]byte
+	var descs []ocispec.Descriptor
+	appendBlob := func(mediaType string, blob []byte) {
+		blobs = append(blobs, blob)
+		descs = append(descs, ocispec.Descriptor{
+			MediaType: mediaType,
+			Digest:    digest.FromBytes(blob),
+			Size:      int64(len(blob)),
+		})
+	}
+	appendJSON := func(mediaType string, v any) {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		appendBlob(mediaType, b)
+	}
+
+	appendBlob(ocispec.MediaTypeImageConfig, []byte("config")) // Blob 0
+	appendBlob(ocispec.MediaTypeImageLayer, []byte("foo"))     // Blob 1
+	appendBlob(ocispec.MediaTypeImageLayer, []byte("bar"))     // Blob 2
+	appendJSON(ocispec.MediaTypeImageManifest, ocispec.Manifest{
+		Config: descs[0],
+		Layers: []ocispec.Descriptor{descs[1]},
+	}) // Blob 3: the subject
+	appendJSON(ocispec.MediaTypeImageManifest, ocispec.Manifest{
+		Config:  descs[0],
+		Subject: &descs[3],
+		Layers:  []ocispec.Descriptor{descs[2]},
+	}) // Blob 4: a referrer of blob 3
+	appendJSON(ocispec.MediaTypeImageIndex, ocispec.Index{
+		Subject:   &descs[3],
+		Manifests: []ocispec.Descriptor{descs[4]},
+	}) // Blob 5: a referrer of blob 3 that holds blob 4
+
+	// The referrers of blob 3 are listed in map order, so repeat to cover the
+	// order in which blob 5 is deleted before blob 4.
+	for range 20 {
+		ctx := t.Context()
+		s, err := New(t.TempDir())
+		if err != nil {
+			t.Fatal("New() error =", err)
+		}
+		for i := range blobs {
+			if err := s.Push(ctx, descs[i], bytes.NewReader(blobs[i])); err != nil {
+				t.Fatalf("failed to push test content: %d: %v", i, err)
+			}
+		}
+
+		if err := s.Delete(ctx, descs[3]); err != nil {
+			t.Fatalf("Store.Delete() error = %v", err)
+		}
+		for i, node := range descs {
+			if exists, _ := s.Exists(ctx, node); exists {
+				t.Errorf("blob %d should not exist in store", i)
+			}
+		}
 	}
 }
 
