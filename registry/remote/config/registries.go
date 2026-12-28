@@ -388,7 +388,11 @@ func mergeRegistriesConfig(base, dropIn *RegistriesConfig) *RegistriesConfig {
 	for _, dropInReg := range dropIn.Registries {
 		found := false
 		for i, baseReg := range result.Registries {
-			if baseReg.Prefix == dropInReg.Prefix {
+			// Host names are case-insensitive, so prefixes whose hosts differ
+			// only in case name the same registry. Merge them as one entry so
+			// a drop-in such as blocked=true replaces the base entry instead
+			// of leaving the first entry to win the tie in FindRegistry.
+			if lowerHost(baseReg.Prefix) == lowerHost(dropInReg.Prefix) {
 				result.Registries[i] = dropInReg
 				found = true
 				break
