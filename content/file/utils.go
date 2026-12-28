@@ -570,6 +570,44 @@ func removeSymlinkIn(root *os.Root, name string) error {
 	return nil
 }
 
+// createNoFollowIn creates or truncates the file name inside root for writing
+// with the given permission, failing instead of writing through a symlink at
+// its final component.
+//
+// root refuses a symlink that resolves outside it, but follows one that stays
+// inside, even with O_NOFOLLOW, so the write could still land on another file
+// in the working directory. The file is therefore opened without truncating,
+// and only truncated once name is confirmed to be the opened regular file. A
+// symlink planted after the open no longer matters, as the write goes to the
+// opened file. (GHSA-2hhj-vj64-hx3j)
+func createNoFollowIn(root *os.Root, name string, perm os.FileMode) (fp *os.File, err error) {
+	fp, err = root.OpenFile(name, os.O_WRONLY|os.O_CREATE, perm)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			fp.Close()
+		}
+	}()
+
+	fi, err := fp.Stat()
+	if err != nil {
+		return nil, err
+	}
+	lfi, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !lfi.Mode().IsRegular() || !os.SameFile(fi, lfi) {
+		return nil, fmt.Errorf("%s is not a regular file: %w", name, ErrPathTraversalDisallowed)
+	}
+	if err := fp.Truncate(0); err != nil {
+		return nil, err
+	}
+	return fp, nil
+}
+
 // writeFileIn writes content to the file name inside root.
 func writeFileIn(root *os.Root, name string, r io.Reader, perm os.FileMode, buf []byte) (err error) {
 	// Opening a file follows a terminal symlink, so a regular-file entry whose

@@ -829,25 +829,29 @@ func TestStore_Dir_PushThroughPlantedSymlink(t *testing.T) {
 	}
 }
 
-// createNoFollow must refuse a symlink at the final path component, e.g. one
-// planted between removeSymlink and the open. (GHSA-2hhj-vj64-hx3j)
-func Test_createNoFollow_Symlink(t *testing.T) {
+// createNoFollowIn must refuse a symlink at the final path component, e.g. one
+// planted between removeSymlinkIn and the open, even when the symlink resolves
+// inside root. (GHSA-2hhj-vj64-hx3j)
+func Test_createNoFollowIn_Symlink(t *testing.T) {
 	dir := t.TempDir()
-	outsidePath := filepath.Join(t.TempDir(), "victim")
 	original := []byte("original content")
-	if err := os.WriteFile(outsidePath, original, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "victim"), original, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	linkPath := filepath.Join(dir, "link")
-	if err := os.Symlink(outsidePath, linkPath); err != nil {
+	if err := os.Symlink("victim", filepath.Join(dir, "link")); err != nil {
 		t.Fatal(err)
 	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
 
-	if fp, err := createNoFollow(linkPath, 0o666); err == nil {
+	if fp, err := createNoFollowIn(root, "link", 0o666); err == nil {
 		fp.Close()
-		t.Fatal("createNoFollow() error = nil, want error")
+		t.Fatal("createNoFollowIn() error = nil, want error")
 	}
-	got, err := os.ReadFile(outsidePath)
+	got, err := os.ReadFile(filepath.Join(dir, "victim"))
 	if err != nil {
 		t.Fatal(err)
 	}

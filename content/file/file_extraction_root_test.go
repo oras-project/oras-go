@@ -808,3 +808,162 @@ func TestStore_Dir_OverlayKeepsSymlinks(t *testing.T) {
 		}
 	}
 }
+
+// retargetParent replaces the directory workingDir/name with a symlink to
+// outside, as an unpacked layer pushed concurrently can do after
+// resolveWritePath has checked the path of a file under it.
+func retargetParent(t *testing.T, workingDir, name, outside string) {
+	t.Helper()
+	dir := filepath.Join(workingDir, name)
+	if err := os.Rename(dir, dir+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, dir); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A parent directory of a file replaced with a symlink after resolveWritePath
+// checked it must not redirect the write outside the working directory.
+func TestStore_File_ParentRetargetedAfterResolve(t *testing.T) {
+	workingDir, outside := sandbox(t, "victim")
+	s := newTestStore(t, workingDir)
+	if err := os.Mkdir(filepath.Join(workingDir, "d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target, err := s.resolveWritePath("d/existing.txt")
+	if err != nil {
+		t.Fatalf("resolveWritePath() error = %v", err)
+	}
+	retargetParent(t, workingDir, "d", outside)
+
+	content := []byte("attacker")
+	desc := ocispec.Descriptor{
+		MediaType: "test",
+		Digest:    digest.FromBytes(content),
+		Size:      int64(len(content)),
+	}
+	if err := s.pushFile(target, desc, bytes.NewReader(content)); err == nil {
+		t.Error("pushFile() error = nil, want an error")
+	}
+	assertOutsideUntouched(t, outside)
+}
+
+// A failed write must not remove a file outside the working directory when a
+// parent directory is replaced with a symlink while the content is read.
+func TestStore_File_ParentRetargetedBeforeFailedWriteRemoval(t *testing.T) {
+	workingDir, outside := sandbox(t, "victim")
+	s := newTestStore(t, workingDir)
+	if err := os.Mkdir(filepath.Join(workingDir, "d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target, err := s.resolveWritePath("d/existing.txt")
+	if err != nil {
+		t.Fatalf("resolveWritePath() error = %v", err)
+	}
+
+	content := []byte("attacker")
+	desc := ocispec.Descriptor{
+		MediaType: "test",
+		Digest:    digest.FromBytes([]byte("something else")),
+		Size:      int64(len(content)),
+	}
+	r := &hookedReader{
+		r:    bytes.NewReader(content),
+		hook: func() { retargetParent(t, workingDir, "d", outside) },
+	}
+	if err := s.pushFile(target, desc, r); err == nil {
+		t.Error("pushFile() error = nil, want an error")
+	}
+	assertOutsideUntouched(t, outside)
+}
+
+// A failed write must not remove a file that the pull did not create when a
+// parent directory is replaced, while the content is read, with a symlink to
+// another directory inside the working directory, which the working directory
+// root would follow.
+func TestStore_File_ParentRetargetedInsideBeforeFailedWriteRemoval(t *testing.T) {
+	workingDir, _ := sandbox(t, "victim")
+	s := newTestStore(t, workingDir)
+	for _, d := range []string{"d", "keep"} {
+		if err := os.Mkdir(filepath.Join(workingDir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	victim := filepath.Join(workingDir, "keep", "existing.txt")
+	if err := os.WriteFile(victim, []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	target, err := s.resolveWritePath("d/existing.txt")
+	if err != nil {
+		t.Fatalf("resolveWritePath() error = %v", err)
+	}
+
+	content := []byte("attacker")
+	desc := ocispec.Descriptor{
+		MediaType: "test",
+		Digest:    digest.FromBytes([]byte("something else")),
+		Size:      int64(len(content)),
+	}
+	r := &hookedReader{
+		r:    bytes.NewReader(content),
+		hook: func() { retargetParent(t, workingDir, "d", "keep") },
+	}
+	if err := s.pushFile(target, desc, r); err == nil {
+		t.Error("pushFile() error = nil, want an error")
+	}
+	got, err := os.ReadFile(victim)
+	if err != nil {
+		t.Fatalf("file outside the pull was removed: %v", err)
+	}
+	if string(got) != "original" {
+		t.Errorf("file outside the pull = %q, want %q", got, "original")
+	}
+}
+
+// The layout of a pull in which a later layer retargets a symlink that an
+// earlier layer's link resolves through, so that a file named through that
+// link resolves outside the working directory. Whatever the order of the
+// layers, the file must not be written or removed outside it.
+func TestStore_File_UnderSymlinkRetargetedByLaterLayer(t *testing.T) {
+	content := []byte("attacker")
+	file := ocispec.Descriptor{
+		MediaType:   "test",
+		Digest:      digest.FromBytes(content),
+		Size:        int64(len(content)),
+		Annotations: map[string]string{ocispec.AnnotationTitle: "x/y/c1/c2/D/existing.txt"},
+	}
+	for _, order := range []string{"first,file,second", "first,second,file"} {
+		t.Run(order, func(t *testing.T) {
+			workingDir, outside := sandbox(t, "victim")
+			s := newTestStore(t, workingDir)
+			// D is x/y/victim as text, and resolves to x/y/c1/c2/e/victim
+			// through S -> e/e/e/e.
+			first := newUnpackLayer(t, "x/y",
+				&tar.Header{Typeflag: tar.TypeDir, Name: "x/y/c1/c2/e/e/e/e/", Mode: 0o755},
+				&tar.Header{Typeflag: tar.TypeDir, Name: "x/y/c1/c2/e/victim/", Mode: 0o755},
+				symlinkHeader("x/y/c1/c2/S", "e/e/e/e"),
+				symlinkHeader("x/y/c1/c2/D", "S/../../../victim"),
+			)
+			// S -> ../../.. is x, which is inside the layer, but D then
+			// resolves to outside.
+			second := newUnpackLayer(t, "x", symlinkHeader("x/y/c1/c2/S", "../../.."))
+
+			for _, step := range strings.Split(order, ",") {
+				switch step {
+				case "first":
+					if err := s.Push(t.Context(), first.desc, bytes.NewReader(first.blob)); err != nil {
+						t.Fatalf("Push(x/y) error = %v", err)
+					}
+				case "second":
+					_ = s.Push(t.Context(), second.desc, bytes.NewReader(second.blob))
+				case "file":
+					if err := s.Push(t.Context(), file, bytes.NewReader(content)); err == nil {
+						t.Error("Push(x/y/c1/c2/D/existing.txt) error = nil, want an error")
+					}
+				}
+			}
+			assertOutsideUntouched(t, outside)
+		})
+	}
+}
