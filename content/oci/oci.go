@@ -337,9 +337,12 @@ func (s *Store) Predecessors(ctx context.Context, node ocispec.Descriptor) ([]oc
 // See also `Tags()` in the package `registry`.
 func (s *Store) Tags(ctx context.Context, last string, fn func(tags []string) error) error {
 	s.sync.RLock()
-	defer s.sync.RUnlock()
+	tags := tagList(s.tagResolver, last)
+	s.sync.RUnlock()
 
-	return listTags(s.tagResolver, last, fn)
+	// Call fn without holding the lock: a callback may call methods that take
+	// the write lock, such as Delete or GC.
+	return fn(tags)
 }
 
 // ensureOCILayoutFile ensures the `oci-layout` file.
