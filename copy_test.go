@@ -268,7 +268,6 @@ func TestCopy_ExistedRoot(t *testing.T) {
 func TestCopy_PreCopySkipNode_TagsRoot(t *testing.T) {
 	ctx := context.Background()
 	src := memory.New()
-	dst := memory.New()
 
 	configBlob := []byte("{}")
 	configDesc := ocispec.Descriptor{
@@ -301,14 +300,18 @@ func TestCopy_PreCopySkipNode_TagsRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store := memory.New()
 	for _, tt := range []struct {
-		name  string
-		store *memory.Store
-		dst   oras.Target
+		name   string
+		newDst func() (*memory.Store, oras.Target)
 	}{
-		{"tagger", dst, dst},
-		{"reference pusher", store, &referencePusherStore{store}},
+		{"tagger", func() (*memory.Store, oras.Target) {
+			s := memory.New()
+			return s, s
+		}},
+		{"reference pusher", func() (*memory.Store, oras.Target) {
+			s := memory.New()
+			return s, &referencePusherStore{s}
+		}},
 	} {
 		for _, skip := range []struct {
 			name string
@@ -318,12 +321,14 @@ func TestCopy_PreCopySkipNode_TagsRoot(t *testing.T) {
 			{"wrapped SkipNode", fmt.Errorf("root handled by caller: %w", oras.SkipNode)},
 		} {
 			t.Run(tt.name+"/"+skip.name, func(t *testing.T) {
+				// a fresh destination, so the root is not already there
+				store, dst := tt.newDst()
 				opts := oras.DefaultCopyOptions
 				opts.PreCopy = func(ctx context.Context, desc ocispec.Descriptor) error {
 					if desc.Digest != root.Digest {
 						return nil
 					}
-					if err := tt.store.Push(ctx, desc, bytes.NewReader(manifestJSON)); err != nil {
+					if err := store.Push(ctx, desc, bytes.NewReader(manifestJSON)); err != nil {
 						return err
 					}
 					return skip.err
@@ -334,10 +339,10 @@ func TestCopy_PreCopySkipNode_TagsRoot(t *testing.T) {
 					}
 					return nil
 				}
-				if _, err := oras.Copy(ctx, src, srcRef, tt.dst, dstRef, opts); err != nil {
+				if _, err := oras.Copy(ctx, src, srcRef, dst, dstRef, opts); err != nil {
 					t.Fatalf("Copy() error = %v", err)
 				}
-				got, err := tt.dst.Resolve(ctx, dstRef)
+				got, err := dst.Resolve(ctx, dstRef)
 				if err != nil {
 					t.Fatalf("dst.Resolve(%q) error = %v", dstRef, err)
 				}
