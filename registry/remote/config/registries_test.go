@@ -1164,6 +1164,72 @@ func TestMergeRegistriesConfig(t *testing.T) {
 	}
 }
 
+func TestMergeRegistriesConfig_CaseInsensitivePrefix(t *testing.T) {
+	tests := []struct {
+		name       string
+		basePrefix string
+		dropPrefix string
+		wantMerged bool
+	}{
+		{
+			name:       "host case differs",
+			basePrefix: "registry.example.com",
+			dropPrefix: "Registry.Example.COM",
+			wantMerged: true,
+		},
+		{
+			name:       "host and port case differs",
+			basePrefix: "Registry.Example.com:5000",
+			dropPrefix: "registry.example.com:5000",
+			wantMerged: true,
+		},
+		{
+			name:       "wildcard host case differs",
+			basePrefix: "*.example.com",
+			dropPrefix: "*.Example.COM",
+			wantMerged: true,
+		},
+		{
+			name:       "repository path case is significant",
+			basePrefix: "registry.example.com/Team",
+			dropPrefix: "registry.example.com/team",
+			wantMerged: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			base := &RegistriesConfig{
+				Registries: []Registry{
+					{Prefix: tt.basePrefix},
+				},
+			}
+			dropIn := &RegistriesConfig{
+				Registries: []Registry{
+					{Prefix: tt.dropPrefix, Blocked: true},
+				},
+			}
+
+			result := mergeRegistriesConfig(base, dropIn)
+			if tt.wantMerged {
+				if len(result.Registries) != 1 {
+					t.Fatalf("len(Registries) = %d, want 1: %v", len(result.Registries), result.Registries)
+				}
+				if got := result.Registries[0]; !reflect.DeepEqual(got, dropIn.Registries[0]) {
+					t.Errorf("Registries[0] = %+v, want drop-in entry %+v", got, dropIn.Registries[0])
+				}
+				// The drop-in's blocked=true must win over the base entry.
+				if !result.IsBlocked(tt.basePrefix + "/foo:v1") {
+					t.Errorf("IsBlocked(%q) = false, want true", tt.basePrefix+"/foo:v1")
+				}
+			} else {
+				if len(result.Registries) != 2 {
+					t.Fatalf("len(Registries) = %d, want 2: %v", len(result.Registries), result.Registries)
+				}
+			}
+		})
+	}
+}
+
 func TestLoadSystemRegistriesConfig_NotFound(t *testing.T) {
 	// Save and restore system paths
 	origSysPath := systemRegistriesConfPath
@@ -2177,6 +2243,56 @@ func TestLoadRegistriesConfigFromResolver_MergeAll_DropInError(t *testing.T) {
 	_, err := loadRegistriesConfigFromResolver(resolver)
 	if err == nil {
 		t.Error("expected error when MergeAll drop-in config is invalid")
+	}
+}
+
+func TestLoadRegistriesConfigFromResolver_MergeAll_TierOrder(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// System tier: main config and a drop-in that overrides its location.
+	systemDir := filepath.Join(tmpDir, "system")
+	if err := os.MkdirAll(filepath.Join(systemDir, "registries.conf.d"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	systemMain := filepath.Join(systemDir, "registries.conf")
+	if err := os.WriteFile(systemMain, []byte(`[[registry]]
+prefix = "registry.example.com"
+location = "system-main"`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(systemDir, "registries.conf.d", "50-system.conf"), []byte(`[[registry]]
+prefix = "registry.example.com"
+location = "system-drop-in"`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// User tier: main config only. It must override the system drop-in.
+	userDir := filepath.Join(tmpDir, "user")
+	if err := os.MkdirAll(filepath.Join(userDir, "registries.conf.d"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	userMain := filepath.Join(userDir, "registries.conf")
+	if err := os.WriteFile(userMain, []byte(`[[registry]]
+prefix = "registry.example.com"
+location = "user-main"`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	resolver := &stubResolver{
+		mainPaths:  []string{systemMain, userMain},
+		dropInDirs: []string{filepath.Join(systemDir, "registries.conf.d"), filepath.Join(userDir, "registries.conf.d")},
+		strategy:   configpaths.MergeAll,
+	}
+	config, err := loadRegistriesConfigFromResolver(resolver)
+	if err != nil {
+		t.Fatalf("loadRegistriesConfigFromResolver() error = %v", err)
+	}
+	reg := config.FindRegistry("registry.example.com/foo")
+	if reg == nil {
+		t.Fatal("FindRegistry() = nil, want the merged registry")
+	}
+	if want := "user-main"; reg.Location != want {
+		t.Errorf("FindRegistry().Location = %q, want %q (documented order: system main, system drop-ins, user main, user drop-ins)", reg.Location, want)
 	}
 }
 

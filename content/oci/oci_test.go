@@ -2005,6 +2005,93 @@ func TestStore_Tags(t *testing.T) {
 	}
 }
 
+func TestStore_Tags_callbackCanDelete(t *testing.T) {
+	tempDir := t.TempDir()
+	s, err := New(tempDir)
+	if err != nil {
+		t.Fatal("New() error =", err)
+	}
+	ctx := context.Background()
+
+	// Push a minimal manifest with a tag.
+	config := []byte("config")
+	configDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageConfig,
+		Digest:    digest.FromBytes(config),
+		Size:      int64(len(config)),
+	}
+	layer := []byte("layer")
+	layerDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageLayer,
+		Digest:    digest.FromBytes(layer),
+		Size:      int64(len(layer)),
+	}
+	manifestJSON, err := json.Marshal(ocispec.Manifest{
+		Config: configDesc,
+		Layers: []ocispec.Descriptor{layerDesc},
+	})
+	if err != nil {
+		t.Fatal("json.Marshal() error =", err)
+	}
+	manifestDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageManifest,
+		Digest:    digest.FromBytes(manifestJSON),
+		Size:      int64(len(manifestJSON)),
+	}
+	for _, blob := range []struct {
+		desc ocispec.Descriptor
+		data []byte
+	}{
+		{configDesc, config},
+		{layerDesc, layer},
+		{manifestDesc, manifestJSON},
+	} {
+		if err := s.Push(ctx, blob.desc, bytes.NewReader(blob.data)); err != nil {
+			t.Fatalf("Store.Push() error = %v", err)
+		}
+	}
+	if err := s.Tag(ctx, manifestDesc, "v1"); err != nil {
+		t.Fatalf("Store.Tag() error = %v", err)
+	}
+
+	// Delete and GC both take the store write lock. They must not deadlock when
+	// called from the Tags callback.
+	done := make(chan error, 1)
+	go func() {
+		done <- s.Tags(ctx, "", func(tags []string) error {
+			if !reflect.DeepEqual(tags, []string{"v1"}) {
+				return fmt.Errorf("Store.Tags() callback got %v, want [v1]", tags)
+			}
+			if err := s.Delete(ctx, manifestDesc); err != nil {
+				return fmt.Errorf("Store.Delete() in Tags callback: %w", err)
+			}
+			if err := s.GC(ctx); err != nil {
+				return fmt.Errorf("Store.GC() in Tags callback: %w", err)
+			}
+			return nil
+		})
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Store.Tags() error = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Store.Tags() deadlocked while its callback called Delete and GC")
+	}
+
+	var got []string
+	if err := s.Tags(ctx, "", func(tags []string) error {
+		got = tags
+		return nil
+	}); err != nil {
+		t.Fatalf("Store.Tags() error = %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("Store.Tags() after Delete = %v, want no tags", got)
+	}
+}
+
 func TestStore_BasicDelete(t *testing.T) {
 	content := []byte("test delete")
 	desc := ocispec.Descriptor{
@@ -2419,6 +2506,88 @@ func TestStore_DeleteWithAutoGC(t *testing.T) {
 		if !equalDescriptorSet(predecessors, want) {
 			t.Errorf("Store.Predecessors(%d) = %v, want %v", i, predecessors, want)
 		}
+	}
+}
+
+func TestStore_Delete_MissingDanglingBlob(t *testing.T) {
+	tempDir := t.TempDir()
+	s, err := New(tempDir)
+	if err != nil {
+		t.Fatal("New() error =", err)
+	}
+	ctx := context.Background()
+
+	config := []byte("config")
+	configDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageConfig, config)
+	layer1 := []byte("layer one")
+	layer1Desc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageLayer, layer1)
+	layer2 := []byte("layer two")
+	layer2Desc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageLayer, layer2)
+	manifest := ocispec.Manifest{
+		Config: configDesc,
+		Layers: []ocispec.Descriptor{layer1Desc, layer2Desc},
+	}
+	manifest.SchemaVersion = 2
+	manifestJSON, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal("json.Marshal() error =", err)
+	}
+	manifestDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, manifestJSON)
+
+	for _, blob := range []struct {
+		desc ocispec.Descriptor
+		data []byte
+	}{
+		{configDesc, config},
+		{layer1Desc, layer1},
+		{layer2Desc, layer2},
+		{manifestDesc, manifestJSON},
+	} {
+		if err := s.Push(ctx, blob.desc, bytes.NewReader(blob.data)); err != nil {
+			t.Fatalf("Store.Push() error = %v", err)
+		}
+	}
+	if err := s.Tag(ctx, manifestDesc, "v1"); err != nil {
+		t.Fatalf("Store.Tag() error = %v", err)
+	}
+
+	// Remove a dangling layer from disk before deleting the manifest.
+	missingPath := filepath.Join(tempDir, ocispec.ImageBlobsDir, layer1Desc.Digest.Algorithm().String(), layer1Desc.Digest.Encoded())
+	if err := os.Remove(missingPath); err != nil {
+		t.Fatalf("os.Remove() error = %v", err)
+	}
+	// Reopen the store, as a caller would after the blob went missing.
+	s, err = New(tempDir)
+	if err != nil {
+		t.Fatal("New() after removing blob error =", err)
+	}
+
+	if err := s.Delete(ctx, manifestDesc); err != nil {
+		t.Fatalf("Store.Delete() error = %v, want nil for an already-missing dangling blob", err)
+	}
+	for _, desc := range []ocispec.Descriptor{configDesc, layer1Desc, layer2Desc, manifestDesc} {
+		exists, err := s.Exists(ctx, desc)
+		if err != nil {
+			t.Fatalf("Store.Exists() error = %v", err)
+		}
+		if exists {
+			t.Errorf("Store.Exists(%s) = true after Delete, want false", desc.Digest)
+		}
+	}
+	var tags []string
+	if err := s.Tags(ctx, "", func(got []string) error {
+		tags = got
+		return nil
+	}); err != nil {
+		t.Fatalf("Store.Tags() error = %v", err)
+	}
+	if len(tags) != 0 {
+		t.Errorf("Store.Tags() = %v after Delete, want none", tags)
+	}
+
+	// A missing requested target is still ErrNotFound.
+	if err := s.Delete(ctx, manifestDesc); !errors.Is(err, errdef.ErrNotFound) {
+		t.Errorf("Store.Delete() of a missing target error = %v, want %v", err, errdef.ErrNotFound)
 	}
 }
 

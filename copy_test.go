@@ -2023,6 +2023,9 @@ func TestCopyGraph_WithOptions(t *testing.T) {
 					t.Fatalf("CopyGraph() error = %v, wantErr %v", err, tt.wantErr)
 				}
 				if tt.wantErr != nil {
+					if err != tt.wantErr {
+						t.Errorf("CopyGraph() error = %v, want the exact PreCopy error %v", err, tt.wantErr)
+					}
 					return
 				}
 
@@ -2316,6 +2319,7 @@ func TestCopyGraph_MountFromRejected(t *testing.T) {
 		putStatus     int
 		wantEvents    []string
 		wantErrOp     string
+		wantErrOrigin oras.CopyErrorOrigin
 		wantErrStatus int
 	}{
 		{
@@ -2337,6 +2341,7 @@ func TestCopyGraph_MountFromRejected(t *testing.T) {
 			uploadStatus:  http.StatusForbidden,
 			wantEvents:    []string{"mount denied", "PreCopy"},
 			wantErrOp:     "Push",
+			wantErrOrigin: oras.CopyErrorOriginDestination,
 			wantErrStatus: http.StatusForbidden,
 		},
 		{
@@ -2345,7 +2350,8 @@ func TestCopyGraph_MountFromRejected(t *testing.T) {
 			uploadStatus:  http.StatusAccepted,
 			putStatus:     http.StatusForbidden,
 			wantEvents:    []string{"mount declined", "PreCopy", "upload"},
-			wantErrOp:     "Mount",
+			wantErrOp:     "Push",
+			wantErrOrigin: oras.CopyErrorOriginDestination,
 			wantErrStatus: http.StatusForbidden,
 		},
 	}
@@ -2414,6 +2420,7 @@ func TestCopyGraph_MountFromRejected(t *testing.T) {
 				var copyErr *oras.CopyError
 				var errResp *errcode.ErrorResponse
 				if !errors.As(err, &copyErr) || copyErr.Op != tt.wantErrOp ||
+					copyErr.Origin != tt.wantErrOrigin ||
 					!errors.As(err, &errResp) || errResp.StatusCode != tt.wantErrStatus {
 					t.Fatalf("CopyGraph() error = %v, want %s error with status %d", err, tt.wantErrOp, tt.wantErrStatus)
 				}
@@ -2422,6 +2429,47 @@ func TestCopyGraph_MountFromRejected(t *testing.T) {
 				t.Errorf("events = %v, want %v", events, tt.wantEvents)
 			}
 		})
+	}
+}
+
+func TestCopyGraph_MountFromSourceFetchError(t *testing.T) {
+	ctx := context.Background()
+	desc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageLayer, []byte("hello world"))
+	src := cas.NewMemory() // the blob is absent from the source
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead:
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost && r.URL.Query().Get("from") != "":
+			w.Header().Set("Location", "/v2/test/blobs/uploads/1")
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer ts.Close()
+	dst, err := remote.NewRepository(strings.TrimPrefix(ts.URL, "http://") + "/test")
+	if err != nil {
+		t.Fatalf("NewRepository() error = %v", err)
+	}
+	dst.Registry.PlainHTTP = true
+
+	err = oras.CopyGraph(ctx, src, dst, desc, oras.CopyGraphOptions{
+		MountFrom: func(context.Context, ocispec.Descriptor) ([]string, error) {
+			return []string{"declined"}, nil
+		},
+	})
+	var copyErr *oras.CopyError
+	if !errors.As(err, &copyErr) {
+		t.Fatalf("CopyGraph() error = %v, want *CopyError", err)
+	}
+	if copyErr.Op != "Fetch" || copyErr.Origin != oras.CopyErrorOriginSource {
+		t.Errorf("CopyError = {Op:%q Origin:%v}, want {Op:\"Fetch\" Origin:source}", copyErr.Op, copyErr.Origin)
+	}
+	if !errors.Is(err, errdef.ErrNotFound) {
+		t.Errorf("CopyGraph() error = %v, want %v", err, errdef.ErrNotFound)
 	}
 }
 
@@ -3278,7 +3326,10 @@ func TestCopyGraph_CopyError(t *testing.T) {
 		if !ok {
 			t.Fatalf("CopyGraph() error is not a CopyError: %v", err)
 		}
-		if want := oras.CopyErrorOriginDestination; copyErr.Origin != want {
+		if want := "Fetch"; copyErr.Op != want {
+			t.Errorf("CopyError op = %v, want %v", copyErr.Op, want)
+		}
+		if want := oras.CopyErrorOriginSource; copyErr.Origin != want {
 			t.Errorf("CopyError origin = %v, want %v", copyErr.Origin, want)
 		}
 		if wantErr := errFetch; !errors.Is(copyErr.Err, wantErr) {
