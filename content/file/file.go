@@ -1177,12 +1177,8 @@ func (s *Store) canonicalWritePath(path string) (string, error) {
 	}
 	resolved := filepath.Join(resolvedDir, filepath.Base(path))
 	if !s.AllowPathTraversalOnWrite {
-		base, err := filepath.Abs(s.workingDir)
-		if err != nil {
-			return "", err
-		}
 		baseHops := 0
-		realBase, _, err := resolvePartial(base, &baseHops)
+		realBase, _, err := resolvePartial(s.workingDir, &baseHops)
 		if err != nil {
 			return "", err
 		}

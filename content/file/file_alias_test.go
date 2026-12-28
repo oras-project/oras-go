@@ -124,3 +124,69 @@ func TestStore_Push_SymlinkAliasDanglingBeforeTarget(t *testing.T) {
 		t.Errorf("real/file.txt = %q, want %q", got, first)
 	}
 }
+
+func TestStore_canonicalWritePath(t *testing.T) {
+	workingDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newTestStore(t, workingDir)
+
+	// A symlink in a parent component resolves; the final component stays as
+	// written so it can be replaced instead of followed.
+	realDir := filepath.Join(workingDir, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(workingDir, "alias")); err != nil {
+		t.Skip("symlinks not available:", err)
+	}
+	got, err := s.canonicalWritePath(filepath.Join(workingDir, "alias", "file.txt"))
+	if err != nil {
+		t.Fatalf("canonicalWritePath(alias/file.txt) error = %v", err)
+	}
+	if want := filepath.Join(realDir, "file.txt"); got != want {
+		t.Errorf("canonicalWritePath(alias/file.txt) = %q, want %q", got, want)
+	}
+	got, err = s.canonicalWritePath(filepath.Join(workingDir, "alias"))
+	if err != nil {
+		t.Fatalf("canonicalWritePath(alias) error = %v", err)
+	}
+	if want := filepath.Join(workingDir, "alias"); got != want {
+		t.Errorf("canonicalWritePath(alias) = %q, want %q (final component must stay verbatim)", got, want)
+	}
+
+	// A dangling symlink whose target traverses before any missing component
+	// cannot be resolved safely and is rejected.
+	if err := os.Symlink("missing/../real", filepath.Join(workingDir, "bad")); err != nil {
+		t.Fatal(err)
+	}
+	badPath := filepath.Join(workingDir, "bad", "file.txt")
+	if _, err := s.canonicalWritePath(badPath); !errors.Is(err, ErrPathTraversalDisallowed) {
+		t.Errorf("canonicalWritePath(bad/file.txt) error = %v, want %v", err, ErrPathTraversalDisallowed)
+	}
+
+	// With path traversal allowed, the unresolved path is kept as before.
+	s.AllowPathTraversalOnWrite = true
+	got, err = s.canonicalWritePath(badPath)
+	if err != nil {
+		t.Fatalf("canonicalWritePath(bad/file.txt) with traversal allowed error = %v", err)
+	}
+	if got != badPath {
+		t.Errorf("canonicalWritePath(bad/file.txt) with traversal allowed = %q, want %q", got, badPath)
+	}
+
+	// A symlink loop in the working directory cannot be resolved as a base.
+	loopBase := t.TempDir()
+	if err := os.Symlink("loop", filepath.Join(loopBase, "loop")); err != nil {
+		t.Fatal(err)
+	}
+	loopStore, err := New(filepath.Join(loopBase, "loop"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loopStore.Close()
+	if _, err := loopStore.canonicalWritePath(filepath.Join(loopBase, "file.txt")); !errors.Is(err, ErrPathTraversalDisallowed) {
+		t.Errorf("canonicalWritePath with looping workingDir error = %v, want %v", err, ErrPathTraversalDisallowed)
+	}
+}
