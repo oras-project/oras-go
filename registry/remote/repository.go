@@ -1211,9 +1211,6 @@ func (s *blobStore) FetchAt(ctx context.Context, target ocispec.Descriptor, offs
 
 // fetchAt is FetchAt without the policy check.
 func (s *blobStore) fetchAt(ctx context.Context, target ocispec.Descriptor, offset int64) (rc io.ReadCloser, err error) {
-	if offset == 0 {
-		return s.fetch(ctx, target)
-	}
 	if offset < 0 || offset > target.Size {
 		return nil, fmt.Errorf("fetch blob %s: invalid offset %d for size %d", target.Digest, offset, target.Size)
 	}
@@ -1222,6 +1219,9 @@ func (s *blobStore) fetchAt(ctx context.Context, target ocispec.Descriptor, offs
 	}
 	if offset == target.Size {
 		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	if offset == 0 {
+		return s.fetch(ctx, target)
 	}
 
 	repoRef := s.repo.reference()
