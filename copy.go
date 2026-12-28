@@ -392,6 +392,7 @@ func mountOrCopyNode(ctx context.Context, src content.ReadOnlyStorage, dst conte
 	for i, sourceRepository := range sourceRepositories {
 		// try mounting this source repository
 		var mountFailed bool
+		var contentErr error
 		getContent := func() (io.ReadCloser, error) {
 			// the invocation of getContent indicates that mounting has failed
 			mountFailed = true
@@ -405,10 +406,16 @@ func mountOrCopyNode(ctx context.Context, src content.ReadOnlyStorage, dst conte
 			// but first call the PreCopy function
 			if opts.PreCopy != nil {
 				if err := opts.PreCopy(ctx, desc); err != nil {
+					contentErr = err
 					return nil, err
 				}
 			}
-			return src.Fetch(ctx, desc)
+			rc, err := src.Fetch(ctx, desc)
+			if err != nil {
+				contentErr = newCopyError("Fetch", CopyErrorOriginSource, err)
+				return nil, err
+			}
+			return rc, nil
 		}
 
 		// Mount or copy
@@ -417,6 +424,12 @@ func mountOrCopyNode(ctx context.Context, src content.ReadOnlyStorage, dst conte
 				// PreCopy made the blob available in the target
 				return nil
 			}
+			if contentErr != nil {
+				// PreCopy or the source fetch failed inside getContent. Preserve
+				// the same error shape as copyNode: a PreCopy error unwrapped,
+				// a source fetch error as a source "Fetch" CopyError.
+				return contentErr
+			}
 			if !mountFailed && isAccessDeniedError(err) {
 				// The registry denied the mount, e.g. because the credential
 				// for dst cannot pull from sourceRepository.
@@ -424,6 +437,11 @@ func mountOrCopyNode(ctx context.Context, src content.ReadOnlyStorage, dst conte
 					continue
 				}
 				return copyNode(ctx, src, dst, desc, opts)
+			}
+			if mountFailed {
+				// Mounting was declined and getContent succeeded, so the error
+				// came from uploading the content to the destination.
+				return newCopyError("Push", CopyErrorOriginDestination, err)
 			}
 			return newCopyError("Mount", CopyErrorOriginDestination, err)
 		}
