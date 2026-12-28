@@ -438,7 +438,7 @@ func (s *Store) Resolve(ctx context.Context, reference string) (ocispec.Descript
 		return ocispec.Descriptor{}, errdef.ErrMissingReference
 	}
 
-	return resolveReference(ctx, s.tagResolver, os.DirFS(s.root), reference)
+	return resolveReference(ctx, s.tagResolver, s.graph, os.DirFS(s.root), reference)
 }
 
 // Untag disassociates a reference string from its descriptor.

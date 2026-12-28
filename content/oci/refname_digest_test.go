@@ -22,6 +22,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -29,6 +30,7 @@ import (
 	specs "github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3"
+	"github.com/oras-project/oras-go/v3/content/memory"
 	"github.com/oras-project/oras-go/v3/errdef"
 )
 
@@ -319,5 +321,53 @@ func TestVerify_ReportsMismatchedDigestRefName(t *testing.T) {
 	}
 	if len(report.Layout) != 0 {
 		t.Fatalf("Layout = %v, want none", report.Layout)
+	}
+}
+
+// A manifest that is only listed by an index is not in index.json, but must
+// still be resolved as a manifest, or a copy leaves out the content it
+// references.
+func TestResolve_UnlistedManifestDigest(t *testing.T) {
+	ctx := context.Background()
+	l := newRefNameLayout(t)
+	manifest := l.manifest("layer")
+	child := manifest
+	child.Platform = &ocispec.Platform{Architecture: "arm64", OS: "linux"}
+	index, err := json.Marshal(ocispec.Index{
+		Versioned: specs.Versioned{SchemaVersion: 2},
+		MediaType: ocispec.MediaTypeImageIndex,
+		Manifests: []ocispec.Descriptor{child},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.writeIndex(withRefName(l.blob(ocispec.MediaTypeImageIndex, index), "v1"))
+	layer := digest.FromString("layer")
+
+	for name, s := range openRefNameStores(t, l) {
+		t.Run(name, func(t *testing.T) {
+			got, err := s.Resolve(ctx, manifest.Digest.String())
+			if err != nil {
+				t.Fatalf("Resolve(%s) error = %v", manifest.Digest, err)
+			}
+			if !reflect.DeepEqual(got, manifest) {
+				t.Errorf("Resolve(%s) = %v, want %v", manifest.Digest, got, manifest)
+			}
+			got, err = s.Resolve(ctx, layer.String())
+			if err != nil {
+				t.Fatalf("Resolve(%s) error = %v", layer, err)
+			}
+			if want := "application/octet-stream"; got.MediaType != want {
+				t.Errorf("Resolve(%s) media type = %s, want %s", layer, got.MediaType, want)
+			}
+
+			dst := memory.New()
+			if _, err := oras.Copy(ctx, s.(oras.ReadOnlyTarget), manifest.Digest.String(), dst, "arm64", oras.DefaultCopyOptions); err != nil {
+				t.Fatalf("Copy() error = %v", err)
+			}
+			if ok, err := dst.Exists(ctx, ocispec.Descriptor{MediaType: ocispec.MediaTypeImageLayer, Digest: layer, Size: int64(len("layer"))}); err != nil || !ok {
+				t.Errorf("layer exists after Copy() = %v, %v; want true", ok, err)
+			}
+		})
 	}
 }
