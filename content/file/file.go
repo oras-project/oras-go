@@ -570,20 +570,55 @@ func (s *Store) saveFile(fp *os.File, expected ocispec.Descriptor, content io.Re
 }
 
 // pushFile saves content matching the descriptor to the target path.
-func (s *Store) pushFile(target string, expected ocispec.Descriptor, content io.Reader) error {
-	if err := ensureDir(filepath.Dir(target)); err != nil {
-		return fmt.Errorf("failed to ensure directories of the target path: %w", err)
-	}
-
-	// resolveWritePath only resolves symlinks in the ancestors of target, so a
-	// symlink at target itself, e.g. one planted by an earlier unpacked layer,
-	// would redirect the write outside the working directory. Replace such a
-	// symlink with a regular file, and refuse to follow one planted after this
-	// check. (GHSA-2hhj-vj64-hx3j)
-	if err := removeSymlink(target); err != nil {
+//
+// resolveWritePath checks the ancestors of target once, but an unpacked layer
+// pushed concurrently can replace one of them with a symlink afterwards, so
+// every operation on target goes through a root bounded by the working
+// directory. A path that resolves outside it then fails instead of creating,
+// truncating or removing a file there.
+//
+// The working directory root still follows a symlink that stays inside it, so
+// a parent directory replaced during the download could make a later removal
+// by path delete a file that the pull did not create. The parent directory of
+// target is therefore opened once, before the download, and the file is
+// created in and removed from that directory.
+func (s *Store) pushFile(target string, expected ocispec.Descriptor, content io.Reader) (err error) {
+	root, rel, err := s.openFileRoot(target)
+	if err != nil {
 		return err
 	}
-	fp, err := createNoFollow(target, 0666)
+	defer func() {
+		closeErr := root.Close()
+		if err == nil {
+			err = closeErr
+		}
+	}()
+
+	dir, name := filepath.Dir(rel), filepath.Base(rel)
+	parent := root
+	if dir != "." {
+		if err := root.MkdirAll(dir, 0777); err != nil {
+			return fmt.Errorf("failed to ensure directories of the target path: %w", err)
+		}
+		if parent, err = root.OpenRoot(dir); err != nil {
+			return fmt.Errorf("failed to open the directory of the target path: %w", err)
+		}
+		defer func() {
+			closeErr := parent.Close()
+			if err == nil {
+				err = closeErr
+			}
+		}()
+	}
+
+	// A symlink at target itself, e.g. one planted by an earlier unpacked
+	// layer, would redirect the write. Replace such a symlink with a regular
+	// file, and refuse to follow one planted after this check.
+	// (GHSA-2hhj-vj64-hx3j)
+	if err := removeSymlinkIn(parent, name); err != nil {
+		return err
+	}
+	fp, err := createNoFollowIn(parent, name, 0666)
 	if err != nil {
 		return fmt.Errorf("failed to create file %s: %w", target, err)
 	}
@@ -591,7 +626,7 @@ func (s *Store) pushFile(target string, expected ocispec.Descriptor, content io.
 	if err := s.saveFile(fp, expected, content); err != nil {
 		// Do not leave content that failed verification, or was only partly
 		// written, at the target path, where it looks like a pulled file.
-		if removeErr := os.Remove(target); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		if removeErr := parent.Remove(name); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			return errors.Join(err, fmt.Errorf("failed to remove %s: %w", target, removeErr))
 		}
 		return err
@@ -760,6 +795,34 @@ func (s *Store) openExtractionRoot(target string) (*os.Root, string, error) {
 			return nil, "", err
 		}
 		base, rel = target, "."
+	}
+	if err := ensureDir(base); err != nil {
+		return nil, "", fmt.Errorf("failed to ensure directories of the target path: %w", err)
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return nil, "", err
+	}
+	return root, rel, nil
+}
+
+// openFileRoot opens the directory that bounds the write of a file to target,
+// and returns it with the path of target inside it.
+//
+// The bound is the working directory, as for openExtractionRoot. When path
+// traversal is allowed, target can be outside the working directory, and its
+// parent directory is used as the bound instead.
+func (s *Store) openFileRoot(target string) (*os.Root, string, error) {
+	base, err := filepath.Abs(s.workingDir)
+	if err != nil {
+		return nil, "", err
+	}
+	rel, err := filepath.Rel(base, target)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(filepath.ToSlash(rel), "../") {
+		if !s.AllowPathTraversalOnWrite {
+			return nil, "", ErrPathTraversalDisallowed
+		}
+		base, rel = filepath.Dir(target), filepath.Base(target)
 	}
 	if err := ensureDir(base); err != nil {
 		return nil, "", fmt.Errorf("failed to ensure directories of the target path: %w", err)
