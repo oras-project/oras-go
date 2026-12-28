@@ -2989,6 +2989,53 @@ func TestStore_GCReferrerWithMissingSubject(t *testing.T) {
 	}
 }
 
+// A subject that exists but is not a valid manifest is an error, not a
+// missing subject: GC cannot tell what its chain would reach.
+func TestStore_GCReferrerWithInvalidSubject(t *testing.T) {
+	ctx := t.Context()
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal("New() error =", err)
+	}
+
+	config := []byte("{}")
+	configDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageConfig, config)
+	invalid := []byte("{")
+	invalidSubject := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, invalid)
+	manifestJSON, err := json.Marshal(ocispec.Manifest{
+		Config:  configDesc,
+		Subject: &invalidSubject,
+	})
+	if err != nil {
+		t.Fatal("json.Marshal() error =", err)
+	}
+	manifestDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, manifestJSON)
+	for _, blob := range []struct {
+		desc ocispec.Descriptor
+		data []byte
+	}{
+		{configDesc, config},
+		{manifestDesc, manifestJSON},
+	} {
+		if err := s.Push(ctx, blob.desc, bytes.NewReader(blob.data)); err != nil {
+			t.Fatalf("Store.Push() error = %v", err)
+		}
+	}
+	// Plant the invalid subject blob on disk: Push validates manifest JSON, so a
+	// store with a corrupt subject is what GC has to tolerate.
+	invalidPath := filepath.Join(s.root, ocispec.ImageBlobsDir, invalidSubject.Digest.Algorithm().String(), invalidSubject.Digest.Encoded())
+	if err := os.MkdirAll(filepath.Dir(invalidPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(invalidPath, invalid, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.GC(ctx); err == nil {
+		t.Fatal("Store.GC() error = nil, want an invalid subject error")
+	}
+}
+
 func TestStore_GCAndDeleteOnIndex(t *testing.T) {
 	tempDir := t.TempDir()
 	s, err := New(tempDir)

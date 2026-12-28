@@ -543,6 +543,15 @@ func (s *Store) gcIndex(ctx context.Context) error {
 		tagged.Add(desc.Digest)
 	}
 
+	// keepReferrer adds an untagged referrer, and what it references, to the
+	// reachable content.
+	keepReferrer := func(desc ocispec.Descriptor) error {
+		if err := tagResolver.Tag(ctx, deleteAnnotationRefName(desc), desc.Digest.String()); err != nil {
+			return err
+		}
+		return graph.IndexAll(ctx, s.storage, descriptor.Plain(desc))
+	}
+
 	// index referrer manifests
 	type unreachedReferrer struct {
 		desc ocispec.Descriptor
@@ -575,11 +584,7 @@ func (s *Store) gcIndex(ctx context.Context) error {
 			subject = *next
 		}
 		if reached {
-			if err := tagResolver.Tag(ctx, deleteAnnotationRefName(desc), desc.Digest.String()); err != nil {
-				return err
-			}
-			plain := descriptor.Plain(desc)
-			if err := graph.IndexAll(ctx, s.storage, plain); err != nil {
+			if err := keepReferrer(desc); err != nil {
 				return err
 			}
 		} else if len(subjects) > 0 {
@@ -598,11 +603,7 @@ func (s *Store) gcIndex(ctx context.Context) error {
 				unreached = append(unreached, referrer)
 				continue
 			}
-			if err := tagResolver.Tag(ctx, deleteAnnotationRefName(referrer.desc), referrer.desc.Digest.String()); err != nil {
-				return err
-			}
-			plain := descriptor.Plain(referrer.desc)
-			if err := graph.IndexAll(ctx, s.storage, plain); err != nil {
+			if err := keepReferrer(referrer.desc); err != nil {
 				return err
 			}
 			added = true
