@@ -2001,6 +2001,93 @@ func TestStore_Tags(t *testing.T) {
 	}
 }
 
+func TestStore_Tags_callbackCanDelete(t *testing.T) {
+	tempDir := t.TempDir()
+	s, err := New(tempDir)
+	if err != nil {
+		t.Fatal("New() error =", err)
+	}
+	ctx := context.Background()
+
+	// Push a minimal manifest with a tag.
+	config := []byte("config")
+	configDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageConfig,
+		Digest:    digest.FromBytes(config),
+		Size:      int64(len(config)),
+	}
+	layer := []byte("layer")
+	layerDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageLayer,
+		Digest:    digest.FromBytes(layer),
+		Size:      int64(len(layer)),
+	}
+	manifestJSON, err := json.Marshal(ocispec.Manifest{
+		Config: configDesc,
+		Layers: []ocispec.Descriptor{layerDesc},
+	})
+	if err != nil {
+		t.Fatal("json.Marshal() error =", err)
+	}
+	manifestDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageManifest,
+		Digest:    digest.FromBytes(manifestJSON),
+		Size:      int64(len(manifestJSON)),
+	}
+	for _, blob := range []struct {
+		desc ocispec.Descriptor
+		data []byte
+	}{
+		{configDesc, config},
+		{layerDesc, layer},
+		{manifestDesc, manifestJSON},
+	} {
+		if err := s.Push(ctx, blob.desc, bytes.NewReader(blob.data)); err != nil {
+			t.Fatalf("Store.Push() error = %v", err)
+		}
+	}
+	if err := s.Tag(ctx, manifestDesc, "v1"); err != nil {
+		t.Fatalf("Store.Tag() error = %v", err)
+	}
+
+	// Delete and GC both take the store write lock. They must not deadlock when
+	// called from the Tags callback.
+	done := make(chan error, 1)
+	go func() {
+		done <- s.Tags(ctx, "", func(tags []string) error {
+			if !reflect.DeepEqual(tags, []string{"v1"}) {
+				return fmt.Errorf("Store.Tags() callback got %v, want [v1]", tags)
+			}
+			if err := s.Delete(ctx, manifestDesc); err != nil {
+				return fmt.Errorf("Store.Delete() in Tags callback: %w", err)
+			}
+			if err := s.GC(ctx); err != nil {
+				return fmt.Errorf("Store.GC() in Tags callback: %w", err)
+			}
+			return nil
+		})
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Store.Tags() error = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Store.Tags() deadlocked while its callback called Delete and GC")
+	}
+
+	var got []string
+	if err := s.Tags(ctx, "", func(tags []string) error {
+		got = tags
+		return nil
+	}); err != nil {
+		t.Fatalf("Store.Tags() error = %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("Store.Tags() after Delete = %v, want no tags", got)
+	}
+}
+
 func TestStore_BasicDelete(t *testing.T) {
 	content := []byte("test delete")
 	desc := ocispec.Descriptor{
@@ -2418,6 +2505,88 @@ func TestStore_DeleteWithAutoGC(t *testing.T) {
 	}
 }
 
+func TestStore_Delete_MissingDanglingBlob(t *testing.T) {
+	tempDir := t.TempDir()
+	s, err := New(tempDir)
+	if err != nil {
+		t.Fatal("New() error =", err)
+	}
+	ctx := context.Background()
+
+	config := []byte("config")
+	configDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageConfig, config)
+	layer1 := []byte("layer one")
+	layer1Desc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageLayer, layer1)
+	layer2 := []byte("layer two")
+	layer2Desc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageLayer, layer2)
+	manifest := ocispec.Manifest{
+		Config: configDesc,
+		Layers: []ocispec.Descriptor{layer1Desc, layer2Desc},
+	}
+	manifest.SchemaVersion = 2
+	manifestJSON, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal("json.Marshal() error =", err)
+	}
+	manifestDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, manifestJSON)
+
+	for _, blob := range []struct {
+		desc ocispec.Descriptor
+		data []byte
+	}{
+		{configDesc, config},
+		{layer1Desc, layer1},
+		{layer2Desc, layer2},
+		{manifestDesc, manifestJSON},
+	} {
+		if err := s.Push(ctx, blob.desc, bytes.NewReader(blob.data)); err != nil {
+			t.Fatalf("Store.Push() error = %v", err)
+		}
+	}
+	if err := s.Tag(ctx, manifestDesc, "v1"); err != nil {
+		t.Fatalf("Store.Tag() error = %v", err)
+	}
+
+	// Remove a dangling layer from disk before deleting the manifest.
+	missingPath := filepath.Join(tempDir, ocispec.ImageBlobsDir, layer1Desc.Digest.Algorithm().String(), layer1Desc.Digest.Encoded())
+	if err := os.Remove(missingPath); err != nil {
+		t.Fatalf("os.Remove() error = %v", err)
+	}
+	// Reopen the store, as a caller would after the blob went missing.
+	s, err = New(tempDir)
+	if err != nil {
+		t.Fatal("New() after removing blob error =", err)
+	}
+
+	if err := s.Delete(ctx, manifestDesc); err != nil {
+		t.Fatalf("Store.Delete() error = %v, want nil for an already-missing dangling blob", err)
+	}
+	for _, desc := range []ocispec.Descriptor{configDesc, layer1Desc, layer2Desc, manifestDesc} {
+		exists, err := s.Exists(ctx, desc)
+		if err != nil {
+			t.Fatalf("Store.Exists() error = %v", err)
+		}
+		if exists {
+			t.Errorf("Store.Exists(%s) = true after Delete, want false", desc.Digest)
+		}
+	}
+	var tags []string
+	if err := s.Tags(ctx, "", func(got []string) error {
+		tags = got
+		return nil
+	}); err != nil {
+		t.Fatalf("Store.Tags() error = %v", err)
+	}
+	if len(tags) != 0 {
+		t.Errorf("Store.Tags() = %v after Delete, want none", tags)
+	}
+
+	// A missing requested target is still ErrNotFound.
+	if err := s.Delete(ctx, manifestDesc); !errors.Is(err, errdef.ErrNotFound) {
+		t.Errorf("Store.Delete() of a missing target error = %v, want %v", err, errdef.ErrNotFound)
+	}
+}
+
 // A manifest whose tag has moved to another manifest is no longer tagged, so
 // deleting its parent with AutoGC must delete it as a dangling node.
 func TestStore_DeleteWithAutoGCAfterRetag(t *testing.T) {
@@ -2506,6 +2675,70 @@ func TestStore_DeleteWithAutoGCAfterRetag(t *testing.T) {
 	}
 	if !content.Equal(got, descs[4]) {
 		t.Errorf("Store.Resolve(%q) = %v, want %v", ref, got, descs[4])
+	}
+}
+
+// A referrer of the deleted manifest that is also left dangling by another
+// deleted referrer is queued twice. Delete with AutoGC must delete it once and
+// not fail with ErrNotFound on the second attempt.
+func TestStore_DeleteWithAutoGCReferrerQueuedTwice(t *testing.T) {
+	var blobs [][]byte
+	var descs []ocispec.Descriptor
+	appendBlob := func(mediaType string, blob []byte) {
+		blobs = append(blobs, blob)
+		descs = append(descs, ocispec.Descriptor{
+			MediaType: mediaType,
+			Digest:    digest.FromBytes(blob),
+			Size:      int64(len(blob)),
+		})
+	}
+	appendJSON := func(mediaType string, v any) {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		appendBlob(mediaType, b)
+	}
+
+	appendBlob(ocispec.MediaTypeImageConfig, []byte("config")) // Blob 0
+	appendBlob(ocispec.MediaTypeImageLayer, []byte("foo"))     // Blob 1
+	appendBlob(ocispec.MediaTypeImageLayer, []byte("bar"))     // Blob 2
+	appendJSON(ocispec.MediaTypeImageManifest, ocispec.Manifest{
+		Config: descs[0],
+		Layers: []ocispec.Descriptor{descs[1]},
+	}) // Blob 3: the subject
+	appendJSON(ocispec.MediaTypeImageManifest, ocispec.Manifest{
+		Config:  descs[0],
+		Subject: &descs[3],
+		Layers:  []ocispec.Descriptor{descs[2]},
+	}) // Blob 4: a referrer of blob 3
+	appendJSON(ocispec.MediaTypeImageIndex, ocispec.Index{
+		Subject:   &descs[3],
+		Manifests: []ocispec.Descriptor{descs[4]},
+	}) // Blob 5: a referrer of blob 3 that holds blob 4
+
+	// The referrers of blob 3 are listed in map order, so repeat to cover the
+	// order in which blob 5 is deleted before blob 4.
+	for range 20 {
+		ctx := t.Context()
+		s, err := New(t.TempDir())
+		if err != nil {
+			t.Fatal("New() error =", err)
+		}
+		for i := range blobs {
+			if err := s.Push(ctx, descs[i], bytes.NewReader(blobs[i])); err != nil {
+				t.Fatalf("failed to push test content: %d: %v", i, err)
+			}
+		}
+
+		if err := s.Delete(ctx, descs[3]); err != nil {
+			t.Fatalf("Store.Delete() error = %v", err)
+		}
+		for i, node := range descs {
+			if exists, _ := s.Exists(ctx, node); exists {
+				t.Errorf("blob %d should not exist in store", i)
+			}
+		}
 	}
 }
 
@@ -2861,6 +3094,237 @@ func TestStore_GCWithUnreachableReferrer(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A kept referrer can bring in the subject of another referrer, for example
+// when it is an index that lists the subject. Which of the two is checked first
+// follows the iteration order of a map, and must not change what GC keeps.
+func TestStore_GCReferrerOfContentHeldByReferrer(t *testing.T) {
+	var blobs [][]byte
+	var descs []ocispec.Descriptor
+	appendBlob := func(mediaType string, blob []byte) ocispec.Descriptor {
+		desc := content.NewDescriptorFromBytes(mediaType, blob)
+		blobs = append(blobs, blob)
+		descs = append(descs, desc)
+		return desc
+	}
+	appendJSON := func(mediaType string, v any) ocispec.Descriptor {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return appendBlob(mediaType, b)
+	}
+	config := appendBlob(ocispec.MediaTypeImageConfig, []byte("{}"))
+	appendManifest := func(layer string, subject *ocispec.Descriptor) ocispec.Descriptor {
+		return appendJSON(ocispec.MediaTypeImageManifest, ocispec.Manifest{
+			Config:  config,
+			Subject: subject,
+			Layers:  []ocispec.Descriptor{appendBlob(ocispec.MediaTypeImageLayer, []byte(layer))},
+		})
+	}
+	appendIndex := func(subject, manifest ocispec.Descriptor) {
+		appendJSON(ocispec.MediaTypeImageIndex, ocispec.Index{
+			Subject:   &subject,
+			Manifests: []ocispec.Descriptor{manifest},
+		})
+	}
+
+	image := appendManifest("image", nil)
+	sbom := appendManifest("sbom", nil)
+	appendIndex(image, sbom) // a referrer of image that holds sbom
+	report := appendManifest("report", nil)
+	appendIndex(sbom, report)            // a referrer of sbom that holds report
+	appendManifest("signature", &report) // a referrer of report
+	kept := len(descs)                   // everything above is reachable from image
+	other := appendManifest("other", nil)
+	appendManifest("other-sig", &other) // a referrer of other
+
+	// The references are checked in map order, so repeat to cover the orders in
+	// which a referrer is checked before the one that holds its subject.
+	for range 20 {
+		ctx := t.Context()
+		s, err := New(t.TempDir())
+		if err != nil {
+			t.Fatal("New() error =", err)
+		}
+		for i := range blobs {
+			if err := s.Push(ctx, descs[i], bytes.NewReader(blobs[i])); err != nil {
+				t.Fatalf("failed to push test content: %d: %v", i, err)
+			}
+		}
+		if err := s.Tag(ctx, image, "latest"); err != nil {
+			t.Fatal("Tag() error =", err)
+		}
+
+		if err := s.GC(ctx); err != nil {
+			t.Fatal("GC() error =", err)
+		}
+		for i, desc := range descs {
+			exists, err := s.Exists(ctx, desc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := i < kept; exists != want {
+				t.Errorf("after GC, blob %d exists = %v, want %v", i, exists, want)
+			}
+		}
+		if t.Failed() {
+			return
+		}
+	}
+}
+
+// A referrer whose subject chain ends at content that is not in the store must
+// not make GC fail; the chain cannot reach tagged content, so the referrer is
+// removed like any other unreachable manifest.
+func TestStore_GCReferrerWithMissingSubject(t *testing.T) {
+	ctx := t.Context()
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal("New() error =", err)
+	}
+
+	config := []byte("{}")
+	configDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageConfig, config)
+	missingSubject := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, []byte("missing subject"))
+	manifestJSON, err := json.Marshal(ocispec.Manifest{
+		Config:  configDesc,
+		Subject: &missingSubject,
+	})
+	if err != nil {
+		t.Fatal("json.Marshal() error =", err)
+	}
+	manifestDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, manifestJSON)
+	for _, blob := range []struct {
+		desc ocispec.Descriptor
+		data []byte
+	}{
+		{configDesc, config},
+		{manifestDesc, manifestJSON},
+	} {
+		if err := s.Push(ctx, blob.desc, bytes.NewReader(blob.data)); err != nil {
+			t.Fatalf("Store.Push() error = %v", err)
+		}
+	}
+
+	if err := s.GC(ctx); err != nil {
+		t.Fatalf("Store.GC() error = %v, want the missing subject tolerated", err)
+	}
+	for _, desc := range []ocispec.Descriptor{configDesc, manifestDesc} {
+		exists, err := s.Exists(ctx, desc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if exists {
+			t.Errorf("Store.Exists(%s) = true after GC, want false", desc.Digest)
+		}
+	}
+}
+
+// A subject that exists but is not a valid manifest is an error, not a
+// missing subject: GC cannot tell what its chain would reach.
+func TestStore_GCReferrerWithInvalidSubject(t *testing.T) {
+	ctx := t.Context()
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal("New() error =", err)
+	}
+
+	config := []byte("{}")
+	configDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageConfig, config)
+	invalid := []byte("{")
+	invalidSubject := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, invalid)
+	manifestJSON, err := json.Marshal(ocispec.Manifest{
+		Config:  configDesc,
+		Subject: &invalidSubject,
+	})
+	if err != nil {
+		t.Fatal("json.Marshal() error =", err)
+	}
+	manifestDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, manifestJSON)
+	for _, blob := range []struct {
+		desc ocispec.Descriptor
+		data []byte
+	}{
+		{configDesc, config},
+		{manifestDesc, manifestJSON},
+	} {
+		if err := s.Push(ctx, blob.desc, bytes.NewReader(blob.data)); err != nil {
+			t.Fatalf("Store.Push() error = %v", err)
+		}
+	}
+	// Plant the invalid subject blob on disk: Push validates manifest JSON, so a
+	// store with a corrupt subject is what GC has to tolerate.
+	invalidPath := filepath.Join(s.root, ocispec.ImageBlobsDir, invalidSubject.Digest.Algorithm().String(), invalidSubject.Digest.Encoded())
+	if err := os.MkdirAll(filepath.Dir(invalidPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(invalidPath, invalid, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.GC(ctx); err == nil {
+		t.Fatal("Store.GC() error = nil, want an invalid subject error")
+	}
+}
+
+// A referrer index that reaches the graph but lists a corrupt child manifest
+// makes GC fail instead of silently dropping or keeping the child.
+func TestStore_GCReferrerWithInvalidChild(t *testing.T) {
+	ctx := t.Context()
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal("New() error =", err)
+	}
+
+	config := []byte("{}")
+	configDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageConfig, config)
+	rootJSON, err := json.Marshal(ocispec.Manifest{Config: configDesc})
+	if err != nil {
+		t.Fatal("json.Marshal() error =", err)
+	}
+	root := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, rootJSON)
+	invalidChild := []byte("{")
+	invalidChildDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, invalidChild)
+	for _, blob := range []struct {
+		desc ocispec.Descriptor
+		data []byte
+	}{
+		{configDesc, config},
+		{root, rootJSON},
+	} {
+		if err := s.Push(ctx, blob.desc, bytes.NewReader(blob.data)); err != nil {
+			t.Fatalf("Store.Push() error = %v", err)
+		}
+	}
+	if err := s.Tag(ctx, root, "latest"); err != nil {
+		t.Fatalf("Store.Tag() error = %v", err)
+	}
+	invalidPath := filepath.Join(s.root, ocispec.ImageBlobsDir, invalidChildDesc.Digest.Algorithm().String(), invalidChildDesc.Digest.Encoded())
+	if err := os.MkdirAll(filepath.Dir(invalidPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(invalidPath, invalidChild, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	indexJSON, err := json.Marshal(ocispec.Index{
+		Subject:   &root,
+		Manifests: []ocispec.Descriptor{invalidChildDesc},
+	})
+	if err != nil {
+		t.Fatal("json.Marshal() error =", err)
+	}
+	indexDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageIndex, indexJSON)
+	if err := s.Push(ctx, indexDesc, bytes.NewReader(indexJSON)); err != nil {
+		t.Fatalf("Store.Push() error = %v", err)
+	}
+
+	if err := s.GC(ctx); err == nil {
+		t.Fatal("Store.GC() error = nil, want an invalid child error")
+	} else if !strings.Contains(err.Error(), "unexpected end of JSON input") {
+		t.Fatalf("Store.GC() error = %v, want an invalid child JSON error", err)
+	}
 }
 
 func TestStore_GCAndDeleteOnIndex(t *testing.T) {

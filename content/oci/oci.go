@@ -20,12 +20,14 @@ package oci
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/opencontainers/go-digest"
@@ -166,9 +168,16 @@ func (s *Store) Delete(ctx context.Context, target ocispec.Descriptor) error {
 	defer s.sync.Unlock()
 
 	deleteQueue := []ocispec.Descriptor{target}
+	deleted := set.New[digest.Digest]()
 	for len(deleteQueue) > 0 {
 		head := deleteQueue[0]
 		deleteQueue = deleteQueue[1:]
+		// A node can be queued twice, for example a referrer of a deleted
+		// manifest that is also left dangling by another deleted node.
+		if deleted.Contains(head.Digest) {
+			continue
+		}
+		deleted.Add(head.Digest)
 
 		// get referrers if applicable
 		if s.AutoGC && descriptor.IsManifest(head) {
@@ -182,7 +191,12 @@ func (s *Store) Delete(ctx context.Context, target ocispec.Descriptor) error {
 		// delete the head of queue
 		danglings, err := s.delete(ctx, head)
 		if err != nil {
-			return err
+			// A dangling node that is already missing counts as deleted, so the
+			// rest of the queue can still be removed. ErrNotFound for the
+			// requested target itself stays an error.
+			if head.Digest == target.Digest || !errors.Is(err, errdef.ErrNotFound) {
+				return err
+			}
 		}
 		if s.AutoGC {
 			for _, d := range danglings {
@@ -215,7 +229,9 @@ func (s *Store) delete(ctx context.Context, target ocispec.Descriptor) ([]ocispe
 		}
 	}
 	if err := s.storage.Delete(ctx, target); err != nil {
-		return nil, err
+		// Return the successors removed from the graph even when the file was
+		// already missing, so Delete can continue with them.
+		return danglings, err
 	}
 	return danglings, nil
 }
@@ -337,9 +353,12 @@ func (s *Store) Predecessors(ctx context.Context, node ocispec.Descriptor) ([]oc
 // See also `Tags()` in the package `registry`.
 func (s *Store) Tags(ctx context.Context, last string, fn func(tags []string) error) error {
 	s.sync.RLock()
-	defer s.sync.RUnlock()
+	tags := tagList(s.tagResolver, last)
+	s.sync.RUnlock()
 
-	return listTags(s.tagResolver, last, fn)
+	// Call fn without holding the lock: a callback may call methods that take
+	// the write lock, such as Delete or GC.
+	return fn(tags)
 }
 
 // ensureOCILayoutFile ensures the `oci-layout` file.
@@ -541,33 +560,72 @@ func (s *Store) gcIndex(ctx context.Context) error {
 		tagged.Add(desc.Digest)
 	}
 
+	// keepReferrer adds an untagged referrer, and what it references, to the
+	// reachable content.
+	keepReferrer := func(desc ocispec.Descriptor) error {
+		if err := tagResolver.Tag(ctx, deleteAnnotationRefName(desc), desc.Digest.String()); err != nil {
+			return err
+		}
+		return graph.IndexAll(ctx, s.storage, descriptor.Plain(desc))
+	}
+
 	// index referrer manifests
+	type unreachedReferrer struct {
+		desc ocispec.Descriptor
+		// subjects is the chain of subjects of desc.
+		subjects []ocispec.Descriptor
+	}
+	var pending []unreachedReferrer
 	for ref, desc := range refMap {
 		if ref != desc.Digest.String() || tagged.Contains(desc.Digest) {
 			continue
 		}
 		// check if the referrers manifest can traverse to the existing graph
-		subject := &desc
-		for {
-			next, err := manifestutil.Subject(ctx, s.storage, *subject)
+		var subjects []ocispec.Descriptor
+		var reached bool
+		for subject := desc; !reached; {
+			next, err := manifestutil.Subject(ctx, s.storage, subject)
 			if err != nil {
+				if errors.Is(err, errdef.ErrNotFound) {
+					// The manifest or a subject in its chain is missing; the
+					// chain cannot reach a tagged manifest.
+					break
+				}
 				return err
 			}
 			if next == nil {
 				break
 			}
-			if graph.Exists(*next) {
-				if err := tagResolver.Tag(ctx, deleteAnnotationRefName(desc), desc.Digest.String()); err != nil {
-					return err
-				}
-				plain := descriptor.Plain(desc)
-				if err := graph.IndexAll(ctx, s.storage, plain); err != nil {
-					return err
-				}
-				break
-			}
-			subject = next
+			subjects = append(subjects, *next)
+			reached = graph.Exists(*next)
+			subject = *next
 		}
+		if reached {
+			if err := keepReferrer(desc); err != nil {
+				return err
+			}
+		} else if len(subjects) > 0 {
+			pending = append(pending, unreachedReferrer{desc, subjects})
+		}
+	}
+	// A referrer that is kept can bring in the subject of another one, for
+	// example when it is an index that lists the subject. Check the rest again
+	// until nothing is added, so that the result does not depend on the
+	// iteration order of refMap.
+	for added := true; added; {
+		added = false
+		var unreached []unreachedReferrer
+		for _, referrer := range pending {
+			if !slices.ContainsFunc(referrer.subjects, graph.Exists) {
+				unreached = append(unreached, referrer)
+				continue
+			}
+			if err := keepReferrer(referrer.desc); err != nil {
+				return err
+			}
+			added = true
+		}
+		pending = unreached
 	}
 	s.tagResolver = tagResolver
 	s.graph = graph
