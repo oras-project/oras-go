@@ -1726,6 +1726,45 @@ func TestStore_File_Push_DuplicateName_NestedTitle(t *testing.T) {
 		}
 	})
 
+	t.Run("file title deep under an unpacked directory", func(t *testing.T) {
+		s, err := New(t.TempDir())
+		if err != nil {
+			t.Fatal("Store.New() error =", err)
+		}
+		defer s.Close()
+		ctx := context.Background()
+
+		if err := s.Push(ctx, layerDesc, bytes.NewReader(layer)); err != nil {
+			t.Fatal("Store.Push() error =", err)
+		}
+		err = s.Push(ctx, fileDesc("data/x/y/b.txt"), bytes.NewReader(fileContent))
+		if !errors.Is(err, ErrDuplicateName) {
+			t.Errorf("Store.Push() error = %v, want %v", err, ErrDuplicateName)
+		}
+	})
+
+	t.Run("unpacked directory over a deeply nested file", func(t *testing.T) {
+		s, err := New(t.TempDir())
+		if err != nil {
+			t.Fatal("Store.New() error =", err)
+		}
+		defer s.Close()
+		ctx := context.Background()
+
+		if err := s.Push(ctx, fileDesc("data/x/y/b.txt"), bytes.NewReader(fileContent)); err != nil {
+			t.Fatal("Store.Push() error =", err)
+		}
+		// a failed push next to it must not hide it
+		corrupted := bytes.Repeat([]byte("x"), len(fileContent))
+		if err := s.Push(ctx, fileDesc("data/x/y/c.txt"), bytes.NewReader(corrupted)); err == nil {
+			t.Fatal("Store.Push() error = nil, want error")
+		}
+		err = s.Push(ctx, layerDesc, bytes.NewReader(layer))
+		if !errors.Is(err, ErrDuplicateName) {
+			t.Errorf("Store.Push() error = %v, want %v", err, ErrDuplicateName)
+		}
+	})
+
 	subRaw := createTar(t, []tarEntry{
 		{name: "data/sub/", mode: os.ModeDir | 0755},
 		{name: "data/sub/a.txt", content: "from sub layer", mode: 0644},
@@ -1930,6 +1969,34 @@ func TestStore_File_Push_DuplicateName_NestedTitle_InFlight(t *testing.T) {
 			}
 			if err := s.Push(ctx, tt.second, bytes.NewReader(tt.secondContent)); err != nil {
 				t.Error("Store.Push() error =", err)
+			}
+		})
+	}
+}
+
+func BenchmarkStore_Push_ManyFiles(b *testing.B) {
+	fileContent := []byte("hello world")
+	desc := content.NewDescriptorFromBytes("test", fileContent)
+	ctx := context.Background()
+	for _, n := range []int{100, 1000, 10000} {
+		b.Run(fmt.Sprintf("files=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				s, err := New(b.TempDir())
+				if err != nil {
+					b.Fatal("Store.New() error =", err)
+				}
+				for i := range n {
+					desc.Annotations = map[string]string{
+						ocispec.AnnotationTitle: fmt.Sprintf("data/%d/%d.txt", i%100, i),
+					}
+					if err := s.Push(ctx, desc, bytes.NewReader(fileContent)); err != nil {
+						b.Fatal("Store.Push() error =", err)
+					}
+				}
+				if err := s.Close(); err != nil {
+					b.Fatal("Store.Close() error =", err)
+				}
 			}
 		})
 	}
