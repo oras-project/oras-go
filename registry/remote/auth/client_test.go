@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"oras.land/oras-go/v2/registry"
 	"oras.land/oras-go/v2/registry/remote/errcode"
 )
 
@@ -3750,6 +3751,68 @@ func TestStaticCredential(t *testing.T) {
 			name:     "Mismatched credential for docker.io",
 			registry: "docker.io",
 			target:   "whatever.docker.io",
+			cred: Credential{
+				Username: "username",
+				Password: "password",
+			},
+			want: EmptyCredential,
+		},
+		{
+			name:     "Matched credential for mixed-case regular registry",
+			registry: "Registry.Example.COM",
+			target:   "registry.example.com",
+			cred: Credential{
+				Username: "username",
+				Password: "password",
+			},
+			want: Credential{
+				Username: "username",
+				Password: "password",
+			},
+		},
+		{
+			name:     "Matched credential for regular registry against uppercase target",
+			registry: "registry.example.com",
+			target:   "REGISTRY.EXAMPLE.COM",
+			cred: Credential{
+				Username: "username",
+				Password: "password",
+			},
+			want: Credential{
+				Username: "username",
+				Password: "password",
+			},
+		},
+		{
+			name:     "Matched credential for docker.io against uppercase target",
+			registry: "docker.io",
+			target:   "REGISTRY-1.DOCKER.IO",
+			cred: Credential{
+				Username: "username",
+				Password: "password",
+			},
+			want: Credential{
+				Username: "username",
+				Password: "password",
+			},
+		},
+		{
+			name:     "Matched credential for uppercase DOCKER.IO against Reference.Host()",
+			registry: "DOCKER.IO",
+			target:   registry.Reference{Registry: "DOCKER.IO"}.Host(),
+			cred: Credential{
+				Username: "username",
+				Password: "password",
+			},
+			want: Credential{
+				Username: "username",
+				Password: "password",
+			},
+		},
+		{
+			name:     "Port-qualified docker.io:443 does not match docker.io alias",
+			registry: "docker.io:443",
+			target:   "registry-1.docker.io",
 			cred: Credential{
 				Username: "username",
 				Password: "password",

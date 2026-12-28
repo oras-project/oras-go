@@ -83,7 +83,7 @@ func StaticCredential(registry string, cred Credential) CredentialFunc {
 		registry = "registry-1.docker.io"
 	}
 	return func(_ context.Context, hostport string) (Credential, error) {
-		if hostport == registry {
+		if strings.EqualFold(hostport, registry) {
 			return cred, nil
 		}
 		return EmptyCredential, nil
