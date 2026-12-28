@@ -26,6 +26,7 @@ import (
 
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/oras-project/oras-go/v3/errdef"
 )
 
 func TestStore_Push_SymlinkAliasAfterFailedRootLayer(t *testing.T) {
@@ -188,5 +189,155 @@ func TestStore_canonicalWritePath(t *testing.T) {
 	defer loopStore.Close()
 	if _, err := loopStore.canonicalWritePath(filepath.Join(loopBase, "file.txt")); !errors.Is(err, ErrPathTraversalDisallowed) {
 		t.Errorf("canonicalWritePath with looping workingDir error = %v, want %v", err, ErrPathTraversalDisallowed)
+	}
+}
+
+func TestStore_Push_SymlinkWorkingDir(t *testing.T) {
+	setup := func(t *testing.T) (workingDir, realDir string) {
+		t.Helper()
+		base := t.TempDir()
+		realDir = filepath.Join(base, "real")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		workingDir = filepath.Join(base, "link")
+		if err := os.Symlink(realDir, workingDir); err != nil {
+			t.Skip("symlinks not available:", err)
+		}
+		return workingDir, realDir
+	}
+
+	t.Run("named file", func(t *testing.T) {
+		workingDir, realDir := setup(t)
+		s := newTestStore(t, workingDir)
+
+		content := []byte("hello")
+		desc := ocispec.Descriptor{
+			MediaType:   "test",
+			Digest:      digest.FromBytes(content),
+			Size:        int64(len(content)),
+			Annotations: map[string]string{ocispec.AnnotationTitle: "a.txt"},
+		}
+		if err := s.Push(t.Context(), desc, bytes.NewReader(content)); err != nil {
+			t.Fatalf("Push(a.txt) error = %v", err)
+		}
+		got, err := os.ReadFile(filepath.Join(realDir, "a.txt"))
+		if err != nil {
+			t.Fatalf("ReadFile(a.txt) error = %v", err)
+		}
+		if !bytes.Equal(got, content) {
+			t.Errorf("a.txt = %q, want %q", got, content)
+		}
+		path, err := s.canonicalWritePath(filepath.Join(workingDir, "a.txt"))
+		if err != nil {
+			t.Fatalf("canonicalWritePath(a.txt) error = %v", err)
+		}
+		if want := filepath.Join(workingDir, "a.txt"); path != want {
+			t.Errorf("canonicalWritePath(a.txt) = %q, want %q", path, want)
+		}
+	})
+
+	t.Run("working-dir title", func(t *testing.T) {
+		workingDir, _ := setup(t)
+		s := newTestStore(t, workingDir)
+
+		// A title of "." resolves to the working directory itself; its parent is
+		// above the working directory, so it must not be resolved that way.
+		got, err := s.canonicalWritePath(workingDir)
+		if err != nil {
+			t.Fatalf("canonicalWritePath(workingDir) error = %v", err)
+		}
+		if got != workingDir {
+			t.Errorf("canonicalWritePath(workingDir) = %q, want %q", got, workingDir)
+		}
+	})
+}
+
+func TestStore_Push_DisableOverwrite_DuplicateName(t *testing.T) {
+	workingDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newTestStore(t, workingDir)
+	s.DisableOverwrite = true
+
+	desc := func(data []byte) ocispec.Descriptor {
+		return ocispec.Descriptor{
+			MediaType:   "test",
+			Digest:      digest.FromBytes(data),
+			Size:        int64(len(data)),
+			Annotations: map[string]string{ocispec.AnnotationTitle: "a.txt"},
+		}
+	}
+	first := []byte("first")
+	second := []byte("second")
+	if err := s.Push(t.Context(), desc(first), bytes.NewReader(first)); err != nil {
+		t.Fatalf("Push(first) error = %v", err)
+	}
+	err = s.Push(t.Context(), desc(second), bytes.NewReader(second))
+	if !errors.Is(err, ErrDuplicateName) {
+		t.Errorf("Push(second) error = %v, want %v", err, ErrDuplicateName)
+	}
+	if errors.Is(err, ErrOverwriteDisallowed) {
+		t.Errorf("Push(second) error = %v, must not be %v", err, ErrOverwriteDisallowed)
+	}
+	err = s.Push(t.Context(), desc(first), bytes.NewReader(first))
+	if !errors.Is(err, ErrDuplicateName) || !errors.Is(err, errdef.ErrAlreadyExists) {
+		t.Errorf("Push(same content) error = %v, want %v and %v", err, ErrDuplicateName, errdef.ErrAlreadyExists)
+	}
+	if errors.Is(err, ErrOverwriteDisallowed) {
+		t.Errorf("Push(same content) error = %v, must not be %v", err, ErrOverwriteDisallowed)
+	}
+}
+
+func TestStore_Push_AliasAfterFileInSymlinkedDir(t *testing.T) {
+	workingDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newTestStore(t, workingDir)
+	realDir := filepath.Join(workingDir, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(workingDir, "alias")); err != nil {
+		t.Skip("symlinks not available:", err)
+	}
+
+	first := []byte("first")
+	firstDesc := ocispec.Descriptor{
+		MediaType:   "test",
+		Digest:      digest.FromBytes(first),
+		Size:        int64(len(first)),
+		Annotations: map[string]string{ocispec.AnnotationTitle: "alias/file.txt"},
+	}
+	if err := s.Push(t.Context(), firstDesc, bytes.NewReader(first)); err != nil {
+		t.Fatalf("Push(alias/file.txt) error = %v", err)
+	}
+
+	second := []byte("second")
+	aliasDesc := ocispec.Descriptor{
+		MediaType:   "test",
+		Digest:      digest.FromBytes(second),
+		Size:        int64(len(second)),
+		Annotations: map[string]string{ocispec.AnnotationTitle: "alias"},
+	}
+	err = s.Push(t.Context(), aliasDesc, bytes.NewReader(second))
+	if !errors.Is(err, ErrDuplicateName) {
+		t.Errorf("Push(alias) error = %v, want %v", err, ErrDuplicateName)
+	}
+	fi, err := os.Lstat(filepath.Join(workingDir, "alias"))
+	if err != nil {
+		t.Fatalf("Lstat(alias) error = %v", err)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Error("alias is no longer a symlink; the rejected push replaced it")
+	}
+	got, err := os.ReadFile(filepath.Join(workingDir, "alias", "file.txt"))
+	if err != nil {
+		t.Fatalf("ReadFile(alias/file.txt) error = %v", err)
+	}
+	if !bytes.Equal(got, first) {
+		t.Errorf("alias/file.txt = %q, want %q", got, first)
 	}
 }

@@ -403,7 +403,7 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 		return fmt.Errorf("%s: %w", name, err)
 	}
 
-	target, err := s.resolveWritePath(name)
+	originalTarget, err := s.resolveWritePathRaw(name)
 	if err != nil {
 		return fmt.Errorf("failed to resolve path for writing: %w", err)
 	}
@@ -412,7 +412,7 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 	// "real", so "alias/file" and "real/file" are the same file and must share
 	// a status and a path reservation; a symlink left behind by a failed
 	// extraction must not let the second name overwrite the first.
-	target, err = s.canonicalWritePath(target)
+	target, err := s.canonicalWritePath(originalTarget)
 	if err != nil {
 		return fmt.Errorf("failed to resolve path for writing: %w", err)
 	}
@@ -429,8 +429,19 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 		return fmt.Errorf("%s: %w", name, ErrDuplicateName)
 	}
 
+	// Keep the duplicate-name check before the overwrite check: a name that
+	// this store already pushed is a duplicate even when DisableOverwrite is
+	// set, and callers such as restoreDuplicates rely on ErrDuplicateName.
+	if err := s.checkOverwrite(originalTarget); err != nil {
+		return fmt.Errorf("failed to resolve path for writing: %w", err)
+	}
+
 	unpack := dirAnnots.unpack && !s.SkipUnpack
-	if err := s.reservePushedPath(name, target, unpack); err != nil {
+	// Reserve both the name's own path and its canonical path. The canonical
+	// path catches pushes that alias an already pushed file; the original path
+	// catches a later push of the alias itself, which would replace the symlink
+	// the earlier push resolved through.
+	if err := s.reservePushedPaths(name, unpack, originalTarget, target); err != nil {
 		return err
 	}
 
@@ -440,7 +451,7 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 		err = s.pushFile(target, expected, content)
 	}
 	if err != nil {
-		s.releasePushedPath(target)
+		s.releasePushedPaths(originalTarget, target)
 		return err
 	}
 
@@ -450,15 +461,15 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 	return nil
 }
 
-// reservePushedPath returns ErrDuplicateName if target lies inside, or
+// reservePushedPaths returns ErrDuplicateName if any target lies inside, or
 // contains, a path that was pushed or is being pushed, and either of the two
 // is a file. Pushes run concurrently and in any order, so such an overlap is
 // rejected even when it would not overwrite a file. Directories unpacked into
 // one another are allowed, as layers are meant to overlay each other. Otherwise
-// it records target in the same critical section, so concurrent pushes cannot
-// both pass the check. Names that resolve to the same path are rejected by
-// status.
-func (s *Store) reservePushedPath(name, target string, unpack bool) error {
+// it records every target in the same critical section, so concurrent pushes
+// cannot both pass the check. Names that resolve to the same path are rejected
+// by status.
+func (s *Store) reservePushedPaths(name string, unpack bool, targets ...string) error {
 	s.pushedMu.Lock()
 	defer s.pushedMu.Unlock()
 
@@ -467,11 +478,51 @@ func (s *Store) reservePushedPath(name, target string, unpack bool) error {
 		s.pushedParents = make(map[string]bool)
 	}
 
+	var paths []string
+	seen := make(map[string]struct{}, len(targets))
+	for _, target := range targets {
+		if target == "" {
+			continue
+		}
+		if _, ok := seen[target]; ok {
+			continue
+		}
+		seen[target] = struct{}{}
+		paths = append(paths, target)
+	}
+
+	// Check every path before recording any, so a rejected push leaves no
+	// partial reservation.
+	for _, target := range paths {
+		if err := s.checkPushedPathOverlap(name, target, unpack); err != nil {
+			return err
+		}
+	}
+	// A push can reserve two paths for the same file (an alias path and its
+	// canonical path); reject if they overlap each other.
+	for i, a := range paths {
+		for _, b := range paths[i+1:] {
+			if isNestedPath(a, b) || isNestedPath(b, a) {
+				return fmt.Errorf("%s: overlaps %s: %w", name, b, ErrDuplicateName)
+			}
+		}
+	}
+	for _, target := range paths {
+		for path, dir := target, filepath.Dir(target); dir != path; path, dir = dir, filepath.Dir(dir) {
+			s.pushedParents[dir] = true
+		}
+		s.pushedPaths[target] = unpack
+	}
+	return nil
+}
+
+// checkPushedPathOverlap reports an overlap between target and the paths
+// already recorded by push.
+func (s *Store) checkPushedPathOverlap(name, target string, unpack bool) error {
 	for path, dir := target, filepath.Dir(target); dir != path; path, dir = dir, filepath.Dir(dir) {
 		if isDir, ok := s.pushedPaths[dir]; ok && !(unpack && isDir) {
 			return fmt.Errorf("%s: overlaps %s: %w", name, dir, ErrDuplicateName)
 		}
-		s.pushedParents[dir] = true
 	}
 	// comparing target with every pushed path is slow in a store with many
 	// files, so only do it if one of them can be inside target
@@ -482,16 +533,17 @@ func (s *Store) reservePushedPath(name, target string, unpack bool) error {
 			}
 		}
 	}
-	s.pushedPaths[target] = unpack
 	return nil
 }
 
-// releasePushedPath removes the reservation of a push that failed.
-func (s *Store) releasePushedPath(target string) {
+// releasePushedPaths removes the reservations of a push that failed.
+func (s *Store) releasePushedPaths(targets ...string) {
 	s.pushedMu.Lock()
 	defer s.pushedMu.Unlock()
 
-	delete(s.pushedPaths, target)
+	for _, target := range targets {
+		delete(s.pushedPaths, target)
+	}
 }
 
 // isNestedPath returns true if path lies strictly inside the directory dir.
@@ -1123,6 +1175,21 @@ func (s *Store) descriptorFromFile(fi os.FileInfo, mediaType, path string) (desc
 
 // resolveWritePath resolves the path to write for the given name.
 func (s *Store) resolveWritePath(name string) (string, error) {
+	path, err := s.resolveWritePathRaw(name)
+	if err != nil {
+		return "", err
+	}
+	if err := s.checkOverwrite(path); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// resolveWritePathRaw resolves the path to write for the given name without
+// applying DisableOverwrite. push runs the overwrite check after its
+// duplicate-name check, so the error precedence for an existing name is
+// unchanged.
+func (s *Store) resolveWritePathRaw(name string) (string, error) {
 	path := s.absPath(name)
 	if !s.AllowPathTraversalOnWrite {
 		base, err := filepath.Abs(s.workingDir)
@@ -1150,22 +1217,37 @@ func (s *Store) resolveWritePath(name string) (string, error) {
 			return "", err
 		}
 	}
+	return path, nil
+}
+
+// checkOverwrite returns ErrOverwriteDisallowed when DisableOverwrite is set
+// and path already exists.
+func (s *Store) checkOverwrite(path string) error {
 	if s.DisableOverwrite {
 		if _, err := os.Stat(path); err == nil {
-			return "", ErrOverwriteDisallowed
+			return ErrOverwriteDisallowed
 		} else if !os.IsNotExist(err) {
-			return "", err
+			return err
 		}
 	}
-	return path, nil
+	return nil
 }
 
 // canonicalWritePath resolves symlinks in the existing components of path's
 // parent and appends the final component verbatim, so that a dangling alias
 // still maps to the path it points at while a symlink at the final component
-// keeps its existing replace-don't-follow semantics. The resolved path must
-// stay inside workingDir unless path traversal is allowed.
+// keeps its existing replace-don't-follow semantics. The result is expressed
+// relative to the resolved working directory and joined back onto
+// s.workingDir, so callers that compare it with the (possibly symlinked)
+// working directory still see a contained path. The resolved path must stay
+// inside workingDir unless path traversal is allowed.
 func (s *Store) canonicalWritePath(path string) (string, error) {
+	// A title of "." resolves to the working directory itself. Resolving its
+	// parent would step above the working directory, and for a symlinked
+	// working directory would leave the resolved base immediately.
+	if filepath.Clean(path) == filepath.Clean(s.workingDir) {
+		return path, nil
+	}
 	dir := filepath.Dir(path)
 	hops := 0
 	resolvedDir, _, err := resolvePartial(dir, &hops)
@@ -1176,17 +1258,26 @@ func (s *Store) canonicalWritePath(path string) (string, error) {
 		return "", err
 	}
 	resolved := filepath.Join(resolvedDir, filepath.Base(path))
-	if !s.AllowPathTraversalOnWrite {
-		baseHops := 0
-		realBase, _, err := resolvePartial(s.workingDir, &baseHops)
-		if err != nil {
-			return "", err
-		}
-		if err := checkRelWithinBase(realBase, resolved); err != nil {
-			return "", err
-		}
+	baseHops := 0
+	realBase, _, err := resolvePartial(s.workingDir, &baseHops)
+	if err != nil {
+		return "", err
 	}
-	return resolved, nil
+	rel, err := filepath.Rel(realBase, resolved)
+	if err != nil {
+		if s.AllowPathTraversalOnWrite {
+			return resolved, nil
+		}
+		return "", ErrPathTraversalDisallowed
+	}
+	relSlash := filepath.ToSlash(rel)
+	if relSlash == ".." || strings.HasPrefix(relSlash, "../") {
+		if s.AllowPathTraversalOnWrite {
+			return resolved, nil
+		}
+		return "", ErrPathTraversalDisallowed
+	}
+	return filepath.Join(s.workingDir, rel), nil
 }
 
 // status returns the nameStatus for the given name.
