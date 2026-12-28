@@ -24,6 +24,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/oras-project/oras-go/v3/content"
 )
 
 func Test_readSeekCloser_Read(t *testing.T) {
@@ -513,6 +515,55 @@ func Test_readSeekCloser_Read_ShortBody(t *testing.T) {
 	}
 	if want := content[4:7]; !bytes.Equal(got, want) {
 		t.Errorf("io.ReadAll() = %q, want %q", got, want)
+	}
+}
+
+func Test_readSeekCloser_Read_LimitedToSize(t *testing.T) {
+	size := []byte("hello world")
+	rsc := NewReadSeekCloser(nil, nil, io.NopCloser(bytes.NewReader(append(size, []byte("EXTRA")...))), int64(len(size)))
+	got, err := io.ReadAll(rsc)
+	if !errors.Is(err, content.ErrTrailingData) {
+		t.Fatalf("ReadAll() error = %v, want %v", err, content.ErrTrailingData)
+	}
+	if !bytes.Equal(got, size) {
+		t.Errorf("ReadAll() = %q, want %q", got, size)
+	}
+	rsc.Close()
+
+	path := "/testpath"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != path {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Header.Get("Range") == "" {
+			w.WriteHeader(http.StatusOK)
+			w.Write(size)
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", 6, len(size)-1, len(size)))
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(append(size[6:], []byte("EXTRA")...))
+	}))
+	defer ts.Close()
+
+	client := ts.Client()
+	resp, err := client.Get(ts.URL + path)
+	if err != nil {
+		t.Fatalf("failed to do request: %v", err)
+	}
+	rsc = NewReadSeekCloser(client, resp.Request, resp.Body, int64(len(size)))
+	defer rsc.Close()
+
+	if _, err := rsc.Seek(6, io.SeekStart); err != nil {
+		t.Fatalf("readSeekCloser.Seek() error = %v", err)
+	}
+	got, err = io.ReadAll(rsc)
+	if !errors.Is(err, content.ErrTrailingData) {
+		t.Fatalf("ReadAll() after Seek error = %v, want %v", err, content.ErrTrailingData)
+	}
+	if want := size[6:]; !bytes.Equal(got, want) {
+		t.Errorf("ReadAll() after Seek = %q, want %q", got, want)
 	}
 }
 
