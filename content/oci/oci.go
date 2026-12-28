@@ -330,7 +330,12 @@ func (s *Store) Delete(ctx context.Context, target ocispec.Descriptor) error {
 		// delete the head of queue
 		danglings, err := s.delete(ctx, head)
 		if err != nil {
-			return err
+			// A dangling node that is already missing counts as deleted, so the
+			// rest of the queue can still be removed. ErrNotFound for the
+			// requested target itself stays an error.
+			if head.Digest == target.Digest || !errors.Is(err, errdef.ErrNotFound) {
+				return err
+			}
 		}
 		if s.AutoGC {
 			for _, d := range danglings {
@@ -359,7 +364,9 @@ func (s *Store) delete(ctx context.Context, target ocispec.Descriptor) ([]ocispe
 		}
 	}
 	if err := s.storage.Delete(ctx, target); err != nil {
-		return nil, err
+		// Return the successors removed from the graph even when the file was
+		// already missing, so Delete can continue with them.
+		return danglings, err
 	}
 	return danglings, nil
 }

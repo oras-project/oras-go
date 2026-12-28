@@ -2422,6 +2422,88 @@ func TestStore_DeleteWithAutoGC(t *testing.T) {
 	}
 }
 
+func TestStore_Delete_MissingDanglingBlob(t *testing.T) {
+	tempDir := t.TempDir()
+	s, err := New(tempDir)
+	if err != nil {
+		t.Fatal("New() error =", err)
+	}
+	ctx := context.Background()
+
+	config := []byte("config")
+	configDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageConfig, config)
+	layer1 := []byte("layer one")
+	layer1Desc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageLayer, layer1)
+	layer2 := []byte("layer two")
+	layer2Desc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageLayer, layer2)
+	manifest := ocispec.Manifest{
+		Config: configDesc,
+		Layers: []ocispec.Descriptor{layer1Desc, layer2Desc},
+	}
+	manifest.SchemaVersion = 2
+	manifestJSON, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal("json.Marshal() error =", err)
+	}
+	manifestDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, manifestJSON)
+
+	for _, blob := range []struct {
+		desc ocispec.Descriptor
+		data []byte
+	}{
+		{configDesc, config},
+		{layer1Desc, layer1},
+		{layer2Desc, layer2},
+		{manifestDesc, manifestJSON},
+	} {
+		if err := s.Push(ctx, blob.desc, bytes.NewReader(blob.data)); err != nil {
+			t.Fatalf("Store.Push() error = %v", err)
+		}
+	}
+	if err := s.Tag(ctx, manifestDesc, "v1"); err != nil {
+		t.Fatalf("Store.Tag() error = %v", err)
+	}
+
+	// Remove a dangling layer from disk before deleting the manifest.
+	missingPath := filepath.Join(tempDir, ocispec.ImageBlobsDir, layer1Desc.Digest.Algorithm().String(), layer1Desc.Digest.Encoded())
+	if err := os.Remove(missingPath); err != nil {
+		t.Fatalf("os.Remove() error = %v", err)
+	}
+	// Reopen the store, as a caller would after the blob went missing.
+	s, err = New(tempDir)
+	if err != nil {
+		t.Fatal("New() after removing blob error =", err)
+	}
+
+	if err := s.Delete(ctx, manifestDesc); err != nil {
+		t.Fatalf("Store.Delete() error = %v, want nil for an already-missing dangling blob", err)
+	}
+	for _, desc := range []ocispec.Descriptor{configDesc, layer1Desc, layer2Desc, manifestDesc} {
+		exists, err := s.Exists(ctx, desc)
+		if err != nil {
+			t.Fatalf("Store.Exists() error = %v", err)
+		}
+		if exists {
+			t.Errorf("Store.Exists(%s) = true after Delete, want false", desc.Digest)
+		}
+	}
+	var tags []string
+	if err := s.Tags(ctx, "", func(got []string) error {
+		tags = got
+		return nil
+	}); err != nil {
+		t.Fatalf("Store.Tags() error = %v", err)
+	}
+	if len(tags) != 0 {
+		t.Errorf("Store.Tags() = %v after Delete, want none", tags)
+	}
+
+	// A missing requested target is still ErrNotFound.
+	if err := s.Delete(ctx, manifestDesc); !errors.Is(err, errdef.ErrNotFound) {
+		t.Errorf("Store.Delete() of a missing target error = %v, want %v", err, errdef.ErrNotFound)
+	}
+}
+
 // A manifest whose tag has moved to another manifest is no longer tagged, so
 // deleting its parent with AutoGC must delete it as a dangling node.
 func TestStore_DeleteWithAutoGCAfterRetag(t *testing.T) {
