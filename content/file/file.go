@@ -123,13 +123,14 @@ type Store struct {
 	// disregarding the active umask, similar to tar's `--preserve-permissions`
 	PreservePermissions bool
 
-	workingDir   string          // the working directory of the file store
-	closed       int32           // if the store is closed - 0: false, 1: true.
-	digestToPath sync.Map        // map[digest.Digest]string
-	nameToStatus sync.Map        // map[string]*nameStatus
-	tmpFiles     sync.Map        // map[string]bool
-	pushedMu     sync.Mutex      // protects pushedPaths
-	pushedPaths  map[string]bool // write path of pushed names -> unpacked as a directory
+	workingDir    string          // the working directory of the file store
+	closed        int32           // if the store is closed - 0: false, 1: true.
+	digestToPath  sync.Map        // map[digest.Digest]string
+	nameToStatus  sync.Map        // map[string]*nameStatus
+	tmpFiles      sync.Map        // map[string]bool
+	pushedMu      sync.Mutex      // protects pushedPaths and pushedParents
+	pushedPaths   map[string]bool // write path of pushed names -> unpacked as a directory
+	pushedParents map[string]bool // parents of every checked path; never removed, as an extra one only costs a full comparison
 
 	symlinksLock sync.Mutex
 	symlinks     map[string]layerSymlink // symlinks of unpacked layers by path
@@ -350,16 +351,25 @@ func (s *Store) reservePushedPath(name, target string, unpack bool) error {
 	s.pushedMu.Lock()
 	defer s.pushedMu.Unlock()
 
-	for path, isDir := range s.pushedPaths {
-		if unpack && isDir {
-			continue
-		}
-		if isNestedPath(path, target) || isNestedPath(target, path) {
-			return fmt.Errorf("%s: overlaps %s: %w", name, path, ErrDuplicateName)
-		}
-	}
 	if s.pushedPaths == nil {
 		s.pushedPaths = make(map[string]bool)
+		s.pushedParents = make(map[string]bool)
+	}
+
+	for path, dir := target, filepath.Dir(target); dir != path; path, dir = dir, filepath.Dir(dir) {
+		if isDir, ok := s.pushedPaths[dir]; ok && !(unpack && isDir) {
+			return fmt.Errorf("%s: overlaps %s: %w", name, dir, ErrDuplicateName)
+		}
+		s.pushedParents[dir] = true
+	}
+	// comparing target with every pushed path is slow in a store with many
+	// files, so only do it if one of them can be inside target
+	if s.pushedParents[target] {
+		for path, isDir := range s.pushedPaths {
+			if !(unpack && isDir) && isNestedPath(target, path) {
+				return fmt.Errorf("%s: overlaps %s: %w", name, path, ErrDuplicateName)
+			}
+		}
 	}
 	s.pushedPaths[target] = unpack
 	return nil
