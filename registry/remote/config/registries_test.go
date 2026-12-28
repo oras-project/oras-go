@@ -2246,6 +2246,56 @@ func TestLoadRegistriesConfigFromResolver_MergeAll_DropInError(t *testing.T) {
 	}
 }
 
+func TestLoadRegistriesConfigFromResolver_MergeAll_TierOrder(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// System tier: main config and a drop-in that overrides its location.
+	systemDir := filepath.Join(tmpDir, "system")
+	if err := os.MkdirAll(filepath.Join(systemDir, "registries.conf.d"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	systemMain := filepath.Join(systemDir, "registries.conf")
+	if err := os.WriteFile(systemMain, []byte(`[[registry]]
+prefix = "registry.example.com"
+location = "system-main"`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(systemDir, "registries.conf.d", "50-system.conf"), []byte(`[[registry]]
+prefix = "registry.example.com"
+location = "system-drop-in"`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// User tier: main config only. It must override the system drop-in.
+	userDir := filepath.Join(tmpDir, "user")
+	if err := os.MkdirAll(filepath.Join(userDir, "registries.conf.d"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	userMain := filepath.Join(userDir, "registries.conf")
+	if err := os.WriteFile(userMain, []byte(`[[registry]]
+prefix = "registry.example.com"
+location = "user-main"`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	resolver := &stubResolver{
+		mainPaths:  []string{systemMain, userMain},
+		dropInDirs: []string{filepath.Join(systemDir, "registries.conf.d"), filepath.Join(userDir, "registries.conf.d")},
+		strategy:   configpaths.MergeAll,
+	}
+	config, err := loadRegistriesConfigFromResolver(resolver)
+	if err != nil {
+		t.Fatalf("loadRegistriesConfigFromResolver() error = %v", err)
+	}
+	reg := config.FindRegistry("registry.example.com/foo")
+	if reg == nil {
+		t.Fatal("FindRegistry() = nil, want the merged registry")
+	}
+	if want := "user-main"; reg.Location != want {
+		t.Errorf("FindRegistry().Location = %q, want %q (documented order: system main, system drop-ins, user main, user drop-ins)", reg.Location, want)
+	}
+}
+
 func TestLoadRegistriesConfigFromResolver_FirstFoundWins_DropInError(t *testing.T) {
 	tmpDir := t.TempDir()
 

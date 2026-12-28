@@ -233,25 +233,30 @@ func loadRegistriesConfigFromResolver(resolver configpaths.PathResolver) (*Regis
 			return nil, err
 		}
 	default:
-		// MergeAll: merge all main configs and drop-ins in order.
-		for _, path := range mainPaths {
-			if _, err := os.Stat(path); err == nil {
-				cfg, err := LoadRegistriesConfig(path)
+		// MergeAll: merge each tier's main config followed by its drop-ins,
+		// in tier order. MainConfigPaths and DropInDirs are index-aligned:
+		// system main, system drop-ins, user main, user drop-ins.
+		for i := 0; i < len(mainPaths) || i < len(dropInDirs); i++ {
+			if i < len(mainPaths) {
+				path := mainPaths[i]
+				if _, err := os.Stat(path); err == nil {
+					cfg, err := LoadRegistriesConfig(path)
+					if err != nil {
+						return nil, err
+					}
+					if config == nil {
+						config = cfg
+					} else {
+						config = mergeRegistriesConfig(config, cfg)
+					}
+				}
+			}
+			if i < len(dropInDirs) {
+				var err error
+				config, err = loadDropInConfigs(config, dropInDirs[i])
 				if err != nil {
 					return nil, err
 				}
-				if config == nil {
-					config = cfg
-				} else {
-					config = mergeRegistriesConfig(config, cfg)
-				}
-			}
-		}
-		for _, dir := range dropInDirs {
-			var err error
-			config, err = loadDropInConfigs(config, dir)
-			if err != nil {
-				return nil, err
 			}
 		}
 	}
