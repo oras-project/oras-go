@@ -310,34 +310,42 @@ func TestCopy_PreCopySkipNode_TagsRoot(t *testing.T) {
 		{"tagger", dst, dst},
 		{"reference pusher", store, &referencePusherStore{store}},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			opts := oras.DefaultCopyOptions
-			opts.PreCopy = func(ctx context.Context, desc ocispec.Descriptor) error {
-				if desc.Digest != root.Digest {
+		for _, skip := range []struct {
+			name string
+			err  error
+		}{
+			{"SkipNode", oras.SkipNode},
+			{"wrapped SkipNode", fmt.Errorf("root handled by caller: %w", oras.SkipNode)},
+		} {
+			t.Run(tt.name+"/"+skip.name, func(t *testing.T) {
+				opts := oras.DefaultCopyOptions
+				opts.PreCopy = func(ctx context.Context, desc ocispec.Descriptor) error {
+					if desc.Digest != root.Digest {
+						return nil
+					}
+					if err := tt.store.Push(ctx, desc, bytes.NewReader(manifestJSON)); err != nil {
+						return err
+					}
+					return skip.err
+				}
+				opts.PostCopy = func(ctx context.Context, desc ocispec.Descriptor) error {
+					if desc.Digest == root.Digest {
+						t.Error("PostCopy() called for the skipped root")
+					}
 					return nil
 				}
-				if err := tt.store.Push(ctx, desc, bytes.NewReader(manifestJSON)); err != nil {
-					return err
+				if _, err := oras.Copy(ctx, src, srcRef, tt.dst, dstRef, opts); err != nil {
+					t.Fatalf("Copy() error = %v", err)
 				}
-				return oras.SkipNode
-			}
-			opts.PostCopy = func(ctx context.Context, desc ocispec.Descriptor) error {
-				if desc.Digest == root.Digest {
-					t.Error("PostCopy() called for the skipped root")
+				got, err := tt.dst.Resolve(ctx, dstRef)
+				if err != nil {
+					t.Fatalf("dst.Resolve(%q) error = %v", dstRef, err)
 				}
-				return nil
-			}
-			if _, err := oras.Copy(ctx, src, srcRef, tt.dst, dstRef, opts); err != nil {
-				t.Fatalf("Copy() error = %v", err)
-			}
-			got, err := tt.dst.Resolve(ctx, dstRef)
-			if err != nil {
-				t.Fatalf("dst.Resolve(%q) error = %v", dstRef, err)
-			}
-			if !reflect.DeepEqual(got, root) {
-				t.Errorf("dst.Resolve(%q) = %v, want %v", dstRef, got, root)
-			}
-		})
+				if !reflect.DeepEqual(got, root) {
+					t.Errorf("dst.Resolve(%q) = %v, want %v", dstRef, got, root)
+				}
+			})
+		}
 	}
 }
 
@@ -1569,6 +1577,35 @@ func TestCopyGraph_WithOptions(t *testing.T) {
 		// 7 (exists) - 1 (skipped) = 6 pushes expected
 		if got, expected := dst.numPush.Load(), int64(6); got != expected {
 			// If we get >=7 then SkipNode did not short circuit the push like it is supposed to do.
+			t.Errorf("count(Push()) = %d, want %d", got, expected)
+		}
+	})
+
+	t.Run("SkipNode wrapped", func(t *testing.T) {
+		// a wrapped SkipNode returned by PreCopy is honoured too
+		root = descs[6]
+		dst := &countingStorage{storage: cas.NewMemory()}
+		opts = oras.CopyGraphOptions{
+			PreCopy: func(ctx context.Context, desc ocispec.Descriptor) error {
+				if descs[1].Digest == desc.Digest {
+					rc, err := src.Fetch(ctx, desc)
+					if err != nil {
+						t.Fatalf("Failed to fetch: %v", err)
+					}
+					defer rc.Close()
+					if err := dst.storage.Push(ctx, desc, rc); err != nil { // bypass the counters
+						t.Fatalf("Failed to push: %v", err)
+					}
+					return fmt.Errorf("blob handled by caller: %w", oras.SkipNode)
+				}
+				return nil
+			},
+		}
+		if err := oras.CopyGraph(ctx, src, dst, root, opts); err != nil {
+			t.Fatalf("CopyGraph() error = %v", err)
+		}
+		// 7 (exists) - 1 (skipped) = 6 pushes expected
+		if got, expected := dst.numPush.Load(), int64(6); got != expected {
 			t.Errorf("count(Push()) = %d, want %d", got, expected)
 		}
 	})
