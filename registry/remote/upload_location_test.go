@@ -162,3 +162,68 @@ func TestBlobUpload_UploadLocationBlocked(t *testing.T) {
 		}
 	})
 }
+
+// TestBlobStore_UnsafePush_UploadLocationBlocked checks that a chunked
+// UnsafePush holds a registry-chosen upload location to the same denylist as
+// Repository.Push: no request is sent to it.
+func TestBlobStore_UnsafePush_UploadLocationBlocked(t *testing.T) {
+	blob := bytes.Repeat([]byte("a"), 64)
+	tests := []struct {
+		name     string
+		expected ocispec.Descriptor
+	}{
+		{
+			name: "known digest and size",
+			expected: ocispec.Descriptor{
+				MediaType: "application/octet-stream",
+				Digest:    digest.FromBytes(blob),
+				Size:      int64(len(blob)),
+			},
+		},
+		{
+			name: "unknown digest and size",
+			expected: ocispec.Descriptor{
+				MediaType: "application/octet-stream",
+				Size:      -1,
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var probed []string
+			transport := uploadRoundTripper(func(req *http.Request) (*http.Response, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if req.URL.Hostname() != "203.0.113.10" {
+					probed = append(probed, req.Method+" "+req.URL.String())
+					header := http.Header{}
+					header.Set("Location", req.URL.String())
+					return &http.Response{StatusCode: http.StatusAccepted, Header: header, Request: req, Body: http.NoBody}, nil
+				}
+				if req.Method == http.MethodPost {
+					header := http.Header{}
+					header.Set("Location", "http://127.0.0.1:24501/internal/probe")
+					return &http.Response{StatusCode: http.StatusAccepted, Header: header, Request: req, Body: http.NoBody}, nil
+				}
+				return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Request: req, Body: http.NoBody}, nil
+			})
+			repo, err := NewRepository("203.0.113.10/test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			repo.Registry.PlainHTTP = true
+			// Smaller than the blob, so UnsafePush opens an upload session.
+			repo.MaxChunkSize = 16
+			repo.Registry.Client = &auth.Client{Client: &http.Client{Transport: transport}}
+
+			_, err = repo.UnsafePush(context.Background(), tt.expected, bytes.NewReader(blob))
+			if err == nil || !strings.Contains(err.Error(), "in blocked prefix 127.0.0.0/8") {
+				t.Errorf("Repository.UnsafePush() error = %v, want blocked upload location", err)
+			}
+			if len(probed) != 0 {
+				t.Errorf("requests sent to the blocked upload location: %v", probed)
+			}
+		})
+	}
+}

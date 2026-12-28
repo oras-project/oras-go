@@ -29,6 +29,7 @@ import (
 	"github.com/oras-project/oras-go/v3/errdef"
 	"github.com/oras-project/oras-go/v3/internal/ioutil"
 	"github.com/oras-project/oras-go/v3/registry/remote/auth"
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/urlutil"
 )
 
 // defaultUnsafePushChunkSize is used when chunked upload is not configured.
@@ -107,6 +108,9 @@ func (s *blobStore) UnsafePush(ctx context.Context, expected ocispec.Descriptor,
 	if err != nil {
 		return ocispec.Descriptor{}, fmt.Errorf("%s: %s: open upload session failed: %w", expected.Digest, expected.MediaType, err)
 	}
+	// The upload location is chosen by the registry; have the auth client
+	// reject one that points into a blocked address range.
+	ctx = urlutil.WithRegistryOrigin(ctx, up.origin)
 	if up.chunk > chunk && up.chunk > maxChunkMinLength {
 		s.cancelUpload(ctx, up.location)
 		return ocispec.Descriptor{}, fmt.Errorf("%s: %s: advertised minimum chunk size %d exceeds limit %d", expected.Digest, expected.MediaType, up.chunk, maxChunkMinLength)
