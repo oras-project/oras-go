@@ -22,6 +22,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/oras-project/oras-go/v3/content"
 )
 
 // Client is an interface for a HTTP client.
@@ -71,6 +73,21 @@ func NewReadSeekCloserAt(client Client, req *http.Request, respBody io.ReadClose
 func (rsc *readSeekCloser) Read(p []byte) (n int, err error) {
 	if rsc.closed {
 		return 0, errors.New("read: already closed")
+	}
+	if rsc.offset >= rsc.size {
+		// Report bytes past the declared size instead of silently dropping them,
+		// so callers such as content.ReadAll still detect trailing data.
+		var peek [1]byte
+		if _, err := io.ReadFull(rsc.rc, peek[:]); err != io.EOF {
+			if err == nil {
+				return 0, fmt.Errorf("read: response body exceeds the declared content size: %w", content.ErrTrailingData)
+			}
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if remaining := rsc.size - rsc.offset; int64(len(p)) > remaining {
+		p = p[:remaining]
 	}
 	if rsc.offset != rsc.rcOffset {
 		req := rsc.req.Clone(rsc.req.Context())
