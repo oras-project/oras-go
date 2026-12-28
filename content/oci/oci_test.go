@@ -3036,6 +3036,64 @@ func TestStore_GCReferrerWithInvalidSubject(t *testing.T) {
 	}
 }
 
+// A referrer index that reaches the graph but lists a corrupt child manifest
+// makes GC fail instead of silently dropping or keeping the child.
+func TestStore_GCReferrerWithInvalidChild(t *testing.T) {
+	ctx := t.Context()
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal("New() error =", err)
+	}
+
+	config := []byte("{}")
+	configDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageConfig, config)
+	rootJSON, err := json.Marshal(ocispec.Manifest{Config: configDesc})
+	if err != nil {
+		t.Fatal("json.Marshal() error =", err)
+	}
+	root := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, rootJSON)
+	invalidChild := []byte("{")
+	invalidChildDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, invalidChild)
+	for _, blob := range []struct {
+		desc ocispec.Descriptor
+		data []byte
+	}{
+		{configDesc, config},
+		{root, rootJSON},
+	} {
+		if err := s.Push(ctx, blob.desc, bytes.NewReader(blob.data)); err != nil {
+			t.Fatalf("Store.Push() error = %v", err)
+		}
+	}
+	if err := s.Tag(ctx, root, "latest"); err != nil {
+		t.Fatalf("Store.Tag() error = %v", err)
+	}
+	invalidPath := filepath.Join(s.root, ocispec.ImageBlobsDir, invalidChildDesc.Digest.Algorithm().String(), invalidChildDesc.Digest.Encoded())
+	if err := os.MkdirAll(filepath.Dir(invalidPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(invalidPath, invalidChild, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	indexJSON, err := json.Marshal(ocispec.Index{
+		Subject:   &root,
+		Manifests: []ocispec.Descriptor{invalidChildDesc},
+	})
+	if err != nil {
+		t.Fatal("json.Marshal() error =", err)
+	}
+	indexDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageIndex, indexJSON)
+	if err := s.Push(ctx, indexDesc, bytes.NewReader(indexJSON)); err != nil {
+		t.Fatalf("Store.Push() error = %v", err)
+	}
+
+	if err := s.GC(ctx); err == nil {
+		t.Fatal("Store.GC() error = nil, want an invalid child error")
+	} else if !strings.Contains(err.Error(), "unexpected end of JSON input") {
+		t.Fatalf("Store.GC() error = %v, want an invalid child JSON error", err)
+	}
+}
+
 func TestStore_GCAndDeleteOnIndex(t *testing.T) {
 	tempDir := t.TempDir()
 	s, err := New(tempDir)
