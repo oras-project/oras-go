@@ -20,6 +20,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -158,6 +159,44 @@ func TestLogin_mixedCaseRegistry(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, cred) {
 		t.Fatalf("NewCredentialFunc() = %v, want %v", got, cred)
+	}
+}
+
+func TestLogin_upperCaseDockerHub(t *testing.T) {
+	const dockerHubKey = "https://index.docker.io/v1/"
+	validCred := credentials.Credential{Username: "valid", Password: "valid-password"}
+	wrongCred := credentials.Credential{Username: "wrong", Password: "wrong-password"}
+
+	// The upper-case host redirects to a page that returns 200 without a
+	// challenge, so a ping against it never checks the password. The real
+	// registry endpoint does challenge.
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Host {
+		case "DOCKER.IO":
+			return testResponse(req, http.StatusOK, nil, ""), nil
+		case "registry-1.docker.io":
+			header := http.Header{"Www-Authenticate": []string{`Basic realm="Docker Hub"`}}
+			if user, pass, ok := req.BasicAuth(); ok && user == validCred.Username && pass == validCred.Password {
+				return testResponse(req, http.StatusOK, nil, ""), nil
+			}
+			return testResponse(req, http.StatusUnauthorized, header, ""), nil
+		default:
+			return nil, fmt.Errorf("unexpected request host %q", req.URL.Host)
+		}
+	})
+	reg := &Registry{
+		Client: &auth.Client{
+			Client: &http.Client{Transport: transport},
+		},
+		Reference: properties.Reference{Registry: "DOCKER.IO"},
+	}
+	s := &testStore{storage: map[string]credentials.Credential{dockerHubKey: validCred}}
+
+	if err := Login(context.Background(), s, reg, wrongCred); err == nil {
+		t.Fatal("Login() with a wrong password succeeded against DOCKER.IO, want a validation error")
+	}
+	if got := s.storage[dockerHubKey]; !reflect.DeepEqual(got, validCred) {
+		t.Errorf("Stored Docker Hub credential = %v, want the existing %v", got, validCred)
 	}
 }
 
