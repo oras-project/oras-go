@@ -479,10 +479,14 @@ func (s *Store) Predecessors(ctx context.Context, node ocispec.Descriptor) ([]oc
 //
 // See also `Tags()` in the package `registry`.
 func (s *Store) Tags(ctx context.Context, last string, fn func(tags []string) error) error {
+	return fn(s.listTags(last))
+}
+
+func (s *Store) listTags(last string) []string {
 	s.sync.RLock()
 	defer s.sync.RUnlock()
 
-	return listTags(s.tagResolver, last, fn)
+	return listTags(s.tagResolver, last)
 }
 
 // ensureOCILayoutFile ensures the `oci-layout` file.

@@ -137,7 +137,7 @@ func (s *ReadOnlyStore) Predecessors(ctx context.Context, node ocispec.Descripto
 //
 // See also `Tags()` in the package `registry`.
 func (s *ReadOnlyStore) Tags(ctx context.Context, last string, fn func(tags []string) error) error {
-	return listTags(s.tagResolver, last, fn)
+	return fn(listTags(s.tagResolver, last))
 }
 
 // validateOCILayoutFile validates the `oci-layout` file.
@@ -267,7 +267,7 @@ func resolveBlob(fsys fs.FS, dgst string) (ocispec.Descriptor, error) {
 // list.
 //
 // See also `Tags()` in the package `registry`.
-func listTags(tagResolver *resolver.Memory, last string, fn func(tags []string) error) error {
+func listTags(tagResolver *resolver.Memory, last string) []string {
 	var tags []string
 
 	for tag, desc := range tagResolver.All() {
@@ -281,7 +281,7 @@ func listTags(tagResolver *resolver.Memory, last string, fn func(tags []string) 
 	}
 	slices.Sort(tags)
 
-	return fn(tags)
+	return tags
 }
 
 // deleteAnnotationRefName deletes the AnnotationRefName from the annotation map
