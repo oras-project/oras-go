@@ -2863,6 +2863,132 @@ func TestStore_GCWithUnreachableReferrer(t *testing.T) {
 	})
 }
 
+// A kept referrer can bring in the subject of another referrer, for example
+// when it is an index that lists the subject. Which of the two is checked first
+// follows the iteration order of a map, and must not change what GC keeps.
+func TestStore_GCReferrerOfContentHeldByReferrer(t *testing.T) {
+	var blobs [][]byte
+	var descs []ocispec.Descriptor
+	appendBlob := func(mediaType string, blob []byte) ocispec.Descriptor {
+		desc := content.NewDescriptorFromBytes(mediaType, blob)
+		blobs = append(blobs, blob)
+		descs = append(descs, desc)
+		return desc
+	}
+	appendJSON := func(mediaType string, v any) ocispec.Descriptor {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return appendBlob(mediaType, b)
+	}
+	config := appendBlob(ocispec.MediaTypeImageConfig, []byte("{}"))
+	appendManifest := func(layer string, subject *ocispec.Descriptor) ocispec.Descriptor {
+		return appendJSON(ocispec.MediaTypeImageManifest, ocispec.Manifest{
+			Config:  config,
+			Subject: subject,
+			Layers:  []ocispec.Descriptor{appendBlob(ocispec.MediaTypeImageLayer, []byte(layer))},
+		})
+	}
+	appendIndex := func(subject, manifest ocispec.Descriptor) {
+		appendJSON(ocispec.MediaTypeImageIndex, ocispec.Index{
+			Subject:   &subject,
+			Manifests: []ocispec.Descriptor{manifest},
+		})
+	}
+
+	image := appendManifest("image", nil)
+	sbom := appendManifest("sbom", nil)
+	appendIndex(image, sbom) // a referrer of image that holds sbom
+	report := appendManifest("report", nil)
+	appendIndex(sbom, report)            // a referrer of sbom that holds report
+	appendManifest("signature", &report) // a referrer of report
+	kept := len(descs)                   // everything above is reachable from image
+	other := appendManifest("other", nil)
+	appendManifest("other-sig", &other) // a referrer of other
+
+	// The references are checked in map order, so repeat to cover the orders in
+	// which a referrer is checked before the one that holds its subject.
+	for range 20 {
+		ctx := t.Context()
+		s, err := New(t.TempDir())
+		if err != nil {
+			t.Fatal("New() error =", err)
+		}
+		for i := range blobs {
+			if err := s.Push(ctx, descs[i], bytes.NewReader(blobs[i])); err != nil {
+				t.Fatalf("failed to push test content: %d: %v", i, err)
+			}
+		}
+		if err := s.Tag(ctx, image, "latest"); err != nil {
+			t.Fatal("Tag() error =", err)
+		}
+
+		if err := s.GC(ctx); err != nil {
+			t.Fatal("GC() error =", err)
+		}
+		for i, desc := range descs {
+			exists, err := s.Exists(ctx, desc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := i < kept; exists != want {
+				t.Errorf("after GC, blob %d exists = %v, want %v", i, exists, want)
+			}
+		}
+		if t.Failed() {
+			return
+		}
+	}
+}
+
+// A referrer whose subject chain ends at content that is not in the store must
+// not make GC fail; the chain cannot reach tagged content, so the referrer is
+// removed like any other unreachable manifest.
+func TestStore_GCReferrerWithMissingSubject(t *testing.T) {
+	ctx := t.Context()
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal("New() error =", err)
+	}
+
+	config := []byte("{}")
+	configDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageConfig, config)
+	missingSubject := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, []byte("missing subject"))
+	manifestJSON, err := json.Marshal(ocispec.Manifest{
+		Config:  configDesc,
+		Subject: &missingSubject,
+	})
+	if err != nil {
+		t.Fatal("json.Marshal() error =", err)
+	}
+	manifestDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, manifestJSON)
+	for _, blob := range []struct {
+		desc ocispec.Descriptor
+		data []byte
+	}{
+		{configDesc, config},
+		{manifestDesc, manifestJSON},
+	} {
+		if err := s.Push(ctx, blob.desc, bytes.NewReader(blob.data)); err != nil {
+			t.Fatalf("Store.Push() error = %v", err)
+		}
+	}
+
+	if err := s.GC(ctx); err != nil {
+		t.Fatalf("Store.GC() error = %v, want the missing subject tolerated", err)
+	}
+	for _, desc := range []ocispec.Descriptor{configDesc, manifestDesc} {
+		exists, err := s.Exists(ctx, desc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if exists {
+			t.Errorf("Store.Exists(%s) = true after GC, want false", desc.Digest)
+		}
+	}
+}
+
 func TestStore_GCAndDeleteOnIndex(t *testing.T) {
 	tempDir := t.TempDir()
 	s, err := New(tempDir)

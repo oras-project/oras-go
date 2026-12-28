@@ -20,12 +20,14 @@ package oci
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/opencontainers/go-digest"
@@ -542,32 +544,70 @@ func (s *Store) gcIndex(ctx context.Context) error {
 	}
 
 	// index referrer manifests
+	type unreachedReferrer struct {
+		desc ocispec.Descriptor
+		// subjects is the chain of subjects of desc.
+		subjects []ocispec.Descriptor
+	}
+	var pending []unreachedReferrer
 	for ref, desc := range refMap {
 		if ref != desc.Digest.String() || tagged.Contains(desc.Digest) {
 			continue
 		}
 		// check if the referrers manifest can traverse to the existing graph
-		subject := &desc
-		for {
-			next, err := manifestutil.Subject(ctx, s.storage, *subject)
+		var subjects []ocispec.Descriptor
+		var reached bool
+		for subject := desc; !reached; {
+			next, err := manifestutil.Subject(ctx, s.storage, subject)
 			if err != nil {
+				if errors.Is(err, errdef.ErrNotFound) {
+					// The manifest or a subject in its chain is missing; the
+					// chain cannot reach a tagged manifest.
+					break
+				}
 				return err
 			}
 			if next == nil {
 				break
 			}
-			if graph.Exists(*next) {
-				if err := tagResolver.Tag(ctx, deleteAnnotationRefName(desc), desc.Digest.String()); err != nil {
-					return err
-				}
-				plain := descriptor.Plain(desc)
-				if err := graph.IndexAll(ctx, s.storage, plain); err != nil {
-					return err
-				}
-				break
-			}
-			subject = next
+			subjects = append(subjects, *next)
+			reached = graph.Exists(*next)
+			subject = *next
 		}
+		if reached {
+			if err := tagResolver.Tag(ctx, deleteAnnotationRefName(desc), desc.Digest.String()); err != nil {
+				return err
+			}
+			plain := descriptor.Plain(desc)
+			if err := graph.IndexAll(ctx, s.storage, plain); err != nil {
+				return err
+			}
+		} else if len(subjects) > 0 {
+			pending = append(pending, unreachedReferrer{desc, subjects})
+		}
+	}
+	// A referrer that is kept can bring in the subject of another one, for
+	// example when it is an index that lists the subject. Check the rest again
+	// until nothing is added, so that the result does not depend on the
+	// iteration order of refMap.
+	for added := true; added; {
+		added = false
+		var unreached []unreachedReferrer
+		for _, referrer := range pending {
+			if !slices.ContainsFunc(referrer.subjects, graph.Exists) {
+				unreached = append(unreached, referrer)
+				continue
+			}
+			if err := tagResolver.Tag(ctx, deleteAnnotationRefName(referrer.desc), referrer.desc.Digest.String()); err != nil {
+				return err
+			}
+			plain := descriptor.Plain(referrer.desc)
+			if err := graph.IndexAll(ctx, s.storage, plain); err != nil {
+				return err
+			}
+			added = true
+		}
+		pending = unreached
 	}
 	s.tagResolver = tagResolver
 	s.graph = graph
