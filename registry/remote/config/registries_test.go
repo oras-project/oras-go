@@ -1164,6 +1164,72 @@ func TestMergeRegistriesConfig(t *testing.T) {
 	}
 }
 
+func TestMergeRegistriesConfig_CaseInsensitivePrefix(t *testing.T) {
+	tests := []struct {
+		name       string
+		basePrefix string
+		dropPrefix string
+		wantMerged bool
+	}{
+		{
+			name:       "host case differs",
+			basePrefix: "registry.example.com",
+			dropPrefix: "Registry.Example.COM",
+			wantMerged: true,
+		},
+		{
+			name:       "host and port case differs",
+			basePrefix: "Registry.Example.com:5000",
+			dropPrefix: "registry.example.com:5000",
+			wantMerged: true,
+		},
+		{
+			name:       "wildcard host case differs",
+			basePrefix: "*.example.com",
+			dropPrefix: "*.Example.COM",
+			wantMerged: true,
+		},
+		{
+			name:       "repository path case is significant",
+			basePrefix: "registry.example.com/Team",
+			dropPrefix: "registry.example.com/team",
+			wantMerged: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			base := &RegistriesConfig{
+				Registries: []Registry{
+					{Prefix: tt.basePrefix},
+				},
+			}
+			dropIn := &RegistriesConfig{
+				Registries: []Registry{
+					{Prefix: tt.dropPrefix, Blocked: true},
+				},
+			}
+
+			result := mergeRegistriesConfig(base, dropIn)
+			if tt.wantMerged {
+				if len(result.Registries) != 1 {
+					t.Fatalf("len(Registries) = %d, want 1: %v", len(result.Registries), result.Registries)
+				}
+				if got := result.Registries[0]; !reflect.DeepEqual(got, dropIn.Registries[0]) {
+					t.Errorf("Registries[0] = %+v, want drop-in entry %+v", got, dropIn.Registries[0])
+				}
+				// The drop-in's blocked=true must win over the base entry.
+				if !result.IsBlocked(tt.basePrefix + "/foo:v1") {
+					t.Errorf("IsBlocked(%q) = false, want true", tt.basePrefix+"/foo:v1")
+				}
+			} else {
+				if len(result.Registries) != 2 {
+					t.Fatalf("len(Registries) = %d, want 2: %v", len(result.Registries), result.Registries)
+				}
+			}
+		})
+	}
+}
+
 func TestLoadSystemRegistriesConfig_NotFound(t *testing.T) {
 	// Save and restore system paths
 	origSysPath := systemRegistriesConfPath
