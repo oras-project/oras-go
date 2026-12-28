@@ -398,18 +398,6 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 		return s.fallbackStorage.Push(ctx, expected, content)
 	}
 
-	// check the status of the name
-	status := s.status(name)
-	status.Lock()
-	defer status.Unlock()
-
-	if status.exists {
-		if status.digest == expected.Digest {
-			return fmt.Errorf("%s: %w: %w", name, ErrDuplicateName, errdef.ErrAlreadyExists)
-		}
-		return fmt.Errorf("%s: %w", name, ErrDuplicateName)
-	}
-
 	dirAnnots, err := resolveDirAnnotations(expected.Annotations)
 	if err != nil {
 		return fmt.Errorf("%s: %w", name, err)
@@ -418,6 +406,27 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 	target, err := s.resolveWritePath(name)
 	if err != nil {
 		return fmt.Errorf("failed to resolve path for writing: %w", err)
+	}
+	// Resolve symlinks in the existing components of target before using it
+	// as the identity of the pushed name. The filesystem resolves "alias" to
+	// "real", so "alias/file" and "real/file" are the same file and must share
+	// a status and a path reservation; a symlink left behind by a failed
+	// extraction must not let the second name overwrite the first.
+	target, err = s.canonicalWritePath(target)
+	if err != nil {
+		return fmt.Errorf("failed to resolve path for writing: %w", err)
+	}
+
+	// check the status of the canonical path
+	status := s.statusPath(target)
+	status.Lock()
+	defer status.Unlock()
+
+	if status.exists {
+		if status.digest == expected.Digest {
+			return fmt.Errorf("%s: %w: %w", name, ErrDuplicateName, errdef.ErrAlreadyExists)
+		}
+		return fmt.Errorf("%s: %w", name, ErrDuplicateName)
 	}
 
 	unpack := dirAnnots.unpack && !s.SkipUnpack
@@ -1151,11 +1160,54 @@ func (s *Store) resolveWritePath(name string) (string, error) {
 	return path, nil
 }
 
+// canonicalWritePath resolves symlinks in the existing components of path's
+// parent and appends the final component verbatim, so that a dangling alias
+// still maps to the path it points at while a symlink at the final component
+// keeps its existing replace-don't-follow semantics. The resolved path must
+// stay inside workingDir unless path traversal is allowed.
+func (s *Store) canonicalWritePath(path string) (string, error) {
+	dir := filepath.Dir(path)
+	hops := 0
+	resolvedDir, _, err := resolvePartial(dir, &hops)
+	if err != nil {
+		if s.AllowPathTraversalOnWrite && errors.Is(err, ErrPathTraversalDisallowed) {
+			return path, nil
+		}
+		return "", err
+	}
+	resolved := filepath.Join(resolvedDir, filepath.Base(path))
+	if !s.AllowPathTraversalOnWrite {
+		base, err := filepath.Abs(s.workingDir)
+		if err != nil {
+			return "", err
+		}
+		baseHops := 0
+		realBase, _, err := resolvePartial(base, &baseHops)
+		if err != nil {
+			return "", err
+		}
+		if err := checkRelWithinBase(realBase, resolved); err != nil {
+			return "", err
+		}
+	}
+	return resolved, nil
+}
+
 // status returns the nameStatus for the given name.
-// It is keyed by the path the name is written to, so names that alias the
-// same file, such as "a.txt" and "./a.txt", share a status.
+// It is keyed by the canonical path the name is written to, so names that
+// alias the same file, such as "a.txt" and "./a.txt" or "real/file" and
+// "alias/file", share a status.
 func (s *Store) status(name string) *nameStatus {
-	v, _ := s.nameToStatus.LoadOrStore(s.absPath(name), &nameStatus{})
+	path := s.absPath(name)
+	if resolved, err := s.canonicalWritePath(path); err == nil {
+		path = resolved
+	}
+	return s.statusPath(path)
+}
+
+// statusPath returns the nameStatus keyed by the given canonical path.
+func (s *Store) statusPath(path string) *nameStatus {
+	v, _ := s.nameToStatus.LoadOrStore(path, &nameStatus{})
 	status := v.(*nameStatus)
 	return status
 }
