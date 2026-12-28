@@ -200,6 +200,32 @@ func Test_BlobStore_FetchAt(t *testing.T) {
 		}
 	})
 
+	t.Run("zero-length blob at offset 0", func(t *testing.T) {
+		emptyDesc := ocispec.Descriptor{
+			MediaType: "test",
+			Digest:    digest.FromBytes(nil),
+			Size:      0,
+		}
+		before := requests.Load()
+		rc, err := store.FetchAt(ctx, emptyDesc, 0)
+		if err != nil {
+			t.Fatalf("FetchAt() error = %v", err)
+		}
+		got, err := io.ReadAll(rc)
+		if err != nil {
+			t.Fatalf("ReadAll() error = %v", err)
+		}
+		if err := rc.Close(); err != nil {
+			t.Errorf("Close() error = %v", err)
+		}
+		if len(got) != 0 {
+			t.Errorf("FetchAt() = %q, want empty", got)
+		}
+		if requests.Load() != before {
+			t.Errorf("FetchAt() sent %d requests, want 0", requests.Load()-before)
+		}
+	})
+
 	for _, offset := range []int64{-1, blobDesc.Size + 1} {
 		t.Run(fmt.Sprintf("invalid offset %d", offset), func(t *testing.T) {
 			before := requests.Load()
