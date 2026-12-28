@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"oras.land/oras-go/v2/registry"
 	"oras.land/oras-go/v2/registry/remote/errcode"
 )
 
@@ -3770,9 +3771,9 @@ func TestStaticCredential(t *testing.T) {
 			},
 		},
 		{
-			name:     "Matched credential for uppercase DOCKER.IO",
-			registry: "DOCKER.IO",
-			target:   "registry-1.docker.io",
+			name:     "Matched credential for regular registry against uppercase target",
+			registry: "registry.example.com",
+			target:   "REGISTRY.EXAMPLE.COM",
 			cred: Credential{
 				Username: "username",
 				Password: "password",
@@ -3783,9 +3784,22 @@ func TestStaticCredential(t *testing.T) {
 			},
 		},
 		{
-			name:     "Matched credential for Docker.io against uppercase target",
-			registry: "Docker.io",
+			name:     "Matched credential for docker.io against uppercase target",
+			registry: "docker.io",
 			target:   "REGISTRY-1.DOCKER.IO",
+			cred: Credential{
+				Username: "username",
+				Password: "password",
+			},
+			want: Credential{
+				Username: "username",
+				Password: "password",
+			},
+		},
+		{
+			name:     "Matched credential for uppercase DOCKER.IO against Reference.Host()",
+			registry: "DOCKER.IO",
+			target:   registry.Reference{Registry: "DOCKER.IO"}.Host(),
 			cred: Credential{
 				Username: "username",
 				Password: "password",

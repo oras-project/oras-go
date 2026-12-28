@@ -19,7 +19,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"oras.land/oras-go/v2/registry/remote"
 	"oras.land/oras-go/v2/registry/remote/auth"
@@ -102,8 +101,8 @@ func Credential(store Store) auth.CredentialFunc {
 // under the key "https://index.docker.io/v1/".
 // See: https://github.com/moby/moby/blob/v24.0.2/registry/config.go#L25-L48
 func ServerAddressFromRegistry(registry string) string {
-	if strings.EqualFold(registry, "docker.io") ||
-		strings.EqualFold(registry, "registry-1.docker.io") {
+	if registry == "docker.io" ||
+		registry == "registry-1.docker.io" {
 		return "https://index.docker.io/v1/"
 	}
 	return registry
@@ -114,7 +113,7 @@ func ServerAddressFromRegistry(registry string) string {
 // host "registry-1.docker.io" will be redirected to "https://index.docker.io/v1/".
 // See: https://github.com/moby/moby/blob/v24.0.2/registry/config.go#L25-L48
 func ServerAddressFromHostname(hostname string) string {
-	if strings.EqualFold(hostname, "registry-1.docker.io") {
+	if hostname == "registry-1.docker.io" {
 		return "https://index.docker.io/v1/"
 	}
 	return hostname

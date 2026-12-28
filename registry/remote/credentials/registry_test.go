@@ -188,16 +188,6 @@ func Test_mapHostname(t *testing.T) {
 			want: "https://index.docker.io/v1/",
 		},
 		{
-			name: "map DOCKER.IO to https://index.docker.io/v1/",
-			host: "DOCKER.IO",
-			want: "https://index.docker.io/v1/",
-		},
-		{
-			name: "map REGISTRY-1.DOCKER.IO to https://index.docker.io/v1/",
-			host: "REGISTRY-1.DOCKER.IO",
-			want: "https://index.docker.io/v1/",
-		},
-		{
 			name: "do not map other host names",
 			host: "localhost:2333",
 			want: "localhost:2333",
@@ -235,11 +225,6 @@ func TestCredential(t *testing.T) {
 		{
 			name:           "get credentials for registry-1.docker.io",
 			registry:       "registry-1.docker.io",
-			wantCredential: auth.Credential{Username: "user", Password: "word"},
-		},
-		{
-			name:           "get credentials for uppercase REGISTRY-1.DOCKER.IO",
-			registry:       "REGISTRY-1.DOCKER.IO",
 			wantCredential: auth.Credential{Username: "user", Password: "word"},
 		},
 		{
