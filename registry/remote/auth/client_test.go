@@ -3756,6 +3756,55 @@ func TestStaticCredential(t *testing.T) {
 			},
 			want: EmptyCredential,
 		},
+		{
+			name:     "Matched credential for mixed-case regular registry",
+			registry: "Registry.Example.COM",
+			target:   "registry.example.com",
+			cred: Credential{
+				Username: "username",
+				Password: "password",
+			},
+			want: Credential{
+				Username: "username",
+				Password: "password",
+			},
+		},
+		{
+			name:     "Matched credential for uppercase DOCKER.IO",
+			registry: "DOCKER.IO",
+			target:   "registry-1.docker.io",
+			cred: Credential{
+				Username: "username",
+				Password: "password",
+			},
+			want: Credential{
+				Username: "username",
+				Password: "password",
+			},
+		},
+		{
+			name:     "Matched credential for Docker.io against uppercase target",
+			registry: "Docker.io",
+			target:   "REGISTRY-1.DOCKER.IO",
+			cred: Credential{
+				Username: "username",
+				Password: "password",
+			},
+			want: Credential{
+				Username: "username",
+				Password: "password",
+			},
+		},
+		{
+			name:     "Port-qualified docker.io:443 does not match docker.io alias",
+			registry: "docker.io:443",
+			target:   "registry-1.docker.io",
+			cred: Credential{
+				Username: "username",
+				Password: "password",
+			},
+			want: EmptyCredential,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

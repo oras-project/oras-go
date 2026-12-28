@@ -76,14 +76,14 @@ type CredentialFunc func(ctx context.Context, hostport string) (Credential, erro
 
 // StaticCredential specifies static credentials for the given host.
 func StaticCredential(registry string, cred Credential) CredentialFunc {
-	if registry == "docker.io" {
+	if strings.EqualFold(registry, "docker.io") {
 		// it is expected that traffic targeting "docker.io" will be redirected
 		// to "registry-1.docker.io"
 		// reference: https://github.com/moby/moby/blob/v24.0.0-beta.2/registry/config.go#L25-L48
 		registry = "registry-1.docker.io"
 	}
 	return func(_ context.Context, hostport string) (Credential, error) {
-		if hostport == registry {
+		if strings.EqualFold(hostport, registry) {
 			return cred, nil
 		}
 		return EmptyCredential, nil
