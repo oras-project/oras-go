@@ -20,6 +20,7 @@ package file
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -339,5 +340,96 @@ func TestStore_Push_AliasAfterFileInSymlinkedDir(t *testing.T) {
 	}
 	if !bytes.Equal(got, first) {
 		t.Errorf("alias/file.txt = %q, want %q", got, first)
+	}
+}
+
+func TestStore_Add_SymlinkAliasNames(t *testing.T) {
+	workingDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newTestStore(t, workingDir)
+	realDir := filepath.Join(workingDir, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := []byte("x")
+	if err := os.WriteFile(filepath.Join(realDir, "x.so"), content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(workingDir, "alias")); err != nil {
+		t.Skip("symlinks not available:", err)
+	}
+
+	// Adding two names that resolve to the same file is allowed: Add only
+	// reads, so the second name cannot overwrite the first.
+	first, err := s.Add(t.Context(), "real/x.so", "", filepath.Join(workingDir, "real", "x.so"))
+	if err != nil {
+		t.Fatalf("Add(real/x.so) error = %v", err)
+	}
+	second, err := s.Add(t.Context(), "alias/x.so", "", filepath.Join(workingDir, "alias", "x.so"))
+	if err != nil {
+		t.Fatalf("Add(alias/x.so) error = %v", err)
+	}
+	if first.Digest != second.Digest {
+		t.Errorf("Add digests = %v and %v, want the same content digest", first.Digest, second.Digest)
+	}
+	if second.Annotations[ocispec.AnnotationTitle] != "alias/x.so" {
+		t.Errorf("title = %q, want alias/x.so", second.Annotations[ocispec.AnnotationTitle])
+	}
+
+	// The same name twice is still a duplicate.
+	if _, err := s.Add(t.Context(), "alias/x.so", "", filepath.Join(workingDir, "alias", "x.so")); !errors.Is(err, ErrDuplicateName) {
+		t.Errorf("Add(alias/x.so) again error = %v, want %v", err, ErrDuplicateName)
+	}
+
+	// Both added names are fetchable.
+	for _, desc := range []ocispec.Descriptor{first, second} {
+		rc, err := s.Fetch(t.Context(), desc)
+		if err != nil {
+			t.Fatalf("Fetch(%s) error = %v", desc.Annotations[ocispec.AnnotationTitle], err)
+		}
+		got, err := io.ReadAll(rc)
+		if closeErr := rc.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			t.Fatalf("read %s: %v", desc.Annotations[ocispec.AnnotationTitle], err)
+		}
+		if !bytes.Equal(got, content) {
+			t.Errorf("%s = %q, want %q", desc.Annotations[ocispec.AnnotationTitle], got, content)
+		}
+	}
+}
+
+func TestStore_Push_SameNameAfterAdd(t *testing.T) {
+	workingDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newTestStore(t, workingDir)
+	realDir := filepath.Join(workingDir, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := []byte("x")
+	if err := os.WriteFile(filepath.Join(realDir, "x.so"), content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(workingDir, "alias")); err != nil {
+		t.Skip("symlinks not available:", err)
+	}
+	if _, err := s.Add(t.Context(), "alias/x.so", "", filepath.Join(workingDir, "alias", "x.so")); err != nil {
+		t.Fatalf("Add(alias/x.so) error = %v", err)
+	}
+
+	desc := ocispec.Descriptor{
+		MediaType:   "test",
+		Digest:      digest.FromBytes(content),
+		Size:        int64(len(content)),
+		Annotations: map[string]string{ocispec.AnnotationTitle: "alias/x.so"},
+	}
+	if err := s.Push(t.Context(), desc, bytes.NewReader(content)); !errors.Is(err, ErrDuplicateName) {
+		t.Errorf("Push(alias/x.so) error = %v, want %v", err, ErrDuplicateName)
 	}
 }

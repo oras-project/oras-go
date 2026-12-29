@@ -410,19 +410,35 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 	// Resolve symlinks in the existing components of target before using it
 	// as the identity of the pushed name. The filesystem resolves "alias" to
 	// "real", so "alias/file" and "real/file" are the same file and must share
-	// a status and a path reservation; a symlink left behind by a failed
-	// extraction must not let the second name overwrite the first.
+	// a path reservation; a symlink left behind by a failed extraction must
+	// not let the second name overwrite the first.
 	target, err := s.canonicalWritePath(originalTarget)
 	if err != nil {
 		return fmt.Errorf("failed to resolve path for writing: %w", err)
 	}
 
-	// check the status of the canonical path
-	status := s.statusPath(target)
-	status.Lock()
-	defer status.Unlock()
+	// Check both the status of the requested path and of its canonical path.
+	// The requested path keeps the behavior of Add, which records a name as
+	// written; the canonical path catches a name that reaches the same file
+	// through a symlink. Lock in path order so concurrent pushes that share a
+	// canonical path cannot deadlock.
+	originalStatus := s.statusPath(originalTarget)
+	canonicalStatus := s.statusPath(target)
+	first, second := originalStatus, canonicalStatus
+	if target < originalTarget {
+		first, second = canonicalStatus, originalStatus
+	}
+	first.Lock()
+	defer first.Unlock()
+	if second != first {
+		second.Lock()
+		defer second.Unlock()
+	}
 
-	if status.exists {
+	for _, status := range []*nameStatus{originalStatus, canonicalStatus} {
+		if !status.exists {
+			continue
+		}
 		if status.digest == expected.Digest {
 			return fmt.Errorf("%s: %w: %w", name, ErrDuplicateName, errdef.ErrAlreadyExists)
 		}
@@ -455,9 +471,12 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 		return err
 	}
 
-	// update the name status as existed
-	status.exists = true
-	status.digest = expected.Digest
+	// Update both statuses so Fetch finds the name and a later push of either
+	// the requested path or its canonical path is a duplicate.
+	originalStatus.exists = true
+	originalStatus.digest = expected.Digest
+	canonicalStatus.exists = true
+	canonicalStatus.digest = expected.Digest
 	return nil
 }
 
@@ -673,6 +692,8 @@ func (s *Store) Predecessors(ctx context.Context, node ocispec.Descriptor) ([]oc
 
 // Add adds a file or a directory into the file store.
 // Hard links within the directory are treated as regular files.
+// Names are compared as written: Add only reads the file, so two names that
+// resolve to the same file through a symlink are distinct names.
 func (s *Store) Add(ctx context.Context, name, mediaType, path string) (ocispec.Descriptor, error) {
 	if s.isClosedSet() {
 		return ocispec.Descriptor{}, ErrStoreClosed
@@ -1280,16 +1301,12 @@ func (s *Store) canonicalWritePath(path string) (string, error) {
 	return filepath.Join(s.workingDir, rel), nil
 }
 
-// status returns the nameStatus for the given name.
-// It is keyed by the canonical path the name is written to, so names that
-// alias the same file, such as "a.txt" and "./a.txt" or "real/file" and
-// "alias/file", share a status.
+// status returns the nameStatus for the given name, keyed by the path the name
+// names literally. Add only reads the file, so two names that resolve to the
+// same file through a symlink are different names there. Push checks the
+// canonical path separately because it writes.
 func (s *Store) status(name string) *nameStatus {
-	path := s.absPath(name)
-	if resolved, err := s.canonicalWritePath(path); err == nil {
-		path = resolved
-	}
-	return s.statusPath(path)
+	return s.statusPath(s.absPath(name))
 }
 
 // statusPath returns the nameStatus keyed by the given canonical path.
@@ -1301,10 +1318,23 @@ func (s *Store) statusPath(path string) *nameStatus {
 
 // nameExists returns if the given name exists in the file store.
 func (s *Store) nameExists(name string) bool {
-	status := s.status(name)
+	path := s.absPath(name)
+	if s.statusExists(path) {
+		return true
+	}
+	// A pushed name is recorded under its canonical path, which may differ from
+	// the path the name is written as.
+	if resolved, err := s.canonicalWritePath(path); err == nil {
+		return s.statusExists(resolved)
+	}
+	return false
+}
+
+// statusExists reports whether the nameStatus at path exists.
+func (s *Store) statusExists(path string) bool {
+	status := s.statusPath(path)
 	status.RLock()
 	defer status.RUnlock()
-
 	return status.exists
 }
 
