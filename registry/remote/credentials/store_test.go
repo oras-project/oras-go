@@ -20,12 +20,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"testing"
 
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/configfile"
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/configtest"
 )
 
@@ -807,6 +809,49 @@ func Test_DynamicStore_Delete_dockerHub(t *testing.T) {
 			}
 			if !reflect.DeepEqual(gotCfg.AuthConfigs, tt.wantAuths) {
 				t.Errorf("auths = %v, want %v", gotCfg.AuthConfigs, tt.wantAuths)
+			}
+		})
+	}
+}
+
+// failingDeleteConfig is a ConfigFile that allows only a number of deletions.
+type failingDeleteConfig struct {
+	ConfigFile
+	allowed int
+	err     error
+}
+
+func (c *failingDeleteConfig) DeleteAuthConfig(serverAddress string) error {
+	if c.allowed == 0 {
+		return c.err
+	}
+	c.allowed--
+	return c.ConfigFile.DeleteAuthConfig(serverAddress)
+}
+
+func Test_FileStore_Delete_dockerHub_error(t *testing.T) {
+	const serverAddr = "https://index.docker.io/v1/"
+	ctx := context.Background()
+	want := Credential{Username: "oras", Password: "pass"}
+	for allowed := range 2 {
+		t.Run(fmt.Sprintf("after %d deletions", allowed), func(t *testing.T) {
+			cfg := configfile.NewConfig()
+			fs := newFileStore(cfg)
+			fs.Hierarchical = true
+			if err := fs.Put(ctx, "docker.io", Credential{Username: "podman", Password: "pass"}); err != nil {
+				t.Fatal("FileStore.Put() error =", err)
+			}
+			if err := fs.Put(ctx, serverAddr, want); err != nil {
+				t.Fatal("FileStore.Put() error =", err)
+			}
+
+			wantErr := errors.New("save failed")
+			fs.config = &failingDeleteConfig{ConfigFile: cfg, allowed: allowed, err: wantErr}
+			if err := fs.Delete(ctx, serverAddr); !errors.Is(err, wantErr) {
+				t.Errorf("FileStore.Delete() error = %v, want %v", err, wantErr)
+			}
+			if got, err := fs.Get(ctx, serverAddr); err != nil || got != want {
+				t.Errorf("FileStore.Get() = %v, %v, want %v", got, err, want)
 			}
 		})
 	}

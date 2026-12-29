@@ -112,13 +112,15 @@ func (fs *FileStore) Put(_ context.Context, serverAddress string, cred Credentia
 
 // Delete removes credentials from the store for the given server address.
 func (fs *FileStore) Delete(_ context.Context, serverAddress string) error {
-	if err := fs.config.DeleteAuthConfig(serverAddress); err != nil {
-		return err
-	}
 	if fs.Hierarchical && serverAddress == configfile.DockerHubServerAddress {
-		return fs.config.DeleteAuthConfig(configfile.DockerHubRegistry)
+		// Remove the entry that Get falls back to first. If only one of the
+		// two can be removed, Get keeps returning the same credential instead
+		// of switching to the other one.
+		if err := fs.config.DeleteAuthConfig(configfile.DockerHubRegistry); err != nil {
+			return err
+		}
 	}
-	return nil
+	return fs.config.DeleteAuthConfig(serverAddress)
 }
 
 // validateCredentialFormat validates the format of cred.

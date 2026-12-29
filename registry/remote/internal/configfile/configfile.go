@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -375,6 +376,8 @@ func (cfg *Config) RemoveAuthConfig(serverAddress string) {
 }
 
 // DeleteAuthConfig deletes the corresponding credential for serverAddress and saves to file.
+// If saving fails, the credential is kept in memory as well, so that a retry
+// does not report success while the credential is still in the file.
 func (cfg *Config) DeleteAuthConfig(serverAddress string) error {
 	cfg.rwLock.Lock()
 	defer cfg.rwLock.Unlock()
@@ -384,12 +387,16 @@ func (cfg *Config) DeleteAuthConfig(serverAddress string) error {
 		return nil
 	}
 
+	oldAuths := maps.Clone(cfg.authsCache)
 	for _, key := range matchedKeys {
 		delete(cfg.authsCache, key)
 	}
 
 	if cfg.path != "" {
-		return cfg.saveFile()
+		if err := cfg.saveFile(); err != nil {
+			cfg.authsCache = oldAuths
+			return err
+		}
 	}
 	return nil
 }

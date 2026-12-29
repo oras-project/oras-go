@@ -1048,6 +1048,30 @@ func TestConfig_DeleteAuthConfig_caseVariants(t *testing.T) {
 	}
 }
 
+func TestConfig_DeleteAuthConfig_saveError(t *testing.T) {
+	const addr = "registry.example.com"
+	authCfg := AuthConfig{Auth: "dXNlcjpwYXNz"}
+	cfg := NewConfig()
+	if err := cfg.SetAuthConfig(addr, authCfg); err != nil {
+		t.Fatalf("SetAuthConfig() error = %v", err)
+	}
+	// the config file cannot be saved, since its directory is a file
+	notDir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notDir, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.SetPath(filepath.Join(notDir, "config.json"))
+
+	for i := range 2 {
+		if err := cfg.DeleteAuthConfig(addr); err == nil {
+			t.Errorf("DeleteAuthConfig() call %d error = nil, want an error", i+1)
+		}
+		if got, err := cfg.GetAuthConfig(addr); err != nil || got != authCfg {
+			t.Errorf("GetAuthConfig() after call %d = %v, %v, want %v", i+1, got, err, authCfg)
+		}
+	}
+}
+
 func TestConfig_DeleteAuthConfig_lastConfig(t *testing.T) {
 	tempDir := t.TempDir()
 	configPath := filepath.Join(tempDir, "config.json")
