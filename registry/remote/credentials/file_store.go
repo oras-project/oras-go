@@ -36,8 +36,9 @@ type FileStore struct {
 	// Hierarchical enables longest-prefix namespace matching when reading
 	// credentials, as used by containers-auth.json (Podman/Buildah). When
 	// false (default), exact hostname matching is used, as in Docker
-	// config.json. It only affects Get; Put and Delete always use the exact
-	// server address as the key.
+	// config.json. Put and Delete always use the exact server address as the
+	// key, except that deleting the Docker Hub credential also removes the
+	// "docker.io" entry that Get falls back to.
 	Hierarchical bool
 
 	config ConfigFile
@@ -111,7 +112,13 @@ func (fs *FileStore) Put(_ context.Context, serverAddress string, cred Credentia
 
 // Delete removes credentials from the store for the given server address.
 func (fs *FileStore) Delete(_ context.Context, serverAddress string) error {
-	return fs.config.DeleteAuthConfig(serverAddress)
+	if err := fs.config.DeleteAuthConfig(serverAddress); err != nil {
+		return err
+	}
+	if fs.Hierarchical && serverAddress == configfile.DockerHubServerAddress {
+		return fs.config.DeleteAuthConfig(configfile.DockerHubRegistry)
+	}
+	return nil
 }
 
 // validateCredentialFormat validates the format of cred.

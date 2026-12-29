@@ -40,6 +40,14 @@ const (
 	configFieldCredentialHelpers = "credHelpers"
 )
 
+const (
+	// DockerHubServerAddress is the auths key that Docker uses for Docker Hub.
+	DockerHubServerAddress = "https://index.docker.io/v1/"
+	// DockerHubRegistry is the auths key that containers-auth.json uses for
+	// Docker Hub.
+	DockerHubRegistry = "docker.io"
+)
+
 // ErrInvalidConfigFormat is returned when the config format is invalid.
 var ErrInvalidConfigFormat = errors.New("invalid config format")
 
@@ -237,6 +245,9 @@ func (cfg *Config) GetAuthConfig(serverAddress string) (AuthConfig, error) {
 //
 // A lookup for "registry.example.com/namespace/repo" would match the first,
 // while "registry.example.com/namespace/other" would match the second.
+//
+// A lookup for [DockerHubServerAddress] with no match falls back to
+// [DockerHubRegistry].
 func (cfg *Config) GetAuthConfigHierarchical(serverAddress string) (AuthConfig, error) {
 	cfg.rwLock.RLock()
 	defer cfg.rwLock.RUnlock()
@@ -273,6 +284,13 @@ func (cfg *Config) GetAuthConfigHierarchical(serverAddress string) (AuthConfig, 
 		if len(addr) > len(bestMatch) || (len(addr) == len(bestMatch) && addr < bestMatch) {
 			bestMatch = addr
 			bestAuthBytes = auth
+		}
+	}
+
+	if bestMatch == "" && serverAddress == DockerHubServerAddress {
+		if keys := matchingAuthKeys(cfg.authsCache, DockerHubRegistry); len(keys) > 0 {
+			bestMatch = keys[0]
+			bestAuthBytes = cfg.authsCache[bestMatch]
 		}
 	}
 

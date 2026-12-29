@@ -731,6 +731,87 @@ func Test_DynamicStore_Delete_nativeStore(t *testing.T) {
 	}
 }
 
+func Test_DynamicStore_Delete_dockerHub(t *testing.T) {
+	const (
+		serverAddr = "https://index.docker.io/v1/"
+		otherAddr  = "docker.io/library"
+		auth       = "dXNlcjpwYXNz"
+	)
+	tests := []struct {
+		name         string
+		hierarchical bool
+		credsStore   string
+		wantAuths    map[string]configtest.AuthConfig
+	}{
+		{
+			name:         "hierarchical removes docker.io",
+			hierarchical: true,
+			wantAuths:    map[string]configtest.AuthConfig{otherAddr: {Auth: auth}},
+		},
+		{
+			name:         "hierarchical with credsStore removes docker.io",
+			hierarchical: true,
+			credsStore:   "teststore",
+			wantAuths:    map[string]configtest.AuthConfig{otherAddr: {Auth: auth}},
+		},
+		{
+			name:      "not hierarchical keeps docker.io",
+			wantAuths: map[string]configtest.AuthConfig{"docker.io": {Auth: auth}, otherAddr: {Auth: auth}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.credsStore != "" {
+				if runtime.GOOS == "windows" {
+					t.Skip("the fake credential helper is a shell script")
+				}
+				binDir := t.TempDir()
+				helperPath := filepath.Join(binDir, "docker-credential-"+tt.credsStore)
+				if err := os.WriteFile(helperPath, []byte("#!/bin/sh\ncat >/dev/null\n"), 0700); err != nil {
+					t.Fatalf("failed to write credential helper: %v", err)
+				}
+				t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			}
+
+			configPath := filepath.Join(t.TempDir(), "auth.json")
+			jsonStr, err := json.Marshal(configtest.Config{
+				AuthConfigs: map[string]configtest.AuthConfig{
+					serverAddr:  {Auth: auth},
+					"docker.io": {Auth: auth},
+					otherAddr:   {Auth: auth},
+				},
+				CredentialsStore: tt.credsStore,
+			})
+			if err != nil {
+				t.Fatalf("failed to marshal config: %v", err)
+			}
+			if err := os.WriteFile(configPath, jsonStr, 0666); err != nil {
+				t.Fatalf("failed to write config file: %v", err)
+			}
+			ds, err := NewStore(configPath, StoreOptions{Hierarchical: tt.hierarchical})
+			if err != nil {
+				t.Fatal("NewStore() error =", err)
+			}
+
+			if err := ds.Delete(context.Background(), serverAddr); err != nil {
+				t.Fatal("DynamicStore.Delete() error =", err)
+			}
+
+			gotBytes, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatalf("failed to read config file: %v", err)
+			}
+			var gotCfg configtest.Config
+			if err := json.Unmarshal(gotBytes, &gotCfg); err != nil {
+				t.Fatalf("failed to decode config file: %v", err)
+			}
+			if !reflect.DeepEqual(gotCfg.AuthConfigs, tt.wantAuths) {
+				t.Errorf("auths = %v, want %v", gotCfg.AuthConfigs, tt.wantAuths)
+			}
+		})
+	}
+}
+
 func Test_DynamicStore_getHelperSuffix(t *testing.T) {
 	tests := []struct {
 		name          string
