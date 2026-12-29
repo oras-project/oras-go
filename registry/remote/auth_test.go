@@ -1032,3 +1032,35 @@ func TestLogout_WithDeleterOnly(t *testing.T) {
 		t.Errorf("Logout() deleted = %v, want [\"example.com\"]", deleter.deleted)
 	}
 }
+
+func TestServerAddress_dockerHubForms(t *testing.T) {
+	const serverAddress = "https://index.docker.io/v1/"
+	tests := []struct {
+		name         string
+		fromRegistry string
+		fromHostname string
+	}{
+		{"docker.io", serverAddress, "docker.io"},
+		{"registry-1.docker.io", serverAddress, serverAddress},
+		// other spellings are returned as they are
+		{"DOCKER.IO", "DOCKER.IO", "DOCKER.IO"},
+		{"Registry-1.Docker.IO", "Registry-1.Docker.IO", "Registry-1.Docker.IO"},
+		{"docker.io:443", "docker.io:443", "docker.io:443"},
+		{"registry-1.docker.io:443", "registry-1.docker.io:443", "registry-1.docker.io:443"},
+		{"https://docker.io", "https://docker.io", "https://docker.io"},
+		{"docker.io/", "docker.io/", "docker.io/"},
+		{"index.docker.io", "index.docker.io", "index.docker.io"},
+		{serverAddress, serverAddress, serverAddress},
+		{"", "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ServerAddressFromRegistry(tt.name); got != tt.fromRegistry {
+				t.Errorf("ServerAddressFromRegistry() = %q, want %q", got, tt.fromRegistry)
+			}
+			if got := ServerAddressFromHostname(tt.name); got != tt.fromHostname {
+				t.Errorf("ServerAddressFromHostname() = %q, want %q", got, tt.fromHostname)
+			}
+		})
+	}
+}
