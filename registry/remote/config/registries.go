@@ -586,18 +586,29 @@ func (rc *RegistriesConfig) RewriteReference(ref string) string {
 
 // replacePrefix replaces prefix in ref with location, the way both the
 // location of a registry and the location of each of its mirrors apply to a
-// reference that matches the prefix. It reports false, and leaves ref
-// unchanged, when location is empty, when prefix is a wildcard, or when ref
-// does not start with prefix.
+// reference that matches the prefix. A wildcard prefix such as "*.example.com"
+// covers the whole host name, so that is what location replaces. It reports
+// false, and leaves ref unchanged, when location is empty or when ref does not
+// match prefix.
 func replacePrefix(ref, prefix, location string) (string, bool) {
-	if location == "" || strings.HasPrefix(prefix, "*.") {
+	if location == "" {
 		return ref, false
 	}
 	trimmed, err := trimURIScheme(ref)
 	if err != nil {
 		return ref, false
 	}
-	if lref, lprefix := lowerHost(trimmed), lowerHost(prefix); strings.HasPrefix(lref, lprefix) {
+	lref, lprefix := lowerHost(trimmed), lowerHost(prefix)
+	if strings.HasPrefix(lprefix, "*.") {
+		// A port is not part of the subdomain match, so it is kept, like the
+		// port after a prefix without one.
+		host, _, _ := strings.Cut(extractHost(lref), ":")
+		if !strings.HasSuffix(host, lprefix[1:]) {
+			return ref, false
+		}
+		lprefix = host
+	}
+	if strings.HasPrefix(lref, lprefix) {
 		return location + lref[len(lprefix):], true
 	}
 	return ref, false

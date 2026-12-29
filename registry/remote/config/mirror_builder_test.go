@@ -65,6 +65,19 @@ func TestClientBuilder_MirrorReplacesPrefix(t *testing.T) {
 				}
 			},
 		},
+		{
+			name:     "wildcard prefix with namespaced mirror",
+			ref:      "foo.example.com/team/app:latest",
+			wantPath: "/v2/cache/team/app/manifests/latest",
+			reg: func(primaryHost, mirrorHost string) config.Registry {
+				return config.Registry{
+					Prefix:   "*.example.com",
+					Location: primaryHost,
+					Insecure: true,
+					Mirrors:  []config.Mirror{{Location: mirrorHost + "/cache", Insecure: true}},
+				}
+			},
+		},
 	}
 
 	for _, tt := range tests {

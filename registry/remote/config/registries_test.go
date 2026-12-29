@@ -558,6 +558,8 @@ func TestRegistriesConfig_RewriteReference(t *testing.T) {
 			{Prefix: "docker.io/library", Location: "library-mirror.example.com"},
 			{Prefix: "quay.io", Location: ""}, // No location, should not rewrite
 			{Prefix: "*.internal.example.com", Location: "internal-mirror.example.com"},
+			{Prefix: "*.nolocation.example.com"},
+			{Prefix: "*.proxied.example.com", Location: "mirror.example.com/proxy"},
 			{Prefix: "example.com/team/app", Location: "mirror.example.com/team/app"},
 		},
 	}
@@ -583,9 +585,34 @@ func TestRegistriesConfig_RewriteReference(t *testing.T) {
 			want: "quay.io/coreos/etcd:v3.4.0",
 		},
 		{
-			name: "wildcard prefix - no rewrite",
+			name: "wildcard prefix",
 			ref:  "sub.internal.example.com/image:tag",
-			want: "sub.internal.example.com/image:tag",
+			want: "internal-mirror.example.com/image:tag",
+		},
+		{
+			name: "wildcard prefix - nested subdomain",
+			ref:  "a.b.internal.example.com/org/image:tag",
+			want: "internal-mirror.example.com/org/image:tag",
+		},
+		{
+			name: "wildcard prefix - port is kept",
+			ref:  "sub.internal.example.com:5000/image:tag",
+			want: "internal-mirror.example.com:5000/image:tag",
+		},
+		{
+			name: "wildcard prefix - mixed-case host and scheme",
+			ref:  "oci://Sub.Internal.Example.com/image:Tag",
+			want: "internal-mirror.example.com/image:Tag",
+		},
+		{
+			name: "wildcard prefix - namespaced location and digest",
+			ref:  "sub.proxied.example.com/org/image@sha256:abc123",
+			want: "mirror.example.com/proxy/org/image@sha256:abc123",
+		},
+		{
+			name: "wildcard prefix - no location - no rewrite",
+			ref:  "sub.nolocation.example.com/image:tag",
+			want: "sub.nolocation.example.com/image:tag",
 		},
 		{
 			name: "unknown registry - no rewrite",
