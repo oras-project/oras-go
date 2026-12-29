@@ -1048,6 +1048,30 @@ func TestConfig_DeleteAuthConfig_caseVariants(t *testing.T) {
 	}
 }
 
+func TestConfig_DeleteAuthConfig_saveError(t *testing.T) {
+	const addr = "registry.example.com"
+	authCfg := AuthConfig{Auth: "dXNlcjpwYXNz"}
+	cfg := NewConfig()
+	if err := cfg.SetAuthConfig(addr, authCfg); err != nil {
+		t.Fatalf("SetAuthConfig() error = %v", err)
+	}
+	// the config file cannot be saved, since its directory is a file
+	notDir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notDir, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.SetPath(filepath.Join(notDir, "config.json"))
+
+	for i := range 2 {
+		if err := cfg.DeleteAuthConfig(addr); err == nil {
+			t.Errorf("DeleteAuthConfig() call %d error = nil, want an error", i+1)
+		}
+		if got, err := cfg.GetAuthConfig(addr); err != nil || got != authCfg {
+			t.Errorf("GetAuthConfig() after call %d = %v, %v, want %v", i+1, got, err, authCfg)
+		}
+	}
+}
+
 func TestConfig_DeleteAuthConfig_lastConfig(t *testing.T) {
 	tempDir := t.TempDir()
 	configPath := filepath.Join(tempDir, "config.json")
@@ -1649,6 +1673,59 @@ func TestConfig_GetAuthConfigHierarchical(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := cfg.GetAuthConfigHierarchical(tt.serverAddress)
+			if err != nil {
+				t.Fatalf("GetAuthConfigHierarchical() error = %v", err)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("GetAuthConfigHierarchical() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestConfig_GetAuthConfigHierarchical_dockerHub(t *testing.T) {
+	address := AuthConfig{Auth: "YWRkcmVzczpwYXNz"}
+	alias := AuthConfig{Auth: "YWxpYXM6cGFzcw=="}
+	tests := []struct {
+		name  string
+		auths map[string]AuthConfig
+		want  AuthConfig
+	}{
+		{
+			name:  "docker.io",
+			auths: map[string]AuthConfig{"docker.io": alias},
+			want:  alias,
+		},
+		{
+			name:  "server address wins over docker.io",
+			auths: map[string]AuthConfig{"https://index.docker.io/v1/": address, "docker.io": alias},
+			want:  address,
+		},
+		{
+			name:  "empty server address wins over docker.io",
+			auths: map[string]AuthConfig{"https://index.docker.io/v1/": {}, "docker.io": alias},
+			want:  AuthConfig{},
+		},
+		{
+			name:  "parent of the server address wins over docker.io",
+			auths: map[string]AuthConfig{"https://index.docker.io": address, "docker.io": alias},
+			want:  address,
+		},
+		{
+			name:  "docker.io namespace does not match",
+			auths: map[string]AuthConfig{"docker.io/library": alias},
+			want:  AuthConfig{},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := NewConfig()
+			for addr, authCfg := range tt.auths {
+				if err := cfg.SetAuthConfig(addr, authCfg); err != nil {
+					t.Fatalf("SetAuthConfig() error = %v", err)
+				}
+			}
+			got, err := cfg.GetAuthConfigHierarchical("https://index.docker.io/v1/")
 			if err != nil {
 				t.Fatalf("GetAuthConfigHierarchical() error = %v", err)
 			}

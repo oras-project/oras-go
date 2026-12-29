@@ -20,12 +20,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"testing"
 
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/configfile"
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/configtest"
 )
 
@@ -726,6 +728,130 @@ func Test_DynamicStore_Delete_nativeStore(t *testing.T) {
 			}
 			if !reflect.DeepEqual(gotCfg, tt.wantCfg) {
 				t.Errorf("Decoded config = %v, want %v", gotCfg, tt.wantCfg)
+			}
+		})
+	}
+}
+
+func Test_DynamicStore_Delete_dockerHub(t *testing.T) {
+	const (
+		serverAddr = "https://index.docker.io/v1/"
+		otherAddr  = "docker.io/library"
+		auth       = "dXNlcjpwYXNz"
+	)
+	tests := []struct {
+		name         string
+		hierarchical bool
+		credsStore   string
+		wantAuths    map[string]configtest.AuthConfig
+	}{
+		{
+			name:         "hierarchical removes docker.io",
+			hierarchical: true,
+			wantAuths:    map[string]configtest.AuthConfig{otherAddr: {Auth: auth}},
+		},
+		{
+			name:         "hierarchical with credsStore removes docker.io",
+			hierarchical: true,
+			credsStore:   "teststore",
+			wantAuths:    map[string]configtest.AuthConfig{otherAddr: {Auth: auth}},
+		},
+		{
+			name:      "not hierarchical keeps docker.io",
+			wantAuths: map[string]configtest.AuthConfig{"docker.io": {Auth: auth}, otherAddr: {Auth: auth}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.credsStore != "" {
+				if runtime.GOOS == "windows" {
+					t.Skip("the fake credential helper is a shell script")
+				}
+				binDir := t.TempDir()
+				helperPath := filepath.Join(binDir, "docker-credential-"+tt.credsStore)
+				if err := os.WriteFile(helperPath, []byte("#!/bin/sh\ncat >/dev/null\n"), 0700); err != nil {
+					t.Fatalf("failed to write credential helper: %v", err)
+				}
+				t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			}
+
+			configPath := filepath.Join(t.TempDir(), "auth.json")
+			jsonStr, err := json.Marshal(configtest.Config{
+				AuthConfigs: map[string]configtest.AuthConfig{
+					serverAddr:  {Auth: auth},
+					"docker.io": {Auth: auth},
+					otherAddr:   {Auth: auth},
+				},
+				CredentialsStore: tt.credsStore,
+			})
+			if err != nil {
+				t.Fatalf("failed to marshal config: %v", err)
+			}
+			if err := os.WriteFile(configPath, jsonStr, 0666); err != nil {
+				t.Fatalf("failed to write config file: %v", err)
+			}
+			ds, err := NewStore(configPath, StoreOptions{Hierarchical: tt.hierarchical})
+			if err != nil {
+				t.Fatal("NewStore() error =", err)
+			}
+
+			if err := ds.Delete(context.Background(), serverAddr); err != nil {
+				t.Fatal("DynamicStore.Delete() error =", err)
+			}
+
+			gotBytes, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatalf("failed to read config file: %v", err)
+			}
+			var gotCfg configtest.Config
+			if err := json.Unmarshal(gotBytes, &gotCfg); err != nil {
+				t.Fatalf("failed to decode config file: %v", err)
+			}
+			if !reflect.DeepEqual(gotCfg.AuthConfigs, tt.wantAuths) {
+				t.Errorf("auths = %v, want %v", gotCfg.AuthConfigs, tt.wantAuths)
+			}
+		})
+	}
+}
+
+// failingDeleteConfig is a ConfigFile that allows only a number of deletions.
+type failingDeleteConfig struct {
+	ConfigFile
+	allowed int
+	err     error
+}
+
+func (c *failingDeleteConfig) DeleteAuthConfig(serverAddress string) error {
+	if c.allowed == 0 {
+		return c.err
+	}
+	c.allowed--
+	return c.ConfigFile.DeleteAuthConfig(serverAddress)
+}
+
+func Test_FileStore_Delete_dockerHub_error(t *testing.T) {
+	const serverAddr = "https://index.docker.io/v1/"
+	ctx := context.Background()
+	want := Credential{Username: "oras", Password: "pass"}
+	for allowed := range 2 {
+		t.Run(fmt.Sprintf("after %d deletions", allowed), func(t *testing.T) {
+			cfg := configfile.NewConfig()
+			fs := newFileStore(cfg)
+			fs.Hierarchical = true
+			if err := fs.Put(ctx, "docker.io", Credential{Username: "podman", Password: "pass"}); err != nil {
+				t.Fatal("FileStore.Put() error =", err)
+			}
+			if err := fs.Put(ctx, serverAddr, want); err != nil {
+				t.Fatal("FileStore.Put() error =", err)
+			}
+
+			wantErr := errors.New("save failed")
+			fs.config = &failingDeleteConfig{ConfigFile: cfg, allowed: allowed, err: wantErr}
+			if err := fs.Delete(ctx, serverAddr); !errors.Is(err, wantErr) {
+				t.Errorf("FileStore.Delete() error = %v, want %v", err, wantErr)
+			}
+			if got, err := fs.Get(ctx, serverAddr); err != nil || got != want {
+				t.Errorf("FileStore.Get() = %v, %v, want %v", got, err, want)
 			}
 		})
 	}

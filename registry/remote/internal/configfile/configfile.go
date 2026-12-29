@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -38,6 +39,14 @@ const (
 	configFieldCredentialsStore = "credsStore"
 	// configFieldCredentialHelpers is the "credHelpers" field in the config file.
 	configFieldCredentialHelpers = "credHelpers"
+)
+
+const (
+	// DockerHubServerAddress is the auths key that Docker uses for Docker Hub.
+	DockerHubServerAddress = "https://index.docker.io/v1/"
+	// DockerHubRegistry is the auths key that containers-auth.json uses for
+	// Docker Hub.
+	DockerHubRegistry = "docker.io"
 )
 
 // ErrInvalidConfigFormat is returned when the config format is invalid.
@@ -237,6 +246,9 @@ func (cfg *Config) GetAuthConfig(serverAddress string) (AuthConfig, error) {
 //
 // A lookup for "registry.example.com/namespace/repo" would match the first,
 // while "registry.example.com/namespace/other" would match the second.
+//
+// A lookup for [DockerHubServerAddress] with no match falls back to
+// [DockerHubRegistry].
 func (cfg *Config) GetAuthConfigHierarchical(serverAddress string) (AuthConfig, error) {
 	cfg.rwLock.RLock()
 	defer cfg.rwLock.RUnlock()
@@ -273,6 +285,13 @@ func (cfg *Config) GetAuthConfigHierarchical(serverAddress string) (AuthConfig, 
 		if len(addr) > len(bestMatch) || (len(addr) == len(bestMatch) && addr < bestMatch) {
 			bestMatch = addr
 			bestAuthBytes = auth
+		}
+	}
+
+	if bestMatch == "" && serverAddress == DockerHubServerAddress {
+		if keys := matchingAuthKeys(cfg.authsCache, DockerHubRegistry); len(keys) > 0 {
+			bestMatch = keys[0]
+			bestAuthBytes = cfg.authsCache[bestMatch]
 		}
 	}
 
@@ -357,6 +376,8 @@ func (cfg *Config) RemoveAuthConfig(serverAddress string) {
 }
 
 // DeleteAuthConfig deletes the corresponding credential for serverAddress and saves to file.
+// If saving fails, the credential is kept in memory as well, so that a retry
+// does not report success while the credential is still in the file.
 func (cfg *Config) DeleteAuthConfig(serverAddress string) error {
 	cfg.rwLock.Lock()
 	defer cfg.rwLock.Unlock()
@@ -366,12 +387,16 @@ func (cfg *Config) DeleteAuthConfig(serverAddress string) error {
 		return nil
 	}
 
+	oldAuths := maps.Clone(cfg.authsCache)
 	for _, key := range matchedKeys {
 		delete(cfg.authsCache, key)
 	}
 
 	if cfg.path != "" {
-		return cfg.saveFile()
+		if err := cfg.saveFile(); err != nil {
+			cfg.authsCache = oldAuths
+			return err
+		}
 	}
 	return nil
 }
