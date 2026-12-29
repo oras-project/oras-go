@@ -26,6 +26,7 @@ import (
 	"github.com/oras-project/oras-go/v3/registry/remote"
 	"github.com/oras-project/oras-go/v3/registry/remote/credentials"
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/configpaths"
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/dockerhub"
 	"github.com/oras-project/oras-go/v3/registry/remote/policy"
 	"github.com/oras-project/oras-go/v3/registry/remote/properties"
 )
@@ -426,7 +427,7 @@ func namespacedResource(serverAddress string) (properties.Resource, bool) {
 		return properties.Resource{}, false
 	}
 	lowerHost := strings.ToLower(host)
-	if (lowerHost == "index.docker.io" && path == "v1") || remote.ServerAddressFromRegistry(lowerHost) != lowerHost {
+	if dockerhub.IsServerAddress("https://"+lowerHost+"/"+path+"/") || dockerhub.ServerAddressFromRegistry(lowerHost) != lowerHost {
 		return properties.Resource{}, false
 	}
 	if err := (properties.Reference{Repository: path}).ValidateRepository(); err != nil {
