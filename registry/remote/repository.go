@@ -546,8 +546,9 @@ func (r *Repository) Push(ctx context.Context, expected ocispec.Descriptor, cont
 // is not configured) is pushed in chunks. Unlike Push, it cannot fall back to a
 // monolithic upload, so the push fails if the registry does not support chunked
 // uploads, or advertises an OCI-Chunk-Min-Length above both 32 MiB and the
-// effective MaxChunkSize. In the latter case, set MaxChunkSize to at least the
-// advertised minimum. Up to about twice the chunk size is held in memory.
+// effective MaxChunkSize. In the latter case, the error wraps a
+// [ChunkMinLengthError]; set MaxChunkSize to at least the advertised minimum. Up
+// to about twice the chunk size is held in memory.
 func (r *Repository) UnsafePush(ctx context.Context, expected ocispec.Descriptor, content io.Reader) (ocispec.Descriptor, error) {
 	if isManifest(r.manifestMediaTypes(), expected) {
 		return r.manifests().UnsafePush(ctx, expected, content)
