@@ -3692,6 +3692,7 @@ func Test_BlobStore_Fetch_Seek(t *testing.T) {
 			if end > int(blobDesc.Size) {
 				end = int(blobDesc.Size)
 			}
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end-1, blobDesc.Size))
 			w.WriteHeader(http.StatusPartialContent)
 			if _, err := w.Write(blob[start:end]); err != nil {
 				t.Errorf("failed to write %q: %v", r.URL, err)
@@ -4532,6 +4533,7 @@ func Test_BlobStore_FetchReference_Seek(t *testing.T) {
 				return
 			}
 
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, blobDesc.Size-1, blobDesc.Size))
 			w.WriteHeader(http.StatusPartialContent)
 			if _, err := w.Write(blob[start:]); err != nil {
 				t.Errorf("failed to write %q: %v", r.URL, err)

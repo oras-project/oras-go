@@ -95,6 +95,7 @@ func Test_readSeekCloser_Seek(t *testing.T) {
 		if end > len(content) {
 			end = len(content)
 		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end-1, len(content)))
 		w.WriteHeader(http.StatusPartialContent)
 		if _, err := w.Write(content[start:end]); err != nil {
 			t.Errorf("failed to write %q: %v", r.URL, err)
@@ -251,6 +252,7 @@ func Test_readSeekCloser_Seek_RequestCount(t *testing.T) {
 			return
 		}
 		end = min(end+1, len(content))
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end-1, len(content)))
 		w.WriteHeader(http.StatusPartialContent)
 		if _, err := w.Write(content[start:end]); err != nil {
 			t.Errorf("failed to write %q: %v", r.URL, err)
@@ -381,7 +383,8 @@ func Test_readSeekCloser_Read_ContentRange(t *testing.T) {
 	}{
 		{name: "matching range", contentRange: "bytes 4-9/10", body: content[4:], want: content[4:]},
 		{name: "unknown complete length", contentRange: "bytes 4-9/*", body: content[4:], want: content[4:]},
-		{name: "no Content-Range", body: content[4:], want: content[4:]},
+		{name: "no Content-Range", body: content[4:], wantErr: true},
+		{name: "no Content-Range and another body", body: []byte("WRONG!!"), wantErr: true},
 		{name: "range at another offset", contentRange: "bytes 0-5/10", body: content[:6], wantErr: true},
 		{name: "complete length differs", contentRange: "bytes 4-9/11", body: content[4:], wantErr: true},
 		{name: "range shorter than requested", contentRange: "bytes 4-6/10", body: content[4:7], wantErr: true},
@@ -454,7 +457,7 @@ func Test_checkContentRange(t *testing.T) {
 		{name: "matching range", contentRange: "bytes 4-9/10", offset: 4},
 		{name: "matching range from the start", contentRange: "bytes 0-9/10", offset: 0},
 		{name: "unknown complete length", contentRange: "bytes 4-9/*", offset: 4},
-		{name: "no Content-Range", offset: 4},
+		{name: "no Content-Range", offset: 4, wantErr: true},
 		{name: "missing unit", contentRange: "4-9/10", offset: 4, wantErr: true},
 		{name: "other unit", contentRange: "items 4-9/10", offset: 4, wantErr: true},
 		{name: "missing complete length", contentRange: "bytes 4-9", offset: 4, wantErr: true},
@@ -492,7 +495,8 @@ func Test_readSeekCloser_Read_ShortBody(t *testing.T) {
 			w.Write(content)
 			return
 		}
-		// A 206 without Content-Range whose body stops early.
+		// A 206 whose body stops before the end of its Content-Range.
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 4-%d/%d", len(content)-1, len(content)))
 		w.WriteHeader(http.StatusPartialContent)
 		w.Write(content[4:7])
 	}))
