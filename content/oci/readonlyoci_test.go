@@ -862,3 +862,81 @@ func Test_deleteAnnotationRefName(t *testing.T) {
 		})
 	}
 }
+
+// index.json may list only a top-level index. A digest reference to a manifest
+// nested in it must resolve to a manifest, or Copy takes it for a blob and
+// leaves its content behind.
+func TestResolve_NestedManifestDigest(t *testing.T) {
+	ctx := context.Background()
+	l := newRefNameLayout(t)
+	index := func(manifests ...ocispec.Descriptor) ocispec.Descriptor {
+		data, err := json.Marshal(ocispec.Index{
+			Versioned: specs.Versioned{SchemaVersion: 2},
+			MediaType: ocispec.MediaTypeImageIndex,
+			Manifests: manifests,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l.blob(ocispec.MediaTypeImageIndex, data)
+	}
+	manifest := l.manifest("nested layer")
+	layer := content.NewDescriptorFromBytes(ocispec.MediaTypeImageLayer, []byte("nested layer"))
+	nested := index(manifest)
+	l.writeIndex(withRefName(index(nested), "v1"))
+
+	for name, s := range openRefNameStores(t, l) {
+		t.Run(name, func(t *testing.T) {
+			for _, want := range []ocispec.Descriptor{manifest, nested} {
+				got, err := s.Resolve(ctx, want.Digest.String())
+				if err != nil {
+					t.Fatalf("Resolve(%s) error = %v", want.Digest, err)
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("Resolve(%s) = %+v, want %+v", want.Digest, got, want)
+				}
+			}
+
+			// a blob that is not a manifest still gets the default media type
+			got, err := s.Resolve(ctx, layer.Digest.String())
+			if err != nil {
+				t.Fatalf("Resolve(%s) error = %v", layer.Digest, err)
+			}
+			if want := "application/octet-stream"; got.MediaType != want {
+				t.Errorf("Resolve(%s) media type = %q, want %q", layer.Digest, got.MediaType, want)
+			}
+
+			dst := memory.New()
+			if _, err := oras.Copy(ctx, s.(oras.ReadOnlyTarget), manifest.Digest.String(), dst, "copy", oras.DefaultCopyOptions); err != nil {
+				t.Fatal("Copy() error =", err)
+			}
+			if exists, err := dst.Exists(ctx, layer); err != nil || !exists {
+				t.Errorf("layer exists after Copy() = %v, %v; want true", exists, err)
+			}
+		})
+	}
+
+	t.Run("tag is saved with the media type", func(t *testing.T) {
+		s, err := New(l.root)
+		if err != nil {
+			t.Fatal("New() error =", err)
+		}
+		desc, err := s.Resolve(ctx, manifest.Digest.String())
+		if err != nil {
+			t.Fatal("Resolve() error =", err)
+		}
+		if err := s.Tag(ctx, desc, "nested"); err != nil {
+			t.Fatal("Tag() error =", err)
+		}
+		if s, err = New(l.root); err != nil {
+			t.Fatal("New() error =", err)
+		}
+		got, err := s.Resolve(ctx, "nested")
+		if err != nil {
+			t.Fatal("Resolve() error =", err)
+		}
+		if !content.Equal(got, manifest) {
+			t.Errorf("Resolve() = %+v, want %+v", got, manifest)
+		}
+	})
+}
