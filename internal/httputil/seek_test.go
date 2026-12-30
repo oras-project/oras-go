@@ -17,12 +17,15 @@ package httputil
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"oras.land/oras-go/v2/content"
 )
 
 func Test_readSeekCloser_Read(t *testing.T) {
@@ -206,5 +209,54 @@ func Test_readSeekCloser_Seek(t *testing.T) {
 	_, err = rsc.Seek(0, io.SeekStart)
 	if err == nil {
 		t.Errorf("readSeekCloser.Seek() error = %v, wantErr %v", err, true)
+	}
+}
+
+func Test_readSeekCloser_Read_LimitedToSize(t *testing.T) {
+	declared := []byte("hello world")
+	rsc := NewReadSeekCloser(nil, nil, io.NopCloser(bytes.NewReader(append(declared, []byte("EXTRA")...))), int64(len(declared)))
+	got, err := io.ReadAll(rsc)
+	if !errors.Is(err, content.ErrTrailingData) {
+		t.Fatalf("ReadAll() error = %v, want %v", err, content.ErrTrailingData)
+	}
+	if !bytes.Equal(got, declared) {
+		t.Errorf("ReadAll() = %q, want %q", got, declared)
+	}
+	rsc.Close()
+
+	path := "/testpath"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != path {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Header.Get("Range") == "" {
+			w.WriteHeader(http.StatusOK)
+			w.Write(declared)
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", 6, len(declared)-1, len(declared)))
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(append(declared[6:], []byte("EXTRA")...))
+	}))
+	defer ts.Close()
+
+	client := ts.Client()
+	resp, err := client.Get(ts.URL + path)
+	if err != nil {
+		t.Fatalf("failed to do request: %v", err)
+	}
+	rsc = NewReadSeekCloser(client, resp.Request, resp.Body, int64(len(declared)))
+	defer rsc.Close()
+
+	if _, err := rsc.Seek(6, io.SeekStart); err != nil {
+		t.Fatalf("readSeekCloser.Seek() error = %v", err)
+	}
+	got, err = io.ReadAll(rsc)
+	if !errors.Is(err, content.ErrTrailingData) {
+		t.Fatalf("ReadAll() after Seek error = %v, want %v", err, content.ErrTrailingData)
+	}
+	if want := declared[6:]; !bytes.Equal(got, want) {
+		t.Errorf("ReadAll() after Seek = %q, want %q", got, want)
 	}
 }
