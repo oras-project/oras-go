@@ -843,7 +843,7 @@ func TestStore_File_ParentRetargetedAfterResolve(t *testing.T) {
 		Digest:    digest.FromBytes(content),
 		Size:      int64(len(content)),
 	}
-	if err := s.pushFile(target, desc, bytes.NewReader(content)); err == nil {
+	if err := s.pushFile(t.Context(), target, desc, bytes.NewReader(content)); err == nil {
 		t.Error("pushFile() error = nil, want an error")
 	}
 	assertOutsideUntouched(t, outside)
@@ -872,7 +872,7 @@ func TestStore_File_ParentRetargetedBeforeFailedWriteRemoval(t *testing.T) {
 		r:    bytes.NewReader(content),
 		hook: func() { retargetParent(t, workingDir, "d", outside) },
 	}
-	if err := s.pushFile(target, desc, r); err == nil {
+	if err := s.pushFile(t.Context(), target, desc, r); err == nil {
 		t.Error("pushFile() error = nil, want an error")
 	}
 	assertOutsideUntouched(t, outside)
@@ -909,7 +909,7 @@ func TestStore_File_ParentRetargetedInsideBeforeFailedWriteRemoval(t *testing.T)
 		r:    bytes.NewReader(content),
 		hook: func() { retargetParent(t, workingDir, "d", "keep") },
 	}
-	if err := s.pushFile(target, desc, r); err == nil {
+	if err := s.pushFile(t.Context(), target, desc, r); err == nil {
 		t.Error("pushFile() error = nil, want an error")
 	}
 	got, err := os.ReadFile(victim)
@@ -918,6 +918,123 @@ func TestStore_File_ParentRetargetedInsideBeforeFailedWriteRemoval(t *testing.T)
 	}
 	if string(got) != "original" {
 		t.Errorf("file outside the pull = %q, want %q", got, "original")
+	}
+}
+
+// Replacing an existing file must not write, remove or leave anything outside
+// the working directory when a parent directory, or the file itself, is replaced
+// with a symlink while the content is read.
+func TestStore_File_RetargetedWhileReplaced(t *testing.T) {
+	blob := []byte("attacker")
+	for _, tt := range []struct {
+		name   string
+		digest digest.Digest
+		file   bool
+	}{
+		{name: "parent, verified content", digest: digest.FromBytes(blob)},
+		{name: "parent, mismatched digest", digest: digest.FromString("something else")},
+		{name: "file, verified content", digest: digest.FromBytes(blob), file: true},
+		{name: "file, mismatched digest", digest: digest.FromString("something else"), file: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			workingDir, outside := sandbox(t, "victim")
+			s := newTestStore(t, workingDir)
+			dir := filepath.Join(workingDir, "d")
+			if err := os.Mkdir(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(dir, "existing.txt")
+			if err := os.WriteFile(target, []byte("old"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			desc := ocispec.Descriptor{MediaType: "test", Digest: tt.digest, Size: int64(len(blob))}
+			r := &hookedReader{
+				r: bytes.NewReader(blob),
+				hook: func() {
+					if !tt.file {
+						retargetParent(t, workingDir, "d", outside)
+						dir += ".old"
+						return
+					}
+					if err := os.Remove(target); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(filepath.Join(outside, "existing.txt"), target); err != nil {
+						t.Fatal(err)
+					}
+				},
+			}
+			err := s.pushFile(t.Context(), target, desc, r)
+			if verified := tt.digest == digest.FromBytes(blob); (err == nil) != verified {
+				t.Errorf("pushFile() error = %v, want an error: %v", err, !verified)
+			}
+			assertOutsideUntouched(t, outside)
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 1 {
+				t.Errorf("directory of the file = %v, want only existing.txt", entries)
+			}
+		})
+	}
+}
+
+// The temporary file must be closed, as some file systems only report a failed
+// write then, and opened again before the existing file is given up.
+func TestStore_File_Push_TemporaryFileLost_KeepsExistingFile(t *testing.T) {
+	const name, old = "test.txt", "my own copy"
+	blob := []byte("hello world")
+	dir := t.TempDir()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(old), 0644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(dir)
+	if err != nil {
+		t.Fatal("Store.New() error =", err)
+	}
+	defer s.Close()
+
+	desc := ocispec.Descriptor{
+		MediaType:   "test",
+		Digest:      digest.FromBytes(blob),
+		Size:        int64(len(blob)),
+		Annotations: map[string]string{ocispec.AnnotationTitle: name},
+	}
+	r := &hookedReader{
+		r: bytes.NewReader(blob),
+		hook: func() {
+			tmps, err := filepath.Glob(filepath.Join(dir, ".oras_file_*"))
+			if err != nil || len(tmps) != 1 {
+				t.Fatalf("temporary files = %v, %v, want one", tmps, err)
+			}
+			if err := os.Remove(tmps[0]); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	if err := s.Push(t.Context(), desc, r); err == nil {
+		t.Error("Store.Push() error = nil, want an error")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != old {
+		t.Errorf("content = %q, want %q", got, old)
+	}
+
+	// the name can be pushed again
+	if exists, err := s.Exists(t.Context(), desc); err != nil || exists {
+		t.Errorf("Store.Exists() = %v, %v, want false", exists, err)
+	}
+	if err := s.Push(t.Context(), desc, bytes.NewReader(blob)); err != nil {
+		t.Fatal("Store.Push() error =", err)
+	}
+	if got, err = os.ReadFile(path); err != nil || !bytes.Equal(got, blob) {
+		t.Errorf("content = %q, %v, want %q", got, err, blob)
 	}
 }
 
