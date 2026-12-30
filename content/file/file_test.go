@@ -2807,6 +2807,135 @@ func TestStore_File_Push_Overwrite(t *testing.T) {
 
 }
 
+func TestStore_File_Push_ReplacesExistingFile(t *testing.T) {
+	const name, old = "test.txt", "my own copy"
+	blob := []byte("hello world")
+	desc := ocispec.Descriptor{
+		MediaType:   "test",
+		Digest:      digest.FromBytes(blob),
+		Size:        int64(len(blob)),
+		Annotations: map[string]string{ocispec.AnnotationTitle: name},
+	}
+
+	tests := []struct {
+		name    string
+		content string
+		cancel  bool
+		wantErr error
+		want    string
+	}{
+		{name: "verified content", content: "hello world", want: "hello world"},
+		{name: "mismatched digest", content: "hello wOrld", wantErr: content.ErrMismatchedDigest, want: old},
+		{name: "truncated content", content: "hello", wantErr: io.ErrUnexpectedEOF, want: old},
+		{name: "trailing data", content: "hello world!", wantErr: content.ErrTrailingData, want: old},
+		{name: "canceled", content: "hello world", cancel: true, wantErr: context.Canceled, want: old},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path, link := filepath.Join(dir, name), filepath.Join(t.TempDir(), "link")
+			if err := os.WriteFile(path, []byte(old), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Link(path, link); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := New(dir)
+			if err != nil {
+				t.Fatal("Store.New() error =", err)
+			}
+			defer s.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tt.cancel {
+				cancel()
+			}
+
+			if err := s.Push(ctx, desc, strings.NewReader(tt.content)); !errors.Is(err, tt.wantErr) {
+				t.Fatalf("Store.Push() error = %v, want %v", err, tt.wantErr)
+			}
+
+			// the hard link shows that the same file was written
+			for _, p := range []string{path, link} {
+				got, err := os.ReadFile(p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(got) != tt.want {
+					t.Errorf("%s = %q, want %q", p, got, tt.want)
+				}
+			}
+			after, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.Mode() != before.Mode() {
+				t.Errorf("mode = %v, want %v", after.Mode(), before.Mode())
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 1 {
+				t.Errorf("working directory = %v, want only %s", entries, name)
+			}
+			if tt.wantErr == nil {
+				rc, err := s.Fetch(ctx, desc)
+				if err != nil {
+					t.Fatal("Store.Fetch() error =", err)
+				}
+				rc.Close()
+				return
+			}
+
+			// the name is still free, so the right content can be pushed
+			if err := s.Push(t.Context(), desc, bytes.NewReader(blob)); err != nil {
+				t.Fatal("Store.Push() of the right content error =", err)
+			}
+		})
+	}
+}
+
+func TestStore_File_Push_ReplacesFileInReadOnlyDir(t *testing.T) {
+	const name = "test.txt"
+	blob := []byte("hello world")
+	dir := t.TempDir()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte("my own copy"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0555); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0755)
+	s, err := New(dir)
+	if err != nil {
+		t.Fatal("Store.New() error =", err)
+	}
+	defer s.Close()
+
+	desc := ocispec.Descriptor{
+		MediaType:   "test",
+		Digest:      digest.FromBytes(blob),
+		Size:        int64(len(blob)),
+		Annotations: map[string]string{ocispec.AnnotationTitle: name},
+	}
+	if err := s.Push(t.Context(), desc, bytes.NewReader(blob)); err != nil {
+		t.Fatal("Store.Push() error =", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, blob) {
+		t.Errorf("content = %q, want %q", got, blob)
+	}
+}
+
 func TestStore_File_Push_VerificationFailure_RemovesFile(t *testing.T) {
 	name := "test.txt"
 	blob := []byte("hello world")
