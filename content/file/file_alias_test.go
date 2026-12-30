@@ -106,6 +106,11 @@ func TestStore_Push_SymlinkAliasDanglingBeforeTarget(t *testing.T) {
 	if err := s.Push(t.Context(), firstDesc, bytes.NewReader(first)); err != nil {
 		t.Fatalf("Push(alias/file.txt) error = %v", err)
 	}
+	// Add compares names as written; pushing through the alias does not mark
+	// the canonical name as taken.
+	if _, err := s.Add(t.Context(), "real/file.txt", "", filepath.Join(workingDir, "real", "file.txt")); err != nil {
+		t.Errorf("Add(real/file.txt) after Push(alias/file.txt) error = %v", err)
+	}
 
 	second := []byte("second")
 	secondDesc := ocispec.Descriptor{
@@ -499,10 +504,45 @@ func TestStore_Push_UnpackedDirsThroughSymlink(t *testing.T) {
 				_, s := newStore(t)
 				l := layer(title, title+"/a.txt")
 				push(t, s, l)
-				if err := s.Push(t.Context(), l.desc, bytes.NewReader(l.blob)); !errors.Is(err, ErrDuplicateName) {
-					t.Errorf("Push(%s) again error = %v, want %v", title, err, ErrDuplicateName)
+				if err := s.Push(t.Context(), l.desc, bytes.NewReader(l.blob)); !errors.Is(err, ErrDuplicateName) || !errors.Is(err, errdef.ErrAlreadyExists) {
+					t.Errorf("Push(%s) again error = %v, want %v and %v", title, err, ErrDuplicateName, errdef.ErrAlreadyExists)
 				}
 			})
+		}
+	})
+
+	t.Run("same name twice takes precedence over DisableOverwrite", func(t *testing.T) {
+		_, s := newStore(t)
+		s.DisableOverwrite = true
+		l := layer("lib/foo", "lib/foo/a.txt")
+		push(t, s, l)
+		err := s.Push(t.Context(), l.desc, bytes.NewReader(l.blob))
+		if !errors.Is(err, ErrDuplicateName) || !errors.Is(err, errdef.ErrAlreadyExists) {
+			t.Errorf("Push(lib/foo) again error = %v, want %v and %v", err, ErrDuplicateName, errdef.ErrAlreadyExists)
+		}
+		if errors.Is(err, ErrOverwriteDisallowed) {
+			t.Errorf("Push(lib/foo) again error = %v, must not be %v", err, ErrOverwriteDisallowed)
+		}
+	})
+
+	t.Run("overlay does not change the digest reserved for a name", func(t *testing.T) {
+		_, s := newStore(t)
+		first := layer("lib/foo", "lib/foo/a.txt")
+		push(t, s, first)
+		second := layer("lib64/foo", "lib64/foo/b.txt")
+		push(t, s, second)
+
+		// The overlay has a different digest from the one lib/foo was first
+		// pushed with. Pushing lib/foo again with the overlay's digest is still
+		// a duplicate without ErrAlreadyExists.
+		replay := second.desc
+		replay.Annotations = map[string]string{ocispec.AnnotationTitle: "lib/foo"}
+		err := s.Push(t.Context(), replay, bytes.NewReader(second.blob))
+		if !errors.Is(err, ErrDuplicateName) {
+			t.Errorf("Push(lib/foo again) error = %v, want %v", err, ErrDuplicateName)
+		}
+		if errors.Is(err, errdef.ErrAlreadyExists) {
+			t.Errorf("Push(lib/foo again) error = %v, must not be %v", err, errdef.ErrAlreadyExists)
 		}
 	})
 

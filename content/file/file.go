@@ -158,16 +158,16 @@ type Store struct {
 	// can leave a partially extracted directory, as other extraction errors do.
 	MaxUnpackSize int64
 
-	workingDir      string              // the working directory of the file store
-	digestAlgorithm digest.Algorithm    // the algorithm for digests computed by Add
-	closed          int32               // if the store is closed - 0: false, 1: true.
-	digestToPath    sync.Map            // map[digest.Digest]string
-	nameToStatus    sync.Map            // map[string]*nameStatus
-	tmpFiles        sync.Map            // map[string]bool
-	pushedMu        sync.Mutex          // protects pushedPaths, pushedParents and pushedNames
-	pushedPaths     map[string]bool     // write path of pushed names -> unpacked as a directory
-	pushedParents   map[string]bool     // parents of every checked path; never removed, as an extra one only costs a full comparison
-	pushedNames     map[string]struct{} // requested path of each push that reserved it
+	workingDir      string                   // the working directory of the file store
+	digestAlgorithm digest.Algorithm         // the algorithm for digests computed by Add
+	closed          int32                    // if the store is closed - 0: false, 1: true.
+	digestToPath    sync.Map                 // map[digest.Digest]string
+	nameToStatus    sync.Map                 // map[string]*nameStatus
+	tmpFiles        sync.Map                 // map[string]bool
+	pushedMu        sync.Mutex               // protects pushedPaths, pushedParents and pushedNames
+	pushedPaths     map[string]pushedPath    // write path of pushed names -> unpacked state and digest
+	pushedParents   map[string]bool          // parents of every checked path; never removed, as an extra one only costs a full comparison
+	pushedNames     map[string]digest.Digest // requested path of each push -> its digest
 
 	symlinksLock sync.Mutex
 	symlinks     map[string]layerSymlink // symlinks of unpacked layers by path
@@ -193,6 +193,12 @@ type nameStatus struct {
 	exists   bool
 	digest   digest.Digest
 	unpacked bool
+}
+
+// pushedPath is a write path reserved by push.
+type pushedPath struct {
+	unpacked bool
+	digest   digest.Digest
 }
 
 // New creates a file store with the default options: SHA-256 digests and a
@@ -440,6 +446,13 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 		defer second.Unlock()
 	}
 
+	// Check the requested name before the status loop: pushing the same name
+	// twice is a duplicate even when it unpacked a directory, and must take
+	// precedence over DisableOverwrite like it does on main.
+	if err := s.checkPushedName(name, originalTarget, expected.Digest); err != nil {
+		return err
+	}
+
 	for _, status := range []*nameStatus{originalStatus, canonicalStatus} {
 		if !status.exists {
 			continue
@@ -450,10 +463,7 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 		if unpack && status.unpacked {
 			continue
 		}
-		if status.digest == expected.Digest {
-			return fmt.Errorf("%s: %w: %w", name, ErrDuplicateName, errdef.ErrAlreadyExists)
-		}
-		return fmt.Errorf("%s: %w", name, ErrDuplicateName)
+		return duplicateNameError(name, status.digest, expected.Digest)
 	}
 
 	// Keep the duplicate-name check before the overwrite check: a name that
@@ -467,7 +477,7 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 	// path catches pushes that alias an already pushed file; the original path
 	// catches a later push of the alias itself, which would replace the symlink
 	// the earlier push resolved through.
-	added, err := s.reservePushedPaths(name, unpack, originalTarget, target)
+	added, err := s.reservePushedPaths(name, unpack, expected.Digest, originalTarget, target)
 	if err != nil {
 		return err
 	}
@@ -482,14 +492,35 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 		return err
 	}
 
-	// Update both statuses so Fetch finds the name and a later push of either
-	// the requested path or its canonical path is a duplicate.
+	// Record the requested name so Fetch finds it. The canonical path is
+	// reserved in pushedPaths instead of being marked as a name, so Add keeps
+	// treating names as written.
 	originalStatus.exists = true
 	originalStatus.digest = expected.Digest
 	originalStatus.unpacked = unpack
-	canonicalStatus.exists = true
-	canonicalStatus.digest = expected.Digest
-	canonicalStatus.unpacked = unpack
+	return nil
+}
+
+// duplicateNameError returns the error for pushing a name that already exists.
+// Matching content also matches errdef.ErrAlreadyExists, as on main.
+func duplicateNameError(name string, existing, incoming digest.Digest) error {
+	if existing == incoming {
+		return fmt.Errorf("%s: %w: %w", name, ErrDuplicateName, errdef.ErrAlreadyExists)
+	}
+	return fmt.Errorf("%s: %w", name, ErrDuplicateName)
+}
+
+// checkPushedName returns a duplicate-name error if the requested path has
+// already been reserved by a push that is still in force. pushedNames stores
+// the digest because an overlay through a symlink can overwrite the status
+// digest.
+func (s *Store) checkPushedName(name, originalTarget string, expectedDigest digest.Digest) error {
+	s.pushedMu.Lock()
+	defer s.pushedMu.Unlock()
+
+	if existingDigest, ok := s.pushedNames[originalTarget]; ok {
+		return duplicateNameError(name, existingDigest, expectedDigest)
+	}
 	return nil
 }
 
@@ -500,21 +531,22 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 // one another, or over the same directory through a symlink, are allowed, as
 // layers are meant to overlay each other. Otherwise it records every target in
 // the same critical section, so concurrent pushes cannot both pass the check.
-// Names that resolve to the same path are rejected by status. The returned
-// paths are the ones this push added, so a failed push releases only them.
-func (s *Store) reservePushedPaths(name string, unpack bool, originalTarget, target string) ([]string, error) {
+// Names that resolve to the same path are rejected by status or by an
+// existing path reservation. The returned paths are the ones this push added,
+// so a failed push releases only them.
+func (s *Store) reservePushedPaths(name string, unpack bool, expectedDigest digest.Digest, originalTarget, target string) ([]string, error) {
 	s.pushedMu.Lock()
 	defer s.pushedMu.Unlock()
 
 	if s.pushedPaths == nil {
-		s.pushedPaths = make(map[string]bool)
+		s.pushedPaths = make(map[string]pushedPath)
 		s.pushedParents = make(map[string]bool)
 	}
 	if s.pushedNames == nil {
-		s.pushedNames = make(map[string]struct{})
+		s.pushedNames = make(map[string]digest.Digest)
 	}
-	if _, ok := s.pushedNames[originalTarget]; ok {
-		return nil, fmt.Errorf("%s: %w", name, ErrDuplicateName)
+	if existingDigest, ok := s.pushedNames[originalTarget]; ok {
+		return nil, duplicateNameError(name, existingDigest, expectedDigest)
 	}
 
 	var paths []string
@@ -534,6 +566,9 @@ func (s *Store) reservePushedPaths(name string, unpack bool, originalTarget, tar
 	// Check every path before recording any, so a rejected push leaves no
 	// partial reservation.
 	for _, target := range paths {
+		if existing, ok := s.pushedPaths[target]; ok && !(unpack && existing.unpacked) {
+			return nil, duplicateNameError(name, existing.digest, expectedDigest)
+		}
 		if err := s.checkPushedPathOverlap(name, target, unpack); err != nil {
 			return nil, err
 		}
@@ -551,13 +586,13 @@ func (s *Store) reservePushedPaths(name string, unpack bool, originalTarget, tar
 	for _, target := range paths {
 		if _, ok := s.pushedPaths[target]; !ok {
 			added = append(added, target)
-			s.pushedPaths[target] = unpack
+			s.pushedPaths[target] = pushedPath{unpacked: unpack, digest: expectedDigest}
 		}
 		for path, dir := target, filepath.Dir(target); dir != path; path, dir = dir, filepath.Dir(dir) {
 			s.pushedParents[dir] = true
 		}
 	}
-	s.pushedNames[originalTarget] = struct{}{}
+	s.pushedNames[originalTarget] = expectedDigest
 	return added, nil
 }
 
@@ -565,15 +600,15 @@ func (s *Store) reservePushedPaths(name string, unpack bool, originalTarget, tar
 // already recorded by push.
 func (s *Store) checkPushedPathOverlap(name, target string, unpack bool) error {
 	for path, dir := target, filepath.Dir(target); dir != path; path, dir = dir, filepath.Dir(dir) {
-		if isDir, ok := s.pushedPaths[dir]; ok && !(unpack && isDir) {
+		if existing, ok := s.pushedPaths[dir]; ok && !(unpack && existing.unpacked) {
 			return fmt.Errorf("%s: overlaps %s: %w", name, dir, ErrDuplicateName)
 		}
 	}
 	// comparing target with every pushed path is slow in a store with many
 	// files, so only do it if one of them can be inside target
 	if s.pushedParents[target] {
-		for path, isDir := range s.pushedPaths {
-			if !(unpack && isDir) && isNestedPath(target, path) {
+		for path, existing := range s.pushedPaths {
+			if !(unpack && existing.unpacked) && isNestedPath(target, path) {
 				return fmt.Errorf("%s: overlaps %s: %w", name, path, ErrDuplicateName)
 			}
 		}
@@ -1347,16 +1382,7 @@ func (s *Store) statusPath(path string) *nameStatus {
 
 // nameExists returns if the given name exists in the file store.
 func (s *Store) nameExists(name string) bool {
-	path := s.absPath(name)
-	if s.statusExists(path) {
-		return true
-	}
-	// A pushed name is recorded under its canonical path, which may differ from
-	// the path the name is written as.
-	if resolved, err := s.canonicalWritePath(path); err == nil {
-		return s.statusExists(resolved)
-	}
-	return false
+	return s.statusExists(s.absPath(name))
 }
 
 // statusExists reports whether the nameStatus at path exists.
