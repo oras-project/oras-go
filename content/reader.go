@@ -36,7 +36,7 @@ import (
 const maxInitialBufferSize = 32 * 1024 * 1024 // 32 MiB
 
 var (
-	// ErrInvalidDescriptorSize is returned by ReadAll() when
+	// ErrInvalidDescriptorSize is returned by ReadAll() and VerifyReader when
 	// the descriptor has an invalid size.
 	ErrInvalidDescriptorSize = errors.New("invalid descriptor size")
 
@@ -112,6 +112,9 @@ func (vr *VerifyReader) Verify() error {
 
 // NewVerifyReader wraps r for reading content with verification against desc.
 func NewVerifyReader(r io.Reader, desc ocispec.Descriptor) *VerifyReader {
+	if desc.Size < 0 {
+		return &VerifyReader{err: ErrInvalidDescriptorSize}
+	}
 	if err := desc.Digest.Validate(); err != nil {
 		return &VerifyReader{
 			err: fmt.Errorf("failed to validate %s: %w", desc.Digest, err),
