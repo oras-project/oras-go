@@ -24,6 +24,7 @@ import (
 	"github.com/oras-project/oras-go/v3/errdef"
 	"github.com/oras-project/oras-go/v3/registry/remote/auth"
 	"github.com/oras-project/oras-go/v3/registry/remote/credentials"
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/dockerhub"
 	"github.com/oras-project/oras-go/v3/registry/remote/properties"
 )
 
@@ -202,11 +203,7 @@ func NewCredentialFunc(store credentials.Getter) credentials.CredentialFunc {
 // under the key "https://index.docker.io/v1/".
 // See: https://github.com/moby/moby/blob/v24.0.2/registry/config.go#L25-L48
 func ServerAddressFromRegistry(registry string) string {
-	if registry == "docker.io" ||
-		registry == "registry-1.docker.io" {
-		return "https://index.docker.io/v1/"
-	}
-	return registry
+	return dockerhub.ServerAddressFromRegistry(registry)
 }
 
 // ServerAddressFromHostname maps a hostname to a server address, which is used as
@@ -214,8 +211,5 @@ func ServerAddressFromRegistry(registry string) string {
 // host "registry-1.docker.io" will be redirected to "https://index.docker.io/v1/".
 // See: https://github.com/moby/moby/blob/v24.0.2/registry/config.go#L25-L48
 func ServerAddressFromHostname(hostname string) string {
-	if hostname == "registry-1.docker.io" {
-		return "https://index.docker.io/v1/"
-	}
-	return hostname
+	return dockerhub.ServerAddressFromHost(hostname)
 }

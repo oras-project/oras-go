@@ -27,6 +27,7 @@ import (
 
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/configfile"
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/configpaths"
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/dockerhub"
 )
 
 // ConfigFile is the interface for a Docker configuration file that provides
@@ -134,6 +135,9 @@ type StoreOptions struct {
 	// the selected helper and native stores are always keyed by the exact
 	// server address, regardless of this option.
 	//
+	// For Docker Hub, the lookup falls back to the "docker.io" entry, so
+	// deleting the Docker Hub credential removes that entry as well.
+	//
 	// It also makes the store authoritative for namespace matching, reported
 	// through [NamespaceMatcher]: a key that is present but holds no
 	// credential means anonymous access for that namespace, rather than a
@@ -240,7 +244,7 @@ func (ds *DynamicStore) Delete(ctx context.Context, serverAddress string) error 
 	if err := ds.getStore(serverAddress).Delete(ctx, serverAddress); err != nil && !errors.Is(err, ErrCredentialsNotFound) {
 		return err
 	}
-	return ds.config.DeleteAuthConfig(serverAddress)
+	return ds.fileStore().Delete(ctx, serverAddress)
 }
 
 // IsAuthConfigured returns whether there is authentication configured in the
@@ -306,7 +310,7 @@ func isNamespaced(serverAddress string) bool {
 	addr := strings.TrimPrefix(serverAddress, "http://")
 	addr = strings.TrimPrefix(addr, "https://")
 	addr = strings.TrimSuffix(addr, "/")
-	if addr == "index.docker.io/v1" {
+	if dockerhub.IsServerAddress("https://" + addr + "/") {
 		return false
 	}
 	return strings.Contains(addr, "/")
@@ -320,7 +324,11 @@ func (ds *DynamicStore) getStore(serverAddress string) Store {
 		}
 		return NewNativeStore(helper)
 	}
+	return ds.fileStore()
+}
 
+// fileStore returns the store for the plain-text config file.
+func (ds *DynamicStore) fileStore() *FileStore {
 	fs := newFileStore(ds.config)
 	fs.DisablePut = !ds.options.AllowPlaintextPut
 	fs.Hierarchical = ds.options.Hierarchical

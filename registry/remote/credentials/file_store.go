@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/configfile"
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/dockerhub"
 )
 
 // FileStore implements a credentials store using the docker configuration file
@@ -36,8 +37,9 @@ type FileStore struct {
 	// Hierarchical enables longest-prefix namespace matching when reading
 	// credentials, as used by containers-auth.json (Podman/Buildah). When
 	// false (default), exact hostname matching is used, as in Docker
-	// config.json. It only affects Get; Put and Delete always use the exact
-	// server address as the key.
+	// config.json. Put and Delete always use the exact server address as the
+	// key, except that deleting the Docker Hub credential also removes the
+	// "docker.io" entry that Get falls back to.
 	Hierarchical bool
 
 	config ConfigFile
@@ -111,6 +113,14 @@ func (fs *FileStore) Put(_ context.Context, serverAddress string, cred Credentia
 
 // Delete removes credentials from the store for the given server address.
 func (fs *FileStore) Delete(_ context.Context, serverAddress string) error {
+	if fs.Hierarchical && dockerhub.IsServerAddress(serverAddress) {
+		// Remove the entry that Get falls back to first. If only one of the
+		// two can be removed, Get keeps returning the same credential instead
+		// of switching to the other one.
+		if err := fs.config.DeleteAuthConfig(dockerhub.Registry); err != nil {
+			return err
+		}
+	}
 	return fs.config.DeleteAuthConfig(serverAddress)
 }
 

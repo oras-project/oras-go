@@ -233,7 +233,7 @@ func (c *Client) cachedRedirectSafeClient() *http.Client {
 func (c *Client) send(req *http.Request) (*http.Response, error) {
 	if origin := urlutil.RegistryOrigin(req.Context()); origin != nil {
 		if err := validateRegistryTarget(req.Context(), req.URL, origin, origin.Scheme == "https", c.BlockedRealmPrefixes); err != nil {
-			return nil, fmt.Errorf("%s %q: %w", req.Method, req.URL.Redacted(), err)
+			return nil, &errcode.RequestError{Method: req.Method, URL: req.URL, Err: err}
 		}
 	}
 	for key, values := range c.Header {
@@ -738,7 +738,7 @@ func (c *Client) Do(originalReq *http.Request) (*http.Response, error) {
 			return c.fetchBasicAuth(ctx, resource)
 		})
 		if err != nil {
-			return nil, fmt.Errorf("%s %q: %w", resp.Request.Method, resp.Request.URL, err)
+			return nil, &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: err}
 		}
 
 		req = authReq.Clone(ctx)
@@ -751,7 +751,7 @@ func (c *Client) Do(originalReq *http.Request) (*http.Response, error) {
 			// merge hinted scopes with challenged scopes
 			challenged, err := parseChallengeScopes(paramScope)
 			if err != nil {
-				return nil, fmt.Errorf("%s %q: bearer challenge from %s: %w", resp.Request.Method, resp.Request.URL, resource.Registry, err)
+				return nil, &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf("bearer challenge from %s: %w", resource.Registry, err)}
 			}
 			scopes = CleanScopes(append(scopes, challenged...))
 		}
@@ -780,7 +780,7 @@ func (c *Client) Do(originalReq *http.Request) (*http.Response, error) {
 		// attempt with credentials
 		realm := params["realm"]
 		if err := validateRealm(ctx, realm, authReq.URL, c.BlockedRealmPrefixes); err != nil {
-			return nil, fmt.Errorf("%s %q: %w", resp.Request.Method, resp.Request.URL, err)
+			return nil, &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: err}
 		}
 		service := params["service"]
 		token, err := cache.Set(ctx, cacheKey, SchemeBearer, key, func(ctx context.Context) (string, error) {
@@ -788,7 +788,7 @@ func (c *Client) Do(originalReq *http.Request) (*http.Response, error) {
 			return c.fetchBearerToken(tokenCtx, resource, realm, service, scopes)
 		})
 		if err != nil {
-			return nil, fmt.Errorf("%s %q: %w", resp.Request.Method, resp.Request.URL, err)
+			return nil, &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: err}
 		}
 
 		req = authReq.Clone(ctx)
@@ -885,11 +885,11 @@ func rewindRequestBody(req *http.Request) error {
 		return nil
 	}
 	if req.GetBody == nil {
-		return fmt.Errorf("%s %q: request body is not rewindable", req.Method, req.URL)
+		return &errcode.RequestError{Method: req.Method, URL: req.URL, Err: errors.New("request body is not rewindable")}
 	}
 	body, err := req.GetBody()
 	if err != nil {
-		return fmt.Errorf("%s %q: failed to get request body: %w", req.Method, req.URL, err)
+		return &errcode.RequestError{Method: req.Method, URL: req.URL, Err: fmt.Errorf("failed to get request body: %w", err)}
 	}
 	req.Body = body
 	return nil
