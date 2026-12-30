@@ -30,6 +30,11 @@ import (
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/dockerhub"
 )
 
+// ErrCredentialsRemain is returned by Delete when the credentials were removed
+// from the primary store, but a read-only fallback store still provides
+// credentials for the same server address.
+var ErrCredentialsRemain = errors.New("credentials remain in a fallback store")
+
 // ConfigFile is the interface for a Docker configuration file that provides
 // credential storage capabilities. It is implemented by [config.Config] from
 // the config package.
