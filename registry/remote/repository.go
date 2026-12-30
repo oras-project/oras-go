@@ -195,9 +195,11 @@ type Repository struct {
 	// registry does not support it), the push transparently falls back to a
 	// monolithic upload before any content is consumed.
 	//
-	// MaxChunkSize applies to [Repository.Push] only. Blob mount falls back to a
-	// monolithic upload when the registry does not implement the mount endpoint,
-	// regardless of this setting.
+	// MaxChunkSize also sets the chunk size of [Repository.UnsafePush] and
+	// [Repository.NewBlobUpload], which use 8 MiB by default and do not fall back
+	// to a monolithic upload. It does not apply to blob mount, which falls back
+	// to a monolithic upload when the registry does not implement the mount
+	// endpoint.
 	//
 	// Reference: https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#pushing-a-blob-in-chunks
 	MaxChunkSize int64
@@ -539,6 +541,13 @@ func (r *Repository) Push(ctx context.Context, expected ocispec.Descriptor, cont
 // buffered and verified up to [Registry.MaxMetadataBytes] before the PUT and
 // indexed for referrers as with Push; other content is pushed as a blob,
 // bounded by [Repository.MaxUnsafePushBytes].
+//
+// A blob larger than the effective [Repository.MaxChunkSize] (8 MiB if chunking
+// is not configured) is pushed in chunks. Unlike Push, it cannot fall back to a
+// monolithic upload, so the push fails if the registry does not support chunked
+// uploads, or advertises an OCI-Chunk-Min-Length above both 32 MiB and the
+// effective MaxChunkSize. In the latter case, set MaxChunkSize to at least the
+// advertised minimum. Up to about twice the chunk size is held in memory.
 func (r *Repository) UnsafePush(ctx context.Context, expected ocispec.Descriptor, content io.Reader) (ocispec.Descriptor, error) {
 	if isManifest(r.manifestMediaTypes(), expected) {
 		return r.manifests().UnsafePush(ctx, expected, content)

@@ -1108,8 +1108,12 @@ func TestRepository_BlobUpload_PolicyAndValidation(t *testing.T) {
 	srv := httptest.NewServer(reg.handler())
 	defer srv.Close()
 	repo2 := newChunkedTestRepo(t, srv, 4)
-	if _, err := repo2.NewBlobUpload(ctx); err == nil {
+	_, err = repo2.NewBlobUpload(ctx)
+	if err == nil {
 		t.Fatal("expected error for oversized OCI-Chunk-Min-Length")
+	}
+	if want := fmt.Sprintf("set MaxChunkSize to at least %d", maxChunkMinLength+1); !strings.Contains(err.Error(), want) {
+		t.Errorf("NewBlobUpload() error = %q, want it to contain %q", err, want)
 	}
 	if !reg.cancelled {
 		t.Error("expected session cancel when advertised minimum chunk size exceeds ceiling")
