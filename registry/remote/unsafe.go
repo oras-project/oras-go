@@ -49,8 +49,8 @@ const defaultUnsafePushChunkSize int64 = 8 << 20
 // up to about twice the chunk size is held in memory. Once content has been
 // read there is no monolithic fallback: the push fails if the registry does not
 // support chunked uploads, or advertises an OCI-Chunk-Min-Length above both
-// 32 MiB and the effective MaxChunkSize. In the latter case, set MaxChunkSize to
-// at least the advertised minimum.
+// 32 MiB and the effective MaxChunkSize. In the latter case, the error wraps a
+// [ChunkMinLengthError]; set MaxChunkSize to at least the advertised minimum.
 func (s *blobStore) UnsafePush(ctx context.Context, expected ocispec.Descriptor, r io.Reader) (ocispec.Descriptor, error) {
 	if err := s.repo.checkPolicy(ctx, ""); err != nil {
 		return ocispec.Descriptor{}, err
@@ -113,9 +113,9 @@ func (s *blobStore) UnsafePush(ctx context.Context, expected ocispec.Descriptor,
 	// The upload location is chosen by the registry; have the auth client
 	// reject one that points into a blocked address range.
 	ctx = urlutil.WithRegistryOrigin(ctx, up.origin)
-	if up.chunk > chunk && up.chunk > maxChunkMinLength {
+	if chunkLimit := max(chunk, maxChunkMinLength); up.chunk > chunkLimit {
 		s.cancelUpload(ctx, up.location)
-		return ocispec.Descriptor{}, fmt.Errorf("%s: advertised minimum chunk size %d exceeds limit %d: set MaxChunkSize to at least %d to push in chunks", ioutil.UnsafePushName(expected), up.chunk, maxChunkMinLength, up.chunk)
+		return ocispec.Descriptor{}, fmt.Errorf("%s: %w", ioutil.UnsafePushName(expected), &ChunkMinLengthError{MinLength: up.chunk, Limit: chunkLimit})
 	}
 	if !sameUploadHost(up.location, up.origin) {
 		up.uploadAuth, up.uploadHost = s.uploadHostAuthorization(ctx, up.location), up.location
