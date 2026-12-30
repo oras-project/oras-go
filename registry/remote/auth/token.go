@@ -115,7 +115,7 @@ func sendRequest(client *http.Client, header http.Header, req *http.Request) (*h
 	checkRedirect := safeClient.CheckRedirect
 	safeClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if req.Body != nil && req.Body != http.NoBody && leftOrigin(via, req) {
-			return fmt.Errorf("%s %q: refusing to resend a token request body to another origin", req.Method, req.URL.Redacted())
+			return &errcode.RequestError{Method: req.Method, URL: req.URL, Err: errors.New("refusing to resend a token request body to another origin")}
 		}
 		return checkRedirect(req, via)
 	}
@@ -137,7 +137,7 @@ func decodeTokenResponse(resp *http.Response) (string, error) {
 	}
 	lr := io.LimitReader(resp.Body, maxResponseBytes)
 	if err := json.NewDecoder(lr).Decode(&result); err != nil {
-		return "", fmt.Errorf("%s %q: failed to decode response: %w", resp.Request.Method, resp.Request.URL, err)
+		return "", &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf("failed to decode response: %w", err)}
 	}
 	if result.AccessToken != "" {
 		return result.AccessToken, nil
@@ -145,7 +145,7 @@ func decodeTokenResponse(resp *http.Response) (string, error) {
 	if result.Token != "" {
 		return result.Token, nil
 	}
-	return "", fmt.Errorf("%s %q: empty token returned", resp.Request.Method, resp.Request.URL)
+	return "", &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: errors.New("empty token returned")}
 }
 
 // DistributionTokenFetcher implements distribution spec token endpoint (GET).
