@@ -2037,3 +2037,34 @@ func TestConfig_ProgrammaticConfig_NoFileIO(t *testing.T) {
 		t.Errorf("CredentialsStore() = %v, want osxkeychain", got)
 	}
 }
+
+func TestConfig_GetAuthConfigHierarchical_dockerHubForms(t *testing.T) {
+	alias := AuthConfig{Auth: "YWxpYXM6cGFzcw=="}
+	tests := []struct {
+		serverAddress string
+		want          AuthConfig
+	}{
+		{"https://index.docker.io/v1/", alias},
+		// only the exact key falls back to docker.io
+		{"https://index.docker.io/v1", AuthConfig{}},
+		{"http://index.docker.io/v1/", AuthConfig{}},
+		{"index.docker.io/v1/", AuthConfig{}},
+		{"https://INDEX.DOCKER.IO/v1/", AuthConfig{}},
+		{"registry-1.docker.io", AuthConfig{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.serverAddress, func(t *testing.T) {
+			cfg := NewConfig()
+			if err := cfg.SetAuthConfig("docker.io", alias); err != nil {
+				t.Fatalf("SetAuthConfig() error = %v", err)
+			}
+			got, err := cfg.GetAuthConfigHierarchical(tt.serverAddress)
+			if err != nil {
+				t.Fatalf("GetAuthConfigHierarchical() error = %v", err)
+			}
+			if got != tt.want {
+				t.Errorf("GetAuthConfigHierarchical() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

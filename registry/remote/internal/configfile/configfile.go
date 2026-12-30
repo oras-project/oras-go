@@ -28,6 +28,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/dockerhub"
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/ioutil"
 )
 
@@ -39,14 +40,6 @@ const (
 	configFieldCredentialsStore = "credsStore"
 	// configFieldCredentialHelpers is the "credHelpers" field in the config file.
 	configFieldCredentialHelpers = "credHelpers"
-)
-
-const (
-	// DockerHubServerAddress is the auths key that Docker uses for Docker Hub.
-	DockerHubServerAddress = "https://index.docker.io/v1/"
-	// DockerHubRegistry is the auths key that containers-auth.json uses for
-	// Docker Hub.
-	DockerHubRegistry = "docker.io"
 )
 
 // ErrInvalidConfigFormat is returned when the config format is invalid.
@@ -247,8 +240,8 @@ func (cfg *Config) GetAuthConfig(serverAddress string) (AuthConfig, error) {
 // A lookup for "registry.example.com/namespace/repo" would match the first,
 // while "registry.example.com/namespace/other" would match the second.
 //
-// A lookup for [DockerHubServerAddress] with no match falls back to
-// [DockerHubRegistry].
+// A lookup for [dockerhub.ServerAddress] with no match falls back to
+// [dockerhub.Registry].
 func (cfg *Config) GetAuthConfigHierarchical(serverAddress string) (AuthConfig, error) {
 	cfg.rwLock.RLock()
 	defer cfg.rwLock.RUnlock()
@@ -288,8 +281,8 @@ func (cfg *Config) GetAuthConfigHierarchical(serverAddress string) (AuthConfig, 
 		}
 	}
 
-	if bestMatch == "" && serverAddress == DockerHubServerAddress {
-		if keys := matchingAuthKeys(cfg.authsCache, DockerHubRegistry); len(keys) > 0 {
+	if bestMatch == "" && dockerhub.IsServerAddress(serverAddress) {
+		if keys := matchingAuthKeys(cfg.authsCache, dockerhub.Registry); len(keys) > 0 {
 			bestMatch = keys[0]
 			bestAuthBytes = cfg.authsCache[bestMatch]
 		}

@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/oras-project/oras-go/v3/errdef"
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/dockerhub"
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/scheme"
 )
 
@@ -78,10 +79,7 @@ func ParseResource(resource string) (Resource, error) {
 //
 // For docker.io, it returns registry-1.docker.io.
 func (r Resource) Host() string {
-	if r.Registry == "docker.io" {
-		return "registry-1.docker.io"
-	}
-	return r.Registry
+	return dockerhub.HostFromRegistry(r.Registry)
 }
 
 // String returns the resource as a string.

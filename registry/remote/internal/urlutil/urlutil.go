@@ -20,6 +20,8 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/dockerhub"
 )
 
 // CanonicalHostPort returns the canonical host (canonical IP literal or
@@ -109,9 +111,5 @@ func StripDefaultPorts(host string) string {
 // Hub endpoint mapped back to the name it is addressed by. A port, if
 // present, is kept; callers strip default ports separately.
 func CanonicalRegistry(host string) string {
-	host = strings.ToLower(host)
-	if host == "registry-1.docker.io" {
-		return "docker.io"
-	}
-	return host
+	return dockerhub.RegistryFromHost(strings.ToLower(host))
 }

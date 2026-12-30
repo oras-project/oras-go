@@ -27,6 +27,7 @@ import (
 
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/configfile"
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/configpaths"
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/dockerhub"
 )
 
 // ConfigFile is the interface for a Docker configuration file that provides
@@ -309,7 +310,7 @@ func isNamespaced(serverAddress string) bool {
 	addr := strings.TrimPrefix(serverAddress, "http://")
 	addr = strings.TrimPrefix(addr, "https://")
 	addr = strings.TrimSuffix(addr, "/")
-	if addr == "index.docker.io/v1" {
+	if dockerhub.IsServerAddress("https://" + addr + "/") {
 		return false
 	}
 	return strings.Contains(addr, "/")
