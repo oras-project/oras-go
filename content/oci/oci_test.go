@@ -28,6 +28,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -2739,6 +2740,117 @@ func TestStore_DeleteWithAutoGCReferrerQueuedTwice(t *testing.T) {
 				t.Errorf("blob %d should not exist in store", i)
 			}
 		}
+	}
+}
+
+// Deleting a manifest with AutoGC deletes its referrers, but not one that is
+// tagged or that content left in the store still references.
+func TestStore_DeleteWithAutoGCReferrerInUse(t *testing.T) {
+	var blobs [][]byte
+	var descs []ocispec.Descriptor
+	appendBlob := func(mediaType string, blob []byte) {
+		blobs = append(blobs, blob)
+		descs = append(descs, ocispec.Descriptor{
+			MediaType: mediaType,
+			Digest:    digest.FromBytes(blob),
+			Size:      int64(len(blob)),
+		})
+	}
+	appendJSON := func(mediaType string, v any) {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		appendBlob(mediaType, b)
+	}
+
+	appendBlob(ocispec.MediaTypeImageConfig, []byte("config")) // Blob 0
+	appendBlob(ocispec.MediaTypeImageLayer, []byte("image"))   // Blob 1
+	appendBlob(ocispec.MediaTypeImageLayer, []byte("sbom"))    // Blob 2
+	appendBlob(ocispec.MediaTypeImageLayer, []byte("sig"))     // Blob 3
+	appendJSON(ocispec.MediaTypeImageManifest, ocispec.Manifest{
+		Config: descs[0],
+		Layers: []ocispec.Descriptor{descs[1]},
+	}) // Blob 4: the image, which is deleted
+	appendJSON(ocispec.MediaTypeImageManifest, ocispec.Manifest{
+		Config:  descs[0],
+		Subject: &descs[4],
+		Layers:  []ocispec.Descriptor{descs[2]},
+	}) // Blob 5: a referrer of blob 4
+	appendJSON(ocispec.MediaTypeImageManifest, ocispec.Manifest{
+		Config:  descs[0],
+		Subject: &descs[5],
+		Layers:  []ocispec.Descriptor{descs[3]},
+	}) // Blob 6: a referrer of blob 5
+	appendJSON(ocispec.MediaTypeImageIndex, ocispec.Index{
+		Manifests: []ocispec.Descriptor{descs[5]},
+	}) // Blob 7: an index that lists blob 5
+	appendJSON(ocispec.MediaTypeImageIndex, ocispec.Index{
+		Subject:   &descs[4],
+		Manifests: []ocispec.Descriptor{descs[5]},
+	}) // Blob 8: a referrer of blob 4 that lists blob 5
+
+	tests := []struct {
+		name   string
+		push   []int
+		tagged int // index of the tagged blob, or -1
+		want   []int
+	}{
+		{"no referrer is in use", []int{0, 1, 2, 3, 4, 5, 6}, -1, nil},
+		{"referrer is tagged", []int{0, 1, 2, 3, 4, 5, 6}, 5, []int{0, 2, 3, 5, 6}},
+		{"referrer of the referrer is tagged", []int{0, 1, 2, 3, 4, 5, 6}, 6, []int{0, 2, 3, 5, 6}},
+		{"tagged index lists the referrer", []int{0, 1, 2, 3, 4, 5, 6, 7}, 7, []int{0, 2, 3, 5, 6, 7}},
+		{"deleted index lists the referrer", []int{0, 1, 2, 3, 4, 5, 6, 8}, -1, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// referrers are listed in map order, so repeat to cover each order
+			for range 20 {
+				ctx := t.Context()
+				tempDir := t.TempDir()
+				s, err := New(tempDir)
+				if err != nil {
+					t.Fatal("New() error =", err)
+				}
+				for _, i := range tt.push {
+					if err := s.Push(ctx, descs[i], bytes.NewReader(blobs[i])); err != nil {
+						t.Fatalf("failed to push test content: %d: %v", i, err)
+					}
+				}
+				if tt.tagged >= 0 {
+					if err := s.Tag(ctx, descs[tt.tagged], "keep"); err != nil {
+						t.Fatal("Store.Tag() error =", err)
+					}
+				}
+
+				if err := s.Delete(ctx, descs[4]); err != nil {
+					t.Fatal("Store.Delete() error =", err)
+				}
+				for _, i := range tt.push {
+					exists, err := s.Exists(ctx, descs[i])
+					if err != nil {
+						t.Fatal("Store.Exists() error =", err)
+					}
+					if want := slices.Contains(tt.want, i); exists != want {
+						t.Errorf("blob %d exists = %v, want %v", i, exists, want)
+					}
+				}
+
+				// the tag is still there after reopening the store
+				if s, err = New(tempDir); err != nil {
+					t.Fatal("New() error =", err)
+				}
+				if tt.tagged >= 0 {
+					got, err := s.Resolve(ctx, "keep")
+					if err != nil {
+						t.Fatal("Store.Resolve() error =", err)
+					}
+					if got.Digest != descs[tt.tagged].Digest {
+						t.Errorf("Store.Resolve() = %v, want %v", got.Digest, descs[tt.tagged].Digest)
+					}
+				}
+			}
+		})
 	}
 }
 
