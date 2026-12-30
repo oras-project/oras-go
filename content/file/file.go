@@ -485,7 +485,7 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 	if unpack {
 		err = s.pushDir(name, target, expected, dirAnnots.checksumKey, dirAnnots.checksum, content)
 	} else {
-		err = s.pushFile(target, expected, content)
+		err = s.pushFile(ctx, target, expected, content)
 	}
 	if err != nil {
 		s.releasePushedPaths(originalTarget, added...)
@@ -841,7 +841,7 @@ func (s *Store) saveFile(fp *os.File, expected ocispec.Descriptor, content io.Re
 // by path delete a file that the pull did not create. The parent directory of
 // target is therefore opened once, before the download, and the file is
 // created in and removed from that directory.
-func (s *Store) pushFile(target string, expected ocispec.Descriptor, content io.Reader) (err error) {
+func (s *Store) pushFile(ctx context.Context, target string, expected ocispec.Descriptor, content io.Reader) (err error) {
 	root, rel, err := s.openFileRoot(target)
 	if err != nil {
 		return err
@@ -870,6 +870,12 @@ func (s *Store) pushFile(target string, expected ocispec.Descriptor, content io.
 		}()
 	}
 
+	// Overwriting a file truncates it, so keep it until the new content is
+	// verified.
+	if fi, err := parent.Lstat(name); err == nil && fi.Mode().IsRegular() {
+		return s.replaceFile(ctx, parent, name, fi, expected, content)
+	}
+
 	// A symlink at target itself, e.g. one planted by an earlier unpacked
 	// layer, would redirect the write. Replace such a symlink with a regular
 	// file, and refuse to follow one planted after this check.
@@ -890,6 +896,63 @@ func (s *Store) pushFile(target string, expected ocispec.Descriptor, content io.
 		}
 		return err
 	}
+	return nil
+}
+
+// replaceFile overwrites name, an existing regular file inside parent described
+// by fi, with content matching the descriptor. The file is left untouched
+// unless the content is complete and verified.
+//
+// The verified content is copied into the file rather than renamed over it, to
+// keep its owner, permissions and hard links, and since a file that is a mount
+// point cannot be renamed over.
+func (s *Store) replaceFile(ctx context.Context, parent *os.Root, name string, fi os.FileInfo, expected ocispec.Descriptor, content io.Reader) error {
+	// Open the file first, so that one that is not writable fails before the
+	// download.
+	fp, err := openNoFollowIn(parent, name, 0666)
+	if err != nil {
+		return fmt.Errorf("failed to open file %s: %w", filepath.Join(parent.Name(), name), err)
+	}
+	defer fp.Close()
+	path := fp.Name()
+
+	// Use the directory of the file, as the default directory for temporary
+	// files may be too small, unless only the file itself is writable.
+	tmp, tmpName, dirErr := createTempIn(parent)
+	if dirErr == nil {
+		defer func() { _ = parent.Remove(tmpName) }()
+	} else if tmp, err = s.tempFile(); err != nil {
+		return fmt.Errorf("failed to create a temporary file: %w; %w", dirErr, err)
+	}
+	defer tmp.Close()
+
+	buf := bufPool.Get().(*[]byte)
+	defer bufPool.Put(buf)
+	if err := ioutil.CopyBuffer(tmp, content, *buf, expected); err != nil {
+		return fmt.Errorf("failed to copy content to %s: %w", path, err)
+	}
+	// Some file systems, such as NFS, only report a failed write on close.
+	// Close the temporary file while the existing one is still intact.
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("failed to copy content to %s: %w", path, err)
+	}
+	if tmpName != "" {
+		tmp, err = parent.OpenFile(tmpName, os.O_RDWR, 0)
+	} else {
+		tmp, err = os.Open(tmp.Name())
+	}
+	if err != nil {
+		return fmt.Errorf("failed to open the temporary file: %w", err)
+	}
+	defer tmp.Close()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if err := overwriteFile(parent, name, fi, fp, tmp, tmpName, expected.Size, *buf); err != nil {
+		return fmt.Errorf("failed to copy content to %s: %w", path, err)
+	}
+	s.digestToPath.Store(expected.Digest, path)
 	return nil
 }
 

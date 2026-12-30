@@ -286,7 +286,7 @@ func (r Reference) Validate() error {
 // ValidateRegistry validates the registry.
 func (r Reference) ValidateRegistry() error {
 	uri, err := url.ParseRequestURI("dummy://" + r.Registry)
-	if err != nil || uri.Host == "" || uri.Host != r.Registry {
+	if err != nil || uri.Host == "" || uri.Host != r.Registry || uri.Hostname() == "" {
 		return fmt.Errorf("%w: invalid registry %q", errdef.ErrInvalidReference, r.Registry)
 	}
 	if strings.Contains(uri.Hostname(), ":") && !strings.HasPrefix(r.Registry, "[") {

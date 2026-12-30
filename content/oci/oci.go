@@ -301,13 +301,15 @@ func (s *Store) Exists(ctx context.Context, target ocispec.Descriptor) (bool, er
 // Reader) using target.
 //   - If s.AutoGC is set to true, Delete will recursively remove the dangling
 //     blobs caused by the current delete and the referrers of the manifests
-//     being deleted.
+//     being deleted. A referrer that is tagged, or that content left in the
+//     store still references, is kept.
 func (s *Store) Delete(ctx context.Context, target ocispec.Descriptor) error {
 	s.sync.Lock()
 	defer s.sync.Unlock()
 
 	deleteQueue := []ocispec.Descriptor{target}
 	deleted := set.New[digest.Digest]()
+	var kept []ocispec.Descriptor // referrers in use when they were dequeued
 	for len(deleteQueue) > 0 {
 		head := deleteQueue[0]
 		deleteQueue = deleteQueue[1:]
@@ -315,6 +317,17 @@ func (s *Store) Delete(ctx context.Context, target ocispec.Descriptor) error {
 		// manifest that is also left dangling by another deleted node.
 		if deleted.Contains(head.Digest) {
 			continue
+		}
+		// only the requested target is deleted while it is in use
+		if head.Digest != target.Digest {
+			inUse, err := s.isInUse(ctx, head)
+			if err != nil {
+				return err
+			}
+			if inUse {
+				kept = append(kept, head)
+				continue
+			}
 		}
 		deleted.Add(head.Digest)
 
@@ -338,16 +351,50 @@ func (s *Store) Delete(ctx context.Context, target ocispec.Descriptor) error {
 			}
 		}
 		if s.AutoGC {
-			for _, d := range danglings {
-				// do not delete existing tagged manifests
-				if !s.isTagged(d) {
-					deleteQueue = append(deleteQueue, d)
-				}
+			// tagged manifests are kept when they are dequeued
+			deleteQueue = append(deleteQueue, danglings...)
+			if descriptor.IsManifest(head) {
+				// head may have been what kept them in use, so check again
+				deleteQueue = append(deleteQueue, kept...)
+				kept = nil
 			}
 		}
 	}
 
 	return nil
+}
+
+// isInUse reports whether desc must survive the deletion of its subject:
+// it is tagged, a manifest lists it as content, or one of its own referrers is
+// in use.
+func (s *Store) isInUse(ctx context.Context, desc ocispec.Descriptor) (bool, error) {
+	if s.isTagged(desc) {
+		return true, nil
+	}
+	predecessors, err := s.graph.Predecessors(ctx, desc)
+	if err != nil {
+		return false, err
+	}
+	for _, p := range predecessors {
+		subject, err := manifestutil.Subject(ctx, s.storage, p)
+		if err != nil {
+			if errors.Is(err, errdef.ErrNotFound) {
+				// a missing manifest does not use anything
+				continue
+			}
+			return false, err
+		}
+		if subject == nil || subject.Digest != desc.Digest {
+			return true, nil
+		}
+		// p is a referrer of desc, which is deleted along with desc unless p
+		// is itself in use
+		inUse, err := s.isInUse(ctx, p)
+		if inUse || err != nil {
+			return inUse, err
+		}
+	}
+	return false, nil
 }
 
 // delete deletes one node and returns the dangling nodes caused by the delete.
@@ -438,7 +485,7 @@ func (s *Store) Resolve(ctx context.Context, reference string) (ocispec.Descript
 		return ocispec.Descriptor{}, errdef.ErrMissingReference
 	}
 
-	return resolveReference(ctx, s.tagResolver, os.DirFS(s.root), reference)
+	return resolveReference(ctx, s.tagResolver, s.graph, os.DirFS(s.root), reference)
 }
 
 // Untag disassociates a reference string from its descriptor.

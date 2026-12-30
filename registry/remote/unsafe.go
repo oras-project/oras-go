@@ -48,7 +48,9 @@ const defaultUnsafePushChunkSize int64 = 8 << 20
 // configured) is buffered in memory; larger content is pushed in chunks, so
 // up to about twice the chunk size is held in memory. Once content has been
 // read there is no monolithic fallback: the push fails if the registry does not
-// support chunked uploads or advertises an OCI-Chunk-Min-Length above 32 MiB.
+// support chunked uploads, or advertises an OCI-Chunk-Min-Length above both
+// 32 MiB and the effective MaxChunkSize. In the latter case, the error wraps a
+// [ChunkMinLengthError]; set MaxChunkSize to at least the advertised minimum.
 func (s *blobStore) UnsafePush(ctx context.Context, expected ocispec.Descriptor, r io.Reader) (ocispec.Descriptor, error) {
 	if err := s.repo.checkPolicy(ctx, ""); err != nil {
 		return ocispec.Descriptor{}, err
@@ -106,14 +108,14 @@ func (s *blobStore) UnsafePush(ctx context.Context, expected ocispec.Descriptor,
 
 	up, err := s.openUploadSession(ctx, chunk)
 	if err != nil {
-		return ocispec.Descriptor{}, fmt.Errorf("%s: %s: open upload session failed: %w", expected.Digest, expected.MediaType, err)
+		return ocispec.Descriptor{}, fmt.Errorf("%s: open upload session failed: %w", ioutil.UnsafePushName(expected), err)
 	}
 	// The upload location is chosen by the registry; have the auth client
 	// reject one that points into a blocked address range.
 	ctx = urlutil.WithRegistryOrigin(ctx, up.origin)
-	if up.chunk > chunk && up.chunk > maxChunkMinLength {
+	if chunkLimit := max(chunk, maxChunkMinLength); up.chunk > chunkLimit {
 		s.cancelUpload(ctx, up.location)
-		return ocispec.Descriptor{}, fmt.Errorf("%s: %s: advertised minimum chunk size %d exceeds limit %d", expected.Digest, expected.MediaType, up.chunk, maxChunkMinLength)
+		return ocispec.Descriptor{}, fmt.Errorf("%s: %w", ioutil.UnsafePushName(expected), &ChunkMinLengthError{MinLength: up.chunk, Limit: chunkLimit})
 	}
 	if !sameUploadHost(up.location, up.origin) {
 		up.uploadAuth, up.uploadHost = s.uploadHostAuthorization(ctx, up.location), up.location
@@ -126,7 +128,7 @@ func (s *blobStore) UnsafePush(ctx context.Context, expected ocispec.Descriptor,
 	up.hashWriter = up.digester.Hash()
 	src := io.LimitReader(io.MultiReader(bytes.NewReader(head), source), bound)
 	if err := s.uploadChunks(ctx, up, src, true); err != nil {
-		return ocispec.Descriptor{}, fmt.Errorf("%s: %s: upload failed: %w", expected.Digest, expected.MediaType, err)
+		return ocispec.Descriptor{}, fmt.Errorf("%s: upload failed: %w", ioutil.UnsafePushName(expected), err)
 	}
 	if source.err != nil {
 		s.cancelUpload(ctx, up.location)
@@ -135,16 +137,16 @@ func (s *blobStore) UnsafePush(ctx context.Context, expected ocispec.Descriptor,
 	n := up.offset
 	if expected.Size >= 0 && n < expected.Size {
 		s.cancelUpload(ctx, up.location)
-		return ocispec.Descriptor{}, fmt.Errorf("%s: %s: %w", expected.Digest, expected.MediaType, io.ErrUnexpectedEOF)
+		return ocispec.Descriptor{}, fmt.Errorf("%s: %w", ioutil.UnsafePushName(expected), io.ErrUnexpectedEOF)
 	}
 	if n == bound {
 		var peek [1]byte
 		if _, err := io.ReadFull(source, peek[:]); err == nil {
 			s.cancelUpload(ctx, up.location)
 			if expected.Size >= 0 {
-				return ocispec.Descriptor{}, fmt.Errorf("%s: %s: %w", expected.Digest, expected.MediaType, content.ErrTrailingData)
+				return ocispec.Descriptor{}, fmt.Errorf("%s: %w", ioutil.UnsafePushName(expected), content.ErrTrailingData)
 			}
-			return ocispec.Descriptor{}, fmt.Errorf("%s: %s: content size exceeds unsafe push size limit %d: %w", expected.Digest, expected.MediaType, limit, errdef.ErrSizeExceedsLimit)
+			return ocispec.Descriptor{}, fmt.Errorf("%s: content size exceeds unsafe push size limit %d: %w", ioutil.UnsafePushName(expected), limit, errdef.ErrSizeExceedsLimit)
 		} else if err != io.EOF {
 			s.cancelUpload(ctx, up.location)
 			return ocispec.Descriptor{}, err
@@ -156,7 +158,7 @@ func (s *blobStore) UnsafePush(ctx context.Context, expected ocispec.Descriptor,
 		return ocispec.Descriptor{}, fmt.Errorf("%s: %s: %w", expected.Digest, expected.MediaType, content.ErrMismatchedDigest)
 	}
 	if err := s.closeUploadSession(ctx, up, actual, true); err != nil {
-		return ocispec.Descriptor{}, fmt.Errorf("%s: %s: close upload session failed: %w", expected.Digest, expected.MediaType, err)
+		return ocispec.Descriptor{}, fmt.Errorf("%s: close upload session failed: %w", ioutil.UnsafePushName(expected), err)
 	}
 	expected.Digest = actual
 	expected.Size = n
@@ -180,7 +182,7 @@ func (r *unsafePushReader) Read(p []byte) (int, error) {
 	}
 	n, err := r.r.Read(p)
 	if err != nil && err != io.EOF {
-		r.err = fmt.Errorf("%s: %s: read failed: %w", r.expected.Digest, r.expected.MediaType, err)
+		r.err = fmt.Errorf("%s: read failed: %w", ioutil.UnsafePushName(r.expected), err)
 		return n, r.err
 	}
 	return n, err

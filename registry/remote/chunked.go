@@ -46,6 +46,31 @@ const headerOCIChunkMinLength = "OCI-Chunk-Min-Length"
 // monolithic upload, which streams the content without buffering.
 const maxChunkMinLength int64 = 32 * 1024 * 1024 // 32 MiB
 
+// ChunkMinLengthError is returned by [Repository.UnsafePush] and
+// [Repository.NewBlobUpload] when the registry advertises an
+// OCI-Chunk-Min-Length above the largest chunk size allowed. To push to such a
+// registry, set [Repository.MaxChunkSize] to at least MinLength:
+//
+//	var minLengthErr *remote.ChunkMinLengthError
+//	if errors.As(err, &minLengthErr) {
+//		fmt.Println("the registry needs chunks of at least", minLengthErr.MinLength, "bytes")
+//	}
+//
+// [Repository.Push] does not return it, since it falls back to a monolithic
+// upload.
+type ChunkMinLengthError struct {
+	// MinLength is the minimum chunk size in bytes advertised by the registry.
+	MinLength int64
+	// Limit is the largest chunk size in bytes that was allowed: the effective
+	// MaxChunkSize or 32 MiB, whichever is larger.
+	Limit int64
+}
+
+// Error returns the error message of ChunkMinLengthError.
+func (e *ChunkMinLengthError) Error() string {
+	return fmt.Sprintf("advertised minimum chunk size %d exceeds limit %d: set MaxChunkSize to at least %d to push in chunks", e.MinLength, e.Limit, e.MinLength)
+}
+
 // errChunkedUploadNotStarted signals that a chunked upload failed before any
 // byte of the content was consumed. The caller may safely fall back to a
 // monolithic upload with the original reader.

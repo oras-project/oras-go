@@ -239,7 +239,6 @@ func TestMain(m *testing.M) {
 			w.Header().Set("Accept-Ranges", "bytes")
 			var start, end = 0, len(exampleLayer) - 1
 			if h := r.Header.Get("Range"); h != "" {
-				w.WriteHeader(http.StatusPartialContent)
 				indices := strings.Split(strings.Split(h, "=")[1], "-")
 				var err error
 				start, err = strconv.Atoi(indices[0])
@@ -250,6 +249,8 @@ func TestMain(m *testing.M) {
 				if err != nil {
 					panic(err)
 				}
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(exampleLayer)))
+				w.WriteHeader(http.StatusPartialContent)
 			}
 			resultBlob := exampleLayer[start : end+1]
 			w.Header().Set("Content-Length", strconv.Itoa(len([]byte(resultBlob))))

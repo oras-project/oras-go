@@ -1206,8 +1206,8 @@ func TestLoadConfigs_Default_DockerFirst(t *testing.T) {
 	if fileAuth(t, filepath.Join(tmp, ".config", "containers", "auth.json"), "put.example.com") != "" {
 		t.Error("default Put should not write auth.json")
 	}
-	if err := store.Delete(context.Background(), host); err != nil {
-		t.Fatal(err)
+	if err := store.Delete(context.Background(), host); !errors.Is(err, credentials.ErrCredentialsRemain) {
+		t.Errorf("default Delete error = %v, want ErrCredentialsRemain", err)
 	}
 	if fileAuth(t, filepath.Join(tmp, "docker", "config.json"), host) != "" {
 		t.Error("default Delete should clear Docker")
@@ -1916,7 +1916,7 @@ func TestConfigs_CredentialStore_SourceOrder(t *testing.T) {
 		{"auth.json docker.io key, prefer", map[string]string{"other.example.com": "docker"}, map[string]string{"docker.io": "authjson"}, true, dockerHub, "authjson"},
 		{"auth.json docker.io key, Docker server address, default", map[string]string{dockerHubKey: "docker"}, map[string]string{"docker.io": "authjson"}, false, dockerHub, "docker"},
 		{"auth.json docker.io key, Docker server address, prefer", map[string]string{dockerHubKey: "docker"}, map[string]string{"docker.io": "authjson"}, true, dockerHub, "authjson"},
-		{"auth.json both Docker Hub keys", nil, map[string]string{dockerHubKey: "address", "docker.io": "alias"}, false, dockerHub, "address"},
+		{"auth.json both Docker Hub keys", nil, map[string]string{dockerHubKey: "address", "docker.io": "alias"}, false, dockerHub, "alias"},
 		{"auth.json empty docker.io key", nil, map[string]string{"docker.io": ""}, false, dockerHub, ""},
 		{"Docker docker.io key", map[string]string{"docker.io": "docker"}, nil, false, dockerHub, ""},
 		{"ipv6 host in both, default, repository", map[string]string{"[::1]:5000": "docker"}, map[string]string{"[::1]:5000/demo": "authns"}, false, properties.Resource{Registry: "[::1]:5000", Path: "demo/private"}, "docker"},
@@ -2022,8 +2022,12 @@ func TestConfigs_CredentialStore_SourceOrder_PutDelete(t *testing.T) {
 			}
 
 			for _, key := range []string{host, host + "/demo"} {
-				if err := store.Delete(ctx, key); err != nil {
+				err := store.Delete(ctx, key)
+				if prefer && err != nil {
 					t.Fatal(err)
+				}
+				if !prefer && !errors.Is(err, credentials.ErrCredentialsRemain) {
+					t.Errorf("default Delete(%s) error = %v, want ErrCredentialsRemain", key, err)
 				}
 				inDocker, inAuth := fileAuth(t, dockerPath, key) != "", fileAuth(t, authPath, key) != ""
 				if inDocker {

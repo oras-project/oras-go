@@ -92,6 +92,9 @@ func TestBlobStore_UnsafePush_Errors(t *testing.T) {
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("UnsafePush() error = %v, want %v", err, tt.wantErr)
 			}
+			if strings.HasPrefix(err.Error(), ":") {
+				t.Errorf("UnsafePush() error = %q, starts with an empty digest", err)
+			}
 			if got.Digest != "" || got.Size != 0 {
 				t.Errorf("UnsafePush() desc = %+v, want empty", got)
 			}
@@ -494,6 +497,42 @@ func TestBlobStore_UnsafePush_RaisedChunkMinimum(t *testing.T) {
 	// blob must use the open session rather than fall back to monolithic push.
 	if reg.cancelled || !slices.Equal(reg.methodSequence(), []string{http.MethodPost, http.MethodPatch, http.MethodPut}) {
 		t.Errorf("unexpected methods: %v, canceled = %v", reg.methodSequence(), reg.cancelled)
+	}
+}
+
+func TestBlobStore_UnsafePush_ChunkMinimumAboveLimit(t *testing.T) {
+	const minimum = 2 * maxChunkMinLength
+	reg := &chunkedUploadRegistry{t: t, minChunkLength: minimum}
+	srv := httptest.NewServer(reg.handler())
+	defer srv.Close()
+	repo := newChunkedTestRepo(t, srv, 1024)
+	blob := strings.Repeat("a", 4096)
+	expected := ocispec.Descriptor{MediaType: "application/octet-stream", Size: -1}
+
+	_, err := repo.UnsafePush(context.Background(), expected, strings.NewReader(blob))
+	if err == nil {
+		t.Fatal("UnsafePush() error = nil, want a chunk size error")
+	}
+	want := fmt.Sprintf("application/octet-stream: advertised minimum chunk size %d exceeds limit %d: set MaxChunkSize to at least %d to push in chunks", minimum, maxChunkMinLength, minimum)
+	if err.Error() != want {
+		t.Errorf("UnsafePush() error = %q, want %q", err, want)
+	}
+	assertChunkMinLengthError(t, err, minimum, maxChunkMinLength)
+	if !reg.cancelled || !slices.Equal(reg.methodSequence(), []string{http.MethodPost, http.MethodDelete}) {
+		t.Errorf("unexpected methods: %v, canceled = %v", reg.methodSequence(), reg.cancelled)
+	}
+}
+
+// assertChunkMinLengthError checks that err wraps a ChunkMinLengthError with the
+// given fields.
+func assertChunkMinLengthError(t *testing.T, err error, minLength, limit int64) {
+	t.Helper()
+	var got *ChunkMinLengthError
+	if !errors.As(err, &got) {
+		t.Fatalf("error = %v, want a ChunkMinLengthError", err)
+	}
+	if want := (ChunkMinLengthError{MinLength: minLength, Limit: limit}); *got != want {
+		t.Errorf("ChunkMinLengthError = %+v, want %+v", *got, want)
 	}
 }
 

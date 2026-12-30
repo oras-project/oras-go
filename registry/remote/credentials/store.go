@@ -30,6 +30,11 @@ import (
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/dockerhub"
 )
 
+// ErrCredentialsRemain is returned by Delete when the credentials were removed
+// from the primary store, but a read-only fallback store still provides
+// credentials for the same server address.
+var ErrCredentialsRemain = errors.New("credentials remain in a fallback store")
+
 // ConfigFile is the interface for a Docker configuration file that provides
 // credential storage capabilities. It is implemented by [config.Config] from
 // the config package.
@@ -130,13 +135,16 @@ type StoreOptions struct {
 	// containers-auth.json (Podman/Buildah). When false (default), exact
 	// hostname matching is used, as in Docker config.json.
 	//
-	// This only affects credential lookup in the plaintext file store. A
-	// credential helper is always selected by nearest configured parent, and
-	// the selected helper and native stores are always keyed by the exact
-	// server address, regardless of this option.
+	// Except for Docker Hub, this only affects credential lookup in the
+	// plaintext file store. A credential helper is always selected by nearest
+	// configured parent, and the selected helper and native stores are always
+	// keyed by the exact server address, regardless of this option.
 	//
-	// For Docker Hub, the lookup falls back to the "docker.io" entry, so
-	// deleting the Docker Hub credential removes that entry as well.
+	// For Docker Hub, the plaintext file store uses the "docker.io" key, as
+	// Podman does. An entry under "https://index.docker.io/v1/" is still read
+	// if there is no "docker.io" credential. Saving the Docker Hub credential
+	// replaces both entries with a single "docker.io" one, and deleting it
+	// removes both.
 	//
 	// It also makes the store authoritative for namespace matching, reported
 	// through [NamespaceMatcher]: a key that is present but holds no

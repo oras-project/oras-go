@@ -28,7 +28,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/oras-project/oras-go/v3/registry/remote/internal/dockerhub"
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/ioutil"
 )
 
@@ -239,9 +238,6 @@ func (cfg *Config) GetAuthConfig(serverAddress string) (AuthConfig, error) {
 //
 // A lookup for "registry.example.com/namespace/repo" would match the first,
 // while "registry.example.com/namespace/other" would match the second.
-//
-// A lookup for [dockerhub.ServerAddress] with no match falls back to
-// [dockerhub.Registry].
 func (cfg *Config) GetAuthConfigHierarchical(serverAddress string) (AuthConfig, error) {
 	cfg.rwLock.RLock()
 	defer cfg.rwLock.RUnlock()
@@ -278,13 +274,6 @@ func (cfg *Config) GetAuthConfigHierarchical(serverAddress string) (AuthConfig, 
 		if len(addr) > len(bestMatch) || (len(addr) == len(bestMatch) && addr < bestMatch) {
 			bestMatch = addr
 			bestAuthBytes = auth
-		}
-	}
-
-	if bestMatch == "" && dockerhub.IsServerAddress(serverAddress) {
-		if keys := matchingAuthKeys(cfg.authsCache, dockerhub.Registry); len(keys) > 0 {
-			bestMatch = keys[0]
-			bestAuthBytes = cfg.authsCache[bestMatch]
 		}
 	}
 

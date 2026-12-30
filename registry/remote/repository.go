@@ -31,6 +31,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	specs "github.com/opencontainers/image-spec/specs-go"
@@ -194,9 +195,11 @@ type Repository struct {
 	// registry does not support it), the push transparently falls back to a
 	// monolithic upload before any content is consumed.
 	//
-	// MaxChunkSize applies to [Repository.Push] only. Blob mount falls back to a
-	// monolithic upload when the registry does not implement the mount endpoint,
-	// regardless of this setting.
+	// MaxChunkSize also sets the chunk size of [Repository.UnsafePush] and
+	// [Repository.NewBlobUpload], which use 8 MiB by default and do not fall back
+	// to a monolithic upload. It does not apply to blob mount, which falls back
+	// to a monolithic upload when the registry does not implement the mount
+	// endpoint.
 	//
 	// Reference: https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#pushing-a-blob-in-chunks
 	MaxChunkSize int64
@@ -538,6 +541,14 @@ func (r *Repository) Push(ctx context.Context, expected ocispec.Descriptor, cont
 // buffered and verified up to [Registry.MaxMetadataBytes] before the PUT and
 // indexed for referrers as with Push; other content is pushed as a blob,
 // bounded by [Repository.MaxUnsafePushBytes].
+//
+// A blob larger than the effective [Repository.MaxChunkSize] (8 MiB if chunking
+// is not configured) is pushed in chunks. Unlike Push, it cannot fall back to a
+// monolithic upload, so the push fails if the registry does not support chunked
+// uploads, or advertises an OCI-Chunk-Min-Length above both 32 MiB and the
+// effective MaxChunkSize. In the latter case, the error wraps a
+// [ChunkMinLengthError]; set MaxChunkSize to at least the advertised minimum. Up
+// to about twice the chunk size is held in memory.
 func (r *Repository) UnsafePush(ctx context.Context, expected ocispec.Descriptor, content io.Reader) (ocispec.Descriptor, error) {
 	if isManifest(r.manifestMediaTypes(), expected) {
 		return r.manifests().UnsafePush(ctx, expected, content)
@@ -824,7 +835,7 @@ func (r *Repository) tags(ctx context.Context, last string, fn func(tags []strin
 	}
 	lr := limitReader(resp.Body, r.maxMetadataBytes())
 	if err := json.NewDecoder(lr).Decode(&page); err != nil {
-		return "", fmt.Errorf("%s %q: failed to decode response: %w", resp.Request.Method, resp.Request.URL, err)
+		return "", &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf("failed to decode response: %w", err)}
 	}
 	if err := fn(page.Tags); err != nil {
 		return "", err
@@ -966,7 +977,7 @@ func (r *Repository) referrersPageByAPI(ctx context.Context, artifactType string
 	var index ocispec.Index
 	lr := limitReader(resp.Body, r.maxMetadataBytes())
 	if err := json.NewDecoder(lr).Decode(&index); err != nil {
-		return "", fmt.Errorf("%s %q: failed to decode response: %w", resp.Request.Method, resp.Request.URL, err)
+		return "", &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf("failed to decode response: %w", err)}
 	}
 
 	referrers := index.Manifests
@@ -1178,7 +1189,7 @@ func (s *blobStore) fetch(ctx context.Context, target ocispec.Descriptor) (rc io
 	switch resp.StatusCode {
 	case http.StatusOK:
 		if size := resp.ContentLength; size != -1 && size != target.Size {
-			return nil, fmt.Errorf("%s %q: mismatch Content-Length", resp.Request.Method, resp.Request.URL)
+			return nil, &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: errors.New("mismatch Content-Length")}
 		}
 		if err := verifyPullDigestHeader(resp, target.Digest); err != nil {
 			return nil, err
@@ -1248,14 +1259,14 @@ func (s *blobStore) fetchAt(ctx context.Context, target ocispec.Descriptor, offs
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
 		if err := httputil.CheckPartialContentRange(resp.Header.Get("Content-Range"), offset, target.Size); err != nil {
-			return nil, fmt.Errorf("%s %q: %w: %w", resp.Request.Method, resp.Request.URL, errdef.ErrRangeNotSupported, err)
+			return nil, &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf("%w: %w", errdef.ErrRangeNotSupported, err)}
 		}
 		if err := verifyPullDigestHeader(resp, target.Digest); err != nil {
 			return nil, err
 		}
 		return httputil.NewReadSeekCloserAt(s.repo.client(), req, resp.Body, target.Size, offset), nil
 	case http.StatusOK:
-		return nil, fmt.Errorf("%s %q: %w: registry ignored Range request", resp.Request.Method, resp.Request.URL, errdef.ErrRangeNotSupported)
+		return nil, &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf("%w: registry ignored Range request", errdef.ErrRangeNotSupported)}
 	case http.StatusRequestedRangeNotSatisfiable:
 		// offset is within target.Size, so the range itself is valid
 		return nil, fmt.Errorf("%w: %w", errdef.ErrRangeNotSupported, errutil.ParseErrorResponse(resp))
@@ -1778,7 +1789,7 @@ func generateBlobDescriptor(resp *http.Response, refDigest digest.Digest) (ocisp
 
 	size := resp.ContentLength
 	if size == -1 {
-		return ocispec.Descriptor{}, fmt.Errorf("%s %q: unknown response Content-Length", resp.Request.Method, resp.Request.URL)
+		return ocispec.Descriptor{}, &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: errors.New("unknown response Content-Length")}
 	}
 
 	if err := verifyPullDigestHeader(resp, refDigest); err != nil {
@@ -1845,10 +1856,10 @@ func (s *manifestStore) fetch(ctx context.Context, target ocispec.Descriptor) (r
 	}
 	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil {
-		return nil, fmt.Errorf("%s %q: invalid response Content-Type: %w", resp.Request.Method, resp.Request.URL, err)
+		return nil, &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf("invalid response Content-Type: %w", err)}
 	}
 	if mediaType != target.MediaType {
-		return nil, fmt.Errorf("%s %q: mismatch response Content-Type %q: expect %q", resp.Request.Method, resp.Request.URL, mediaType, target.MediaType)
+		return nil, &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf("mismatch response Content-Type %q: expect %q", mediaType, target.MediaType)}
 	}
 	// Content-Length is not validated here because some registries (e.g. Harbor)
 	// return different values between HEAD (used by Resolve) and GET responses,
@@ -1915,42 +1926,86 @@ func (s *manifestStore) deleteWithIndexing(ctx context.Context, target ocispec.D
 		if err != nil {
 			return err
 		}
-		if err := s.indexReferrersForDelete(ctx, target, manifestJSON); err != nil {
-			return err
+		indexed, err := s.indexReferrersForDelete(ctx, target, manifestJSON)
+		if err == nil {
+			err = s.repo.delete(ctx, target, true)
 		}
+		if err != nil && indexed {
+			// the referrers index no longer lists a manifest that may still be
+			// in the registry
+			if restoreErr := s.restoreReferrer(ctx, target, manifestJSON); restoreErr != nil {
+				return fmt.Errorf("%w; failed to restore %s in the referrers index: %w", err, target.Digest, restoreErr)
+			}
+		}
+		return err
 	}
 
 	return s.repo.delete(ctx, target, true)
 }
 
+// restoreReferrer adds desc back to the referrers index of its subject after
+// the deletion of desc failed, unless the registry no longer has desc.
+//
+// The referrers index is updated before the manifest is deleted, so that it
+// never lists a missing manifest. If the registry then refuses the deletion,
+// for example since deletion is disabled or not permitted, the manifest would
+// be left out of the referrers of its subject although it was not deleted.
+func (s *manifestStore) restoreReferrer(ctx context.Context, desc ocispec.Descriptor, manifestJSON []byte) error {
+	// Detach from ctx: cancellation or deadline expiry is a common reason for
+	// the deletion to fail.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+
+	exists, err := s.exists(ctx, desc)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		// the manifest is gone, for example since only the response was lost
+		return nil
+	}
+	subject, referrer, err := parseReferrer(desc, manifestJSON)
+	if err != nil || subject == nil {
+		return err
+	}
+	err = s.updateReferrersIndex(ctx, *subject, referrerChange{referrer, referrerOperationAdd})
+	if isReferrersIndexDeleteError(err) {
+		// the referrer is restored, and only the replaced index is left over
+		return nil
+	}
+	return err
+}
+
 // indexReferrersForDelete indexes referrers for manifests with a subject field
-// on manifest delete.
+// on manifest delete. It reports whether the updated referrers index is in
+// place, which is also the case if only the replaced index was not deleted.
 //
 // References:
 //   - Latest spec: https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#deleting-manifests
 //   - Compatible spec: https://github.com/opencontainers/distribution-spec/blob/v1.1.0-rc1/spec.md#deleting-manifests
-func (s *manifestStore) indexReferrersForDelete(ctx context.Context, desc ocispec.Descriptor, manifestJSON []byte) error {
+func (s *manifestStore) indexReferrersForDelete(ctx context.Context, desc ocispec.Descriptor, manifestJSON []byte) (bool, error) {
 	var manifest struct {
 		Subject *ocispec.Descriptor `json:"subject"`
 	}
 	if err := json.Unmarshal(manifestJSON, &manifest); err != nil {
-		return fmt.Errorf("failed to decode manifest: %s: %s: %w", desc.Digest, desc.MediaType, err)
+		return false, fmt.Errorf("failed to decode manifest: %s: %s: %w", desc.Digest, desc.MediaType, err)
 	}
 	if manifest.Subject == nil {
 		// no subject, no indexing needed
-		return nil
+		return false, nil
 	}
 
 	subject := *manifest.Subject
 	ok, err := s.repo.pingReferrers(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if ok {
 		// referrers API is available, no client-side indexing needed
-		return nil
+		return false, nil
 	}
-	return s.updateReferrersIndex(ctx, subject, referrerChange{desc, referrerOperationRemove})
+	err = s.updateReferrersIndex(ctx, subject, referrerChange{desc, referrerOperationRemove})
+	return err == nil || isReferrersIndexDeleteError(err), err
 }
 
 // Resolve resolves a reference to a descriptor.
@@ -2319,30 +2374,41 @@ func (s *manifestStore) pushWithIndexing(ctx context.Context, expected ocispec.D
 //   - Latest spec: https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#pushing-manifests-with-subject
 //   - Compatible spec: https://github.com/opencontainers/distribution-spec/blob/v1.1.0-rc1/spec.md#pushing-manifests-with-subject
 func (s *manifestStore) indexReferrersForPush(ctx context.Context, desc ocispec.Descriptor, manifestJSON []byte) error {
-	var subject ocispec.Descriptor
+	subject, referrer, err := parseReferrer(desc, manifestJSON)
+	if err != nil {
+		return err
+	}
+	if subject == nil {
+		// no subject, no indexing needed
+		return nil
+	}
+
+	// if the manifest has a subject but the remote registry does not process it,
+	// it means that the Referrers API is not supported by the registry.
+	s.repo.SetReferrersCapability(false)
+	return s.updateReferrersIndex(ctx, *subject, referrerChange{referrer, referrerOperationAdd})
+}
+
+// parseReferrer returns the subject of the manifest identified by desc, and
+// desc with the artifact type and the annotations it has in a referrers index.
+// The subject is nil if the manifest has none.
+func parseReferrer(desc ocispec.Descriptor, manifestJSON []byte) (*ocispec.Descriptor, ocispec.Descriptor, error) {
+	var subject *ocispec.Descriptor
 	switch desc.MediaType {
 	case spec.MediaTypeArtifactManifest:
 		var manifest spec.Artifact
 		if err := json.Unmarshal(manifestJSON, &manifest); err != nil {
-			return fmt.Errorf("failed to decode manifest: %s: %s: %w", desc.Digest, desc.MediaType, err)
+			return nil, ocispec.Descriptor{}, fmt.Errorf("failed to decode manifest: %s: %s: %w", desc.Digest, desc.MediaType, err)
 		}
-		if manifest.Subject == nil {
-			// no subject, no indexing needed
-			return nil
-		}
-		subject = *manifest.Subject
+		subject = manifest.Subject
 		desc.ArtifactType = manifest.ArtifactType
 		desc.Annotations = manifest.Annotations
 	case ocispec.MediaTypeImageManifest:
 		var manifest ocispec.Manifest
 		if err := json.Unmarshal(manifestJSON, &manifest); err != nil {
-			return fmt.Errorf("failed to decode manifest: %s: %s: %w", desc.Digest, desc.MediaType, err)
+			return nil, ocispec.Descriptor{}, fmt.Errorf("failed to decode manifest: %s: %s: %w", desc.Digest, desc.MediaType, err)
 		}
-		if manifest.Subject == nil {
-			// no subject, no indexing needed
-			return nil
-		}
-		subject = *manifest.Subject
+		subject = manifest.Subject
 		desc.ArtifactType = manifest.ArtifactType
 		if desc.ArtifactType == "" {
 			desc.ArtifactType = manifest.Config.MediaType
@@ -2351,23 +2417,13 @@ func (s *manifestStore) indexReferrersForPush(ctx context.Context, desc ocispec.
 	case ocispec.MediaTypeImageIndex:
 		var manifest ocispec.Index
 		if err := json.Unmarshal(manifestJSON, &manifest); err != nil {
-			return fmt.Errorf("failed to decode manifest: %s: %s: %w", desc.Digest, desc.MediaType, err)
+			return nil, ocispec.Descriptor{}, fmt.Errorf("failed to decode manifest: %s: %s: %w", desc.Digest, desc.MediaType, err)
 		}
-		if manifest.Subject == nil {
-			// no subject, no indexing needed
-			return nil
-		}
-		subject = *manifest.Subject
+		subject = manifest.Subject
 		desc.ArtifactType = manifest.ArtifactType
 		desc.Annotations = manifest.Annotations
-	default:
-		return nil
 	}
-
-	// if the manifest has a subject but the remote registry does not process it,
-	// it means that the Referrers API is not supported by the registry.
-	s.repo.SetReferrersCapability(false)
-	return s.updateReferrersIndex(ctx, subject, referrerChange{desc, referrerOperationAdd})
+	return subject, desc, nil
 }
 
 // updateReferrersIndex updates the referrers index for desc referencing subject
@@ -2453,21 +2509,12 @@ func (s *manifestStore) generateDescriptor(resp *http.Response, ref properties.R
 	// 1. Validate Content-Type
 	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil {
-		return ocispec.Descriptor{}, fmt.Errorf(
-			"%s %q: invalid response `Content-Type` header; %w",
-			resp.Request.Method,
-			resp.Request.URL,
-			err,
-		)
+		return ocispec.Descriptor{}, &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf("invalid response `Content-Type` header; %w", err)}
 	}
 
 	// 2. Validate Size
 	if resp.ContentLength == -1 {
-		return ocispec.Descriptor{}, fmt.Errorf(
-			"%s %q: unknown response Content-Length",
-			resp.Request.Method,
-			resp.Request.URL,
-		)
+		return ocispec.Descriptor{}, &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: errors.New("unknown response Content-Length")}
 	}
 
 	// 3. Validate Client Reference
@@ -2479,7 +2526,7 @@ func (s *manifestStore) generateDescriptor(resp *http.Response, ref properties.R
 	// algorithm before issuing a request; this keeps the check for any other
 	// caller and matches the pull verification below.
 	if err := checkDigestAlgorithm(digestSourceReference, refDigest); err != nil {
-		return ocispec.Descriptor{}, fmt.Errorf("%s %q: %w", resp.Request.Method, resp.Request.URL, err)
+		return ocispec.Descriptor{}, &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: err}
 	}
 
 	// 4. Validate Server Digest (if present)
@@ -2488,16 +2535,14 @@ func (s *manifestStore) generateDescriptor(resp *http.Response, ref properties.R
 		serverHeaderDigest, err = parseSupportedDigest(digestSourceHeader, serverHeaderDigestStr)
 		if err != nil {
 			if errors.Is(err, errdef.ErrUnsupported) {
-				return ocispec.Descriptor{}, fmt.Errorf("%s %q: %w", resp.Request.Method, resp.Request.URL, err)
+				return ocispec.Descriptor{}, &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: err}
 			}
-			return ocispec.Descriptor{}, fmt.Errorf(
-				"%s %q: invalid response header value: `%s: %s`; %w",
-				resp.Request.Method,
-				resp.Request.URL,
+			return ocispec.Descriptor{}, &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf(
+				"invalid response header value: `%s: %s`; %w",
 				headerDockerContentDigest,
 				serverHeaderDigestStr,
 				err,
-			)
+			)}
 		}
 	}
 
@@ -2542,13 +2587,12 @@ func (s *manifestStore) generateDescriptor(resp *http.Response, ref properties.R
 		contentDigest = refDigest
 	}
 	if len(refDigest) > 0 && refDigest != contentDigest {
-		return ocispec.Descriptor{}, fmt.Errorf(
-			"%s %q: invalid response; digest mismatch in %s: received %q when expecting %q; %w",
-			resp.Request.Method, resp.Request.URL,
+		return ocispec.Descriptor{}, &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf(
+			"invalid response; digest mismatch in %s: received %q when expecting %q; %w",
 			headerDockerContentDigest, contentDigest,
 			refDigest,
 			content.ErrMismatchedDigest,
-		)
+		)}
 	}
 
 	// 6. Finally, if we made it this far, then all is good; return.
@@ -2574,14 +2618,14 @@ func (s *manifestStore) generateDescriptor(resp *http.Response, ref properties.R
 // rejected with errdef.ErrUnsupported.
 func (s *manifestStore) verifyPullContentDigest(resp *http.Response, expected digest.Digest) error {
 	if err := checkDigestAlgorithm(digestSourceReference, expected); err != nil {
-		return fmt.Errorf("%s %q: %w", resp.Request.Method, resp.Request.URL, err)
+		return &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: err}
 	}
 	// checkDigestAlgorithm leaves a malformed digest to the caller, but a
 	// descriptor passed to Fetch may come unparsed from a registry, for example
 	// a referrer. go-digest panics on Algorithm and Verifier when the digest
 	// has no "algorithm:" prefix, so reject that format here.
 	if err := expected.Validate(); errors.Is(err, digest.ErrDigestInvalidFormat) {
-		return fmt.Errorf("%s %q: invalid digest %q: %w", resp.Request.Method, resp.Request.URL, expected, err)
+		return &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf("invalid digest %q: %w", expected, err)}
 	}
 	headerStr := resp.Header.Get(headerDockerContentDigest)
 	if headerStr == "" {
@@ -2597,17 +2641,17 @@ func (s *manifestStore) verifyPullContentDigest(resp *http.Response, expected di
 	defer resp.Body.Close()
 	body, err := io.ReadAll(limitReader(resp.Body, s.repo.maxMetadataBytes()))
 	if err != nil {
-		return fmt.Errorf("%s %q: failed to read response body: %w", resp.Request.Method, resp.Request.URL, err)
+		return &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf("failed to read response body: %w", err)}
 	}
 	var extra [1]byte
 	if n, err := io.ReadFull(resp.Body, extra[:]); n > 0 {
-		return fmt.Errorf("%s %q: %w", resp.Request.Method, resp.Request.URL, errdef.ErrSizeExceedsLimit)
+		return &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: errdef.ErrSizeExceedsLimit}
 	} else if err != nil && err != io.EOF {
-		return fmt.Errorf("%s %q: failed to read response body: %w", resp.Request.Method, resp.Request.URL, err)
+		return &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf("failed to read response body: %w", err)}
 	}
 	if actual := expected.Algorithm().FromBytes(body); actual != expected {
-		return fmt.Errorf("%s %q: invalid response; content digest mismatch: received %q when expecting %q; %w",
-			resp.Request.Method, resp.Request.URL, actual, expected, content.ErrMismatchedDigest)
+		return &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf("invalid response; content digest mismatch: received %q when expecting %q; %w",
+			actual, expected, content.ErrMismatchedDigest)}
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	return nil
@@ -2643,8 +2687,11 @@ func (v *verifyReadCloser) Read(p []byte) (int, error) {
 	if err == io.EOF && !v.checked {
 		v.checked = true
 		if !v.verifier.Verified() {
-			return n, fmt.Errorf("%s %q: invalid response; content digest mismatch: expecting %q; %w",
-				v.method, v.url, v.expected, content.ErrMismatchedDigest)
+			return n, &errcode.RequestError{
+				Method: v.method,
+				URL:    v.url,
+				Err:    fmt.Errorf("invalid response; content digest mismatch: expecting %q; %w", v.expected, content.ErrMismatchedDigest),
+			}
 		}
 	}
 	return n, err
@@ -2658,14 +2705,14 @@ func calculateDigestFromResponse(resp *http.Response, maxMetadataBytes int64, al
 	body := limitReader(resp.Body, maxMetadataBytes)
 	content, err := io.ReadAll(body)
 	if err != nil {
-		return "", fmt.Errorf("%s %q: failed to read response body: %w", resp.Request.Method, resp.Request.URL, err)
+		return "", &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf("failed to read response body: %w", err)}
 	}
 	// the digest of a truncated body would describe different content
 	var extra [1]byte
 	if n, err := io.ReadFull(resp.Body, extra[:]); n > 0 {
-		return "", fmt.Errorf("%s %q: %w", resp.Request.Method, resp.Request.URL, errdef.ErrSizeExceedsLimit)
+		return "", &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: errdef.ErrSizeExceedsLimit}
 	} else if err != nil && err != io.EOF {
-		return "", fmt.Errorf("%s %q: failed to read response body: %w", resp.Request.Method, resp.Request.URL, err)
+		return "", &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf("failed to read response body: %w", err)}
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(content))
 
@@ -2690,21 +2737,22 @@ func verifyContentDigest(resp *http.Response, expected digest.Digest) error {
 	contentDigest, err := parseSupportedDigest(digestSourceHeader, digestStr)
 	if err != nil {
 		if errors.Is(err, errdef.ErrUnsupported) {
-			return fmt.Errorf("%s %q: %w", resp.Request.Method, resp.Request.URL, err)
+			return &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: err}
 		}
-		return fmt.Errorf(
-			"%s %q: invalid response header: `%s: %s`",
-			resp.Request.Method, resp.Request.URL,
+		return &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf(
+			"invalid response header: `%s: %s`",
 			headerDockerContentDigest, digestStr,
-		)
+		)}
 	}
 
 	if contentDigest != expected {
-		return &digestHeaderMismatchError{
-			method:   resp.Request.Method,
-			url:      resp.Request.URL,
-			received: contentDigest,
-			expected: expected,
+		return &errcode.RequestError{
+			Method: resp.Request.Method,
+			URL:    resp.Request.URL,
+			Err: &digestHeaderMismatchError{
+				received: contentDigest,
+				expected: expected,
+			},
 		}
 	}
 
@@ -2741,9 +2789,10 @@ func verifyPushContentDigest(resp *http.Response, expected digest.Digest, pushed
 		}
 		return err
 	}
-	return fmt.Errorf("%s %q: %s: digest algorithm %q does not match requested %q: %w",
-		mismatch.method, mismatch.url, digestSourceHeader,
-		mismatch.received.Algorithm(), expected.Algorithm(), errdef.ErrUnsupported)
+	return &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf(
+		"%s: digest algorithm %q does not match requested %q: %w",
+		digestSourceHeader, mismatch.received.Algorithm(), expected.Algorithm(), errdef.ErrUnsupported,
+	)}
 }
 
 // digestHeaderMismatchError is returned by [verifyContentDigest] when the
@@ -2753,16 +2802,17 @@ func verifyPushContentDigest(resp *http.Response, expected digest.Digest, pushed
 // and delete the registry is disagreeing about content the client sent, not
 // serving bad content. Pull paths add the sentinel through
 // [verifyPullDigestHeader].
+//
+// [verifyContentDigest] returns it inside an [errcode.RequestError], which
+// carries the request line.
 type digestHeaderMismatchError struct {
-	method   string
-	url      *url.URL
 	received digest.Digest
 	expected digest.Digest
 }
 
 func (e *digestHeaderMismatchError) Error() string {
-	return fmt.Sprintf("%s %q: invalid response; digest mismatch in %s: received %q when expecting %q",
-		e.method, e.url, headerDockerContentDigest, e.received, e.expected)
+	return fmt.Sprintf("invalid response; digest mismatch in %s: received %q when expecting %q",
+		headerDockerContentDigest, e.received, e.expected)
 }
 
 // verifyPullDigestHeader is [verifyContentDigest] for pull paths: a digest
@@ -2773,7 +2823,7 @@ func verifyPullDigestHeader(resp *http.Response, expected digest.Digest) error {
 	err := verifyContentDigest(resp, expected)
 	var mismatch *digestHeaderMismatchError
 	if errors.As(err, &mismatch) {
-		return fmt.Errorf("%w; %w", err, content.ErrMismatchedDigest)
+		return &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf("%w; %w", mismatch, content.ErrMismatchedDigest)}
 	}
 	return err
 }

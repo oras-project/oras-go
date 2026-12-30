@@ -32,6 +32,28 @@ import (
 	"github.com/oras-project/oras-go/v3/errdef"
 )
 
+func TestUnsafePushName(t *testing.T) {
+	const mediaType = "application/octet-stream"
+	dgst := digest.FromString("foobar")
+	tests := []struct {
+		name     string
+		expected ocispec.Descriptor
+		want     string
+	}{
+		{"digest and media type", ocispec.Descriptor{Digest: dgst, MediaType: mediaType}, dgst.String() + ": " + mediaType},
+		{"no digest", ocispec.Descriptor{MediaType: mediaType}, mediaType},
+		{"no media type", ocispec.Descriptor{Digest: dgst}, dgst.String()},
+		{"neither", ocispec.Descriptor{}, "unknown content"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := UnsafePushName(tt.expected); got != tt.want {
+				t.Errorf("UnsafePushName() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestCopyUnsafe(t *testing.T) {
 	fail := errors.New("I/O failed")
 	tests := []struct {

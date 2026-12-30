@@ -54,7 +54,7 @@ func (s *manifestStore) UnsafePush(ctx context.Context, expected ocispec.Descrip
 		return ocispec.Descriptor{}, err
 	}
 	if !isManifest(s.repo.manifestMediaTypes(), expected) {
-		return ocispec.Descriptor{}, fmt.Errorf("%s: %s: %w", expected.Digest, expected.MediaType, errdef.ErrInvalidMediaType)
+		return ocispec.Descriptor{}, fmt.Errorf("%s: %w", ioutil.UnsafePushName(expected), errdef.ErrInvalidMediaType)
 	}
 	// Validation deliberately precedes context and policy checks, since a policy
 	// verifier may call back into the registry even for invalid input.
