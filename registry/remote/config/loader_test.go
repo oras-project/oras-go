@@ -1886,6 +1886,8 @@ func TestConfigs_CredentialStore_SourceOrder(t *testing.T) {
 	const host = "reg.example.com"
 	repo := properties.Resource{Registry: host, Path: "demo/private"}
 	registry := properties.Resource{Registry: host}
+	const dockerHubKey = "https://index.docker.io/v1/"
+	dockerHub := properties.Resource{Registry: "docker.io", Path: "library/alpine"}
 	tests := []struct {
 		name     string
 		docker   map[string]string
@@ -1910,6 +1912,13 @@ func TestConfigs_CredentialStore_SourceOrder(t *testing.T) {
 		{"Docker only, repository", map[string]string{host: "docker"}, nil, false, repo, "docker"},
 		{"auth.json only, namespace", nil, map[string]string{host + "/demo": "authns", host: "authjson"}, false, repo, "authns"},
 		{"docker.io in both, default", map[string]string{"https://index.docker.io/v1/": "docker"}, map[string]string{"https://index.docker.io/v1/": "authjson"}, false, properties.Resource{Registry: "docker.io", Path: "library/alpine"}, "docker"},
+		{"auth.json docker.io key, default", map[string]string{"other.example.com": "docker"}, map[string]string{"docker.io": "authjson"}, false, dockerHub, "authjson"},
+		{"auth.json docker.io key, prefer", map[string]string{"other.example.com": "docker"}, map[string]string{"docker.io": "authjson"}, true, dockerHub, "authjson"},
+		{"auth.json docker.io key, Docker server address, default", map[string]string{dockerHubKey: "docker"}, map[string]string{"docker.io": "authjson"}, false, dockerHub, "docker"},
+		{"auth.json docker.io key, Docker server address, prefer", map[string]string{dockerHubKey: "docker"}, map[string]string{"docker.io": "authjson"}, true, dockerHub, "authjson"},
+		{"auth.json both Docker Hub keys", nil, map[string]string{dockerHubKey: "address", "docker.io": "alias"}, false, dockerHub, "address"},
+		{"auth.json empty docker.io key", nil, map[string]string{"docker.io": ""}, false, dockerHub, ""},
+		{"Docker docker.io key", map[string]string{"docker.io": "docker"}, nil, false, dockerHub, ""},
 		{"ipv6 host in both, default, repository", map[string]string{"[::1]:5000": "docker"}, map[string]string{"[::1]:5000/demo": "authns"}, false, properties.Resource{Registry: "[::1]:5000", Path: "demo/private"}, "docker"},
 	}
 	for _, tt := range tests {
@@ -2026,6 +2035,64 @@ func TestConfigs_CredentialStore_SourceOrder_PutDelete(t *testing.T) {
 				if !prefer && !inAuth {
 					t.Errorf("default Delete(%s) removed the auth.json entry, want Docker only", key)
 				}
+			}
+		})
+	}
+}
+
+func TestConfigs_CredentialStore_DockerHubLogout(t *testing.T) {
+	ctx := context.Background()
+	dockerHub := properties.Resource{Registry: "docker.io"}
+	for _, login := range []bool{false, true} {
+		t.Run(fmt.Sprintf("login=%v", login), func(t *testing.T) {
+			tmp := t.TempDir()
+			authPath := filepath.Join(tmp, "auth.json")
+			// base64("podman:pass") = cG9kbWFuOnBhc3M=
+			writeFile(t, authPath, `{"auths":{"docker.io":{"auth":"cG9kbWFuOnBhc3M="},"quay.io":{"auth":"cG9kbWFuOnBhc3M="}}}`)
+			configs, err := LoadConfigsWithOptions(LoadConfigsOptions{
+				DockerConfigPath:     filepath.Join(tmp, "none.json"),
+				ContainersAuthPath:   authPath,
+				PreferContainersAuth: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			store, err := configs.CredentialStore(credentials.StoreOptions{AllowPlaintextPut: true, IgnoreDefaultNativeStore: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			credFunc := remote.NewCredentialFunc(store)
+
+			want := credentials.Credential{Username: "podman", Password: "pass"}
+			if login {
+				want = credentials.Credential{Username: "new", Password: "pass"}
+				if err := store.Put(ctx, remote.ServerAddressFromRegistry("docker.io"), want); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cred, err := credFunc(ctx, dockerHub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cred != want {
+				t.Errorf("credential before Logout() = %+v, want %+v", cred, want)
+			}
+
+			if err := remote.Logout(ctx, store, dockerHub); err != nil {
+				t.Fatal("Logout() error =", err)
+			}
+			cred, err = credFunc(ctx, dockerHub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cred != credentials.EmptyCredential {
+				t.Errorf("credential after Logout() = %+v, want empty", cred)
+			}
+			if fileAuth(t, authPath, "docker.io") != "" {
+				t.Error("Logout() left the docker.io entry")
+			}
+			if fileAuth(t, authPath, "quay.io") == "" {
+				t.Error("Logout() removed the quay.io entry")
 			}
 		})
 	}
