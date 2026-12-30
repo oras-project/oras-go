@@ -27,6 +27,7 @@ import (
 	"github.com/oras-project/oras-go/v3/errdef"
 	"github.com/oras-project/oras-go/v3/registry"
 	"github.com/oras-project/oras-go/v3/registry/remote/auth"
+	"github.com/oras-project/oras-go/v3/registry/remote/errcode"
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/errutil"
 	"github.com/oras-project/oras-go/v3/registry/remote/policy"
 	"github.com/oras-project/oras-go/v3/registry/remote/properties"
@@ -252,7 +253,7 @@ func (r *Registry) repositories(ctx context.Context, last string, fn func(repos 
 	}
 	lr := limitReader(resp.Body, r.maxMetadataBytes())
 	if err := json.NewDecoder(lr).Decode(&page); err != nil {
-		return "", fmt.Errorf("%s %q: failed to decode response: %w", resp.Request.Method, resp.Request.URL, err)
+		return "", &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf("failed to decode response: %w", err)}
 	}
 	if err := fn(page.Repositories); err != nil {
 		return "", err
