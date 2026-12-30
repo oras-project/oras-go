@@ -100,7 +100,7 @@ func (rsc *readSeekCloser) Read(p []byte) (n int, err error) {
 			resp.Body.Close()
 			return 0, fmt.Errorf("read: %s %q: unexpected status code %d", resp.Request.Method, resp.Request.URL, resp.StatusCode)
 		}
-		if err := checkContentRange(resp.Header.Get("Content-Range"), rsc.offset, rsc.size); err != nil {
+		if err := CheckPartialContentRange(resp.Header.Get("Content-Range"), rsc.offset, rsc.size); err != nil {
 			resp.Body.Close()
 			return 0, fmt.Errorf("read: %s %q: %w", resp.Request.Method, resp.Request.URL, err)
 		}
@@ -123,12 +123,8 @@ func (rsc *readSeekCloser) Read(p []byte) (n int, err error) {
 // checkContentRange checks the Content-Range of a 206 response to a request
 // for bytes from offset to the end of content of the given size. The range
 // must start at offset and end at the last byte of the content, and a declared
-// complete length must equal size. A response without Content-Range is
-// accepted as before, since not every server sends one.
+// complete length must equal size.
 func checkContentRange(contentRange string, offset, size int64) error {
-	if contentRange == "" {
-		return nil
-	}
 	invalid := fmt.Errorf("invalid response Content-Range %q", contentRange)
 	rng, ok := strings.CutPrefix(contentRange, "bytes ")
 	if !ok {
@@ -168,8 +164,9 @@ func checkContentRange(contentRange string, offset, size int64) error {
 	return nil
 }
 
-// CheckPartialContentRange checks the Content-Range of a 206 response.
-// Unlike checkContentRange, a missing Content-Range is an error.
+// CheckPartialContentRange checks the Content-Range of a 206 response. A missing
+// Content-Range is an error: RFC 9110, section 15.3.7 requires it, and without
+// it the body cannot be matched to the requested range.
 func CheckPartialContentRange(contentRange string, offset, size int64) error {
 	if contentRange == "" {
 		return errors.New("missing Content-Range header")

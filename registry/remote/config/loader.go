@@ -336,8 +336,11 @@ func (c *Configs) PolicyEvaluator(opts ...policy.EvaluatorOption) (*policy.Evalu
 // is a hierarchical fallback. Get searches in that order: for a namespaced key
 // it walks every namespace of one store before moving to the next, returning
 // the first non-empty credential, so a registry-level and a repository-level
-// lookup prefer the same file. Put and Delete use the primary store only. The
-// returned value is the single store when only one is loaded, or else wraps
+// lookup prefer the same file. Put and Delete change the primary store only.
+// Delete then returns an error wrapping [credentials.ErrCredentialsRemain] if a
+// fallback auth.json still provides a credential for the same key. A credential
+// for a parent or child namespace is not reported. The returned value is the
+// single store when only one is loaded, or else wraps
 // [credentials.NewStoreWithFallbacks].
 //
 // When [Configs.PreferContainersAuth] is set, containers auth.json files are
@@ -356,9 +359,18 @@ func (c *Configs) CredentialStore(opts credentials.StoreOptions) (credentials.St
 	}
 	authOpts := opts
 	authOpts.Hierarchical = true
+	exactOpts := opts
+	exactOpts.Hierarchical = false
 	var authStores []credentials.Store
+	var fallbacks []authFallback
 	for _, cfg := range authCfgs {
-		authStores = append(authStores, credentials.NewStoreFromConfig(cfg, authOpts))
+		store := credentials.NewStoreFromConfig(cfg, authOpts)
+		authStores = append(authStores, store)
+		fallbacks = append(fallbacks, authFallback{
+			path:  cfg.Path(),
+			store: store,
+			exact: credentials.NewStoreFromConfig(cfg, exactOpts),
+		})
 	}
 
 	var stores []credentials.Store
@@ -382,17 +394,49 @@ func (c *Configs) CredentialStore(opts credentials.StoreOptions) (credentials.St
 	}
 	inner := credentials.NewStoreWithFallbacks(stores[0], stores[1:]...)
 	if !c.PreferContainersAuth {
-		return &sourceOrderStore{Store: inner, stores: stores}, nil
+		if c.DockerConfig == nil {
+			// The first auth.json is the primary store.
+			fallbacks = fallbacks[1:]
+		}
+		return &sourceOrderStore{Store: inner, stores: stores, fallbacks: fallbacks}, nil
 	}
 	return &credentialStore{inner: inner, stores: stores}, nil
 }
 
 // sourceOrderStore wraps the default fallback store so that a namespaced Get
-// walks every namespace of one store before moving to the next. Put and Delete
-// are forwarded to the embedded fallback store (primary only).
+// walks every namespace of one store before moving to the next. Put is forwarded
+// to the embedded fallback store (primary only). Delete also changes only the
+// primary store, but reports a credential that remains in a fallback.
 type sourceOrderStore struct {
 	credentials.Store
-	stores []credentials.Store
+	stores    []credentials.Store
+	fallbacks []authFallback
+}
+
+// authFallback is a containers auth.json that is read but never written.
+type authFallback struct {
+	path string
+	// store is the hierarchical store that Get uses. It also reads both Docker
+	// Hub keys, but a namespaced key can match a parent namespace.
+	store credentials.Store
+	// exact never matches a parent namespace. It also accepts legacy keys with
+	// a scheme, such as "https://registry.example.com", which store ignores.
+	exact credentials.Store
+}
+
+// hasCredential reports whether the auth.json provides a credential for
+// serverAddress itself, not for a parent namespace.
+func (f authFallback) hasCredential(ctx context.Context, serverAddress string) (bool, error) {
+	store := f.store
+	if strings.Contains(serverAddress, "/") && !dockerhub.IsServerAddress(serverAddress) {
+		// Only a namespaced key can match a parent.
+		store = f.exact
+	}
+	cred, err := store.Get(ctx, serverAddress)
+	if err != nil {
+		return false, err
+	}
+	return cred != credentials.EmptyCredential, nil
 }
 
 var _ credentials.NamespaceMatcher = (*sourceOrderStore)(nil)
@@ -412,6 +456,25 @@ func (s *sourceOrderStore) Get(ctx context.Context, serverAddress string) (crede
 		}
 	}
 	return credentials.EmptyCredential, nil
+}
+
+// Delete removes the credential from the primary store, then checks the
+// fallbacks. The check comes second because a fallback may use the same
+// credential helper as the primary store.
+func (s *sourceOrderStore) Delete(ctx context.Context, serverAddress string) error {
+	if err := s.Store.Delete(ctx, serverAddress); err != nil {
+		return err
+	}
+	var errs []error
+	for _, fallback := range s.fallbacks {
+		found, err := fallback.hasCredential(ctx, serverAddress)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to check %s for remaining credentials: %w", fallback.path, err))
+		} else if found {
+			errs = append(errs, fmt.Errorf("%w: %s is still available from %s", credentials.ErrCredentialsRemain, serverAddress, fallback.path))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (s *sourceOrderStore) MatchesNamespace(serverAddress string) bool {
