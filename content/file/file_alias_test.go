@@ -433,3 +433,103 @@ func TestStore_Push_SameNameAfterAdd(t *testing.T) {
 		t.Errorf("Push(alias/x.so) error = %v, want %v", err, ErrDuplicateName)
 	}
 }
+
+func TestStore_Push_UnpackedDirsThroughSymlink(t *testing.T) {
+	newStore := func(t *testing.T) (string, *Store) {
+		t.Helper()
+		workingDir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := newTestStore(t, workingDir)
+		if err := os.MkdirAll(filepath.Join(workingDir, "lib"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("lib", filepath.Join(workingDir, "lib64")); err != nil {
+			t.Skip("symlinks not available:", err)
+		}
+		return workingDir, s
+	}
+	layer := func(title, entry string) unpackLayer {
+		return newUnpackLayer(t, title, regularHeader(entry, 1))
+	}
+	push := func(t *testing.T, s *Store, l unpackLayer) {
+		t.Helper()
+		if err := s.Push(t.Context(), l.desc, bytes.NewReader(l.blob)); err != nil {
+			t.Fatalf("Push(%s) error = %v", l.desc.Annotations[ocispec.AnnotationTitle], err)
+		}
+	}
+	read := func(t *testing.T, path string) {
+		t.Helper()
+		if _, err := os.ReadFile(path); err != nil {
+			t.Fatalf("ReadFile(%s) error = %v", path, err)
+		}
+	}
+	filePush := func(t *testing.T, s *Store, title string) error {
+		t.Helper()
+		content := []byte("file")
+		desc := ocispec.Descriptor{
+			MediaType:   "test",
+			Digest:      digest.FromBytes(content),
+			Size:        int64(len(content)),
+			Annotations: map[string]string{ocispec.AnnotationTitle: title},
+		}
+		return s.Push(t.Context(), desc, bytes.NewReader(content))
+	}
+
+	t.Run("alias directory after real directory", func(t *testing.T) {
+		workingDir, s := newStore(t)
+		push(t, s, layer("lib/foo", "lib/foo/a.txt"))
+		push(t, s, layer("lib64/foo", "lib64/foo/b.txt"))
+		read(t, filepath.Join(workingDir, "lib", "foo", "a.txt"))
+		read(t, filepath.Join(workingDir, "lib", "foo", "b.txt"))
+	})
+
+	t.Run("real directory after alias directory", func(t *testing.T) {
+		workingDir, s := newStore(t)
+		push(t, s, layer("lib64/foo", "lib64/foo/b.txt"))
+		push(t, s, layer("lib/foo", "lib/foo/a.txt"))
+		read(t, filepath.Join(workingDir, "lib", "foo", "a.txt"))
+		read(t, filepath.Join(workingDir, "lib", "foo", "b.txt"))
+	})
+
+	t.Run("same name twice is rejected", func(t *testing.T) {
+		for _, title := range []string{"lib/foo", "lib64/foo"} {
+			t.Run(title, func(t *testing.T) {
+				_, s := newStore(t)
+				l := layer(title, title+"/a.txt")
+				push(t, s, l)
+				if err := s.Push(t.Context(), l.desc, bytes.NewReader(l.blob)); !errors.Is(err, ErrDuplicateName) {
+					t.Errorf("Push(%s) again error = %v, want %v", title, err, ErrDuplicateName)
+				}
+			})
+		}
+	})
+
+	t.Run("file inside an unpacked directory through the alias is rejected", func(t *testing.T) {
+		_, s := newStore(t)
+		push(t, s, layer("lib/foo", "lib/foo/a.txt"))
+		if err := filePush(t, s, "lib64/foo/extra.txt"); !errors.Is(err, ErrDuplicateName) {
+			t.Errorf("Push(lib64/foo/extra.txt) error = %v, want %v", err, ErrDuplicateName)
+		}
+	})
+
+	t.Run("failed alias overlay releases only its own reservation", func(t *testing.T) {
+		workingDir, s := newStore(t)
+		push(t, s, layer("lib/foo", "lib/foo/a.txt"))
+
+		corrupt := layer("lib64/foo", "lib64/foo/bad.txt")
+		corrupt.desc.Annotations[AnnotationDigest] = digest.FromBytes([]byte("wrong")).String()
+		if err := s.Push(t.Context(), corrupt.desc, bytes.NewReader(corrupt.blob)); err == nil {
+			t.Fatal("Push(corrupt alias overlay) error = nil, want checksum error")
+		}
+		// The first push's reservation is still in force.
+		if err := filePush(t, s, "lib/foo/extra.txt"); !errors.Is(err, ErrDuplicateName) {
+			t.Errorf("Push(lib/foo/extra.txt) error = %v, want %v", err, ErrDuplicateName)
+		}
+		// The failed push released its own name, so the alias overlay can be retried.
+		push(t, s, layer("lib64/foo", "lib64/foo/b.txt"))
+		read(t, filepath.Join(workingDir, "lib", "foo", "a.txt"))
+		read(t, filepath.Join(workingDir, "lib", "foo", "b.txt"))
+	})
+}

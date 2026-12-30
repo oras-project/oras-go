@@ -158,15 +158,16 @@ type Store struct {
 	// can leave a partially extracted directory, as other extraction errors do.
 	MaxUnpackSize int64
 
-	workingDir      string           // the working directory of the file store
-	digestAlgorithm digest.Algorithm // the algorithm for digests computed by Add
-	closed          int32            // if the store is closed - 0: false, 1: true.
-	digestToPath    sync.Map         // map[digest.Digest]string
-	nameToStatus    sync.Map         // map[string]*nameStatus
-	tmpFiles        sync.Map         // map[string]bool
-	pushedMu        sync.Mutex       // protects pushedPaths and pushedParents
-	pushedPaths     map[string]bool  // write path of pushed names -> unpacked as a directory
-	pushedParents   map[string]bool  // parents of every checked path; never removed, as an extra one only costs a full comparison
+	workingDir      string              // the working directory of the file store
+	digestAlgorithm digest.Algorithm    // the algorithm for digests computed by Add
+	closed          int32               // if the store is closed - 0: false, 1: true.
+	digestToPath    sync.Map            // map[digest.Digest]string
+	nameToStatus    sync.Map            // map[string]*nameStatus
+	tmpFiles        sync.Map            // map[string]bool
+	pushedMu        sync.Mutex          // protects pushedPaths, pushedParents and pushedNames
+	pushedPaths     map[string]bool     // write path of pushed names -> unpacked as a directory
+	pushedParents   map[string]bool     // parents of every checked path; never removed, as an extra one only costs a full comparison
+	pushedNames     map[string]struct{} // requested path of each push that reserved it
 
 	symlinksLock sync.Mutex
 	symlinks     map[string]layerSymlink // symlinks of unpacked layers by path
@@ -185,11 +186,13 @@ type layerSymlink struct {
 }
 
 // nameStatus contains a flag indicating if a name exists, the digest of its
-// content, and a RWMutex protecting them.
+// content, whether it was pushed as an unpacked directory, and a RWMutex
+// protecting them.
 type nameStatus struct {
 	sync.RWMutex
-	exists bool
-	digest digest.Digest
+	exists   bool
+	digest   digest.Digest
+	unpacked bool
 }
 
 // New creates a file store with the default options: SHA-256 digests and a
@@ -417,6 +420,8 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 		return fmt.Errorf("failed to resolve path for writing: %w", err)
 	}
 
+	unpack := dirAnnots.unpack && !s.SkipUnpack
+
 	// Check both the status of the requested path and of its canonical path.
 	// The requested path keeps the behavior of Add, which records a name as
 	// written; the canonical path catches a name that reaches the same file
@@ -439,6 +444,12 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 		if !status.exists {
 			continue
 		}
+		// Unpacked directories may overlay each other, including through a
+		// symlinked parent. A duplicate of the same requested name is rejected
+		// when the push reserves its paths.
+		if unpack && status.unpacked {
+			continue
+		}
 		if status.digest == expected.Digest {
 			return fmt.Errorf("%s: %w: %w", name, ErrDuplicateName, errdef.ErrAlreadyExists)
 		}
@@ -452,12 +463,12 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 		return fmt.Errorf("failed to resolve path for writing: %w", err)
 	}
 
-	unpack := dirAnnots.unpack && !s.SkipUnpack
 	// Reserve both the name's own path and its canonical path. The canonical
 	// path catches pushes that alias an already pushed file; the original path
 	// catches a later push of the alias itself, which would replace the symlink
 	// the earlier push resolved through.
-	if err := s.reservePushedPaths(name, unpack, originalTarget, target); err != nil {
+	added, err := s.reservePushedPaths(name, unpack, originalTarget, target)
+	if err != nil {
 		return err
 	}
 
@@ -467,7 +478,7 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 		err = s.pushFile(target, expected, content)
 	}
 	if err != nil {
-		s.releasePushedPaths(originalTarget, target)
+		s.releasePushedPaths(originalTarget, added...)
 		return err
 	}
 
@@ -475,8 +486,10 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 	// the requested path or its canonical path is a duplicate.
 	originalStatus.exists = true
 	originalStatus.digest = expected.Digest
+	originalStatus.unpacked = unpack
 	canonicalStatus.exists = true
 	canonicalStatus.digest = expected.Digest
+	canonicalStatus.unpacked = unpack
 	return nil
 }
 
@@ -484,11 +497,12 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 // contains, a path that was pushed or is being pushed, and either of the two
 // is a file. Pushes run concurrently and in any order, so such an overlap is
 // rejected even when it would not overwrite a file. Directories unpacked into
-// one another are allowed, as layers are meant to overlay each other. Otherwise
-// it records every target in the same critical section, so concurrent pushes
-// cannot both pass the check. Names that resolve to the same path are rejected
-// by status.
-func (s *Store) reservePushedPaths(name string, unpack bool, targets ...string) error {
+// one another, or over the same directory through a symlink, are allowed, as
+// layers are meant to overlay each other. Otherwise it records every target in
+// the same critical section, so concurrent pushes cannot both pass the check.
+// Names that resolve to the same path are rejected by status. The returned
+// paths are the ones this push added, so a failed push releases only them.
+func (s *Store) reservePushedPaths(name string, unpack bool, originalTarget, target string) ([]string, error) {
 	s.pushedMu.Lock()
 	defer s.pushedMu.Unlock()
 
@@ -496,9 +510,16 @@ func (s *Store) reservePushedPaths(name string, unpack bool, targets ...string) 
 		s.pushedPaths = make(map[string]bool)
 		s.pushedParents = make(map[string]bool)
 	}
+	if s.pushedNames == nil {
+		s.pushedNames = make(map[string]struct{})
+	}
+	if _, ok := s.pushedNames[originalTarget]; ok {
+		return nil, fmt.Errorf("%s: %w", name, ErrDuplicateName)
+	}
 
 	var paths []string
-	seen := make(map[string]struct{}, len(targets))
+	seen := make(map[string]struct{}, 2)
+	targets := []string{originalTarget, target}
 	for _, target := range targets {
 		if target == "" {
 			continue
@@ -514,7 +535,7 @@ func (s *Store) reservePushedPaths(name string, unpack bool, targets ...string) 
 	// partial reservation.
 	for _, target := range paths {
 		if err := s.checkPushedPathOverlap(name, target, unpack); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	// A push can reserve two paths for the same file (an alias path and its
@@ -522,17 +543,22 @@ func (s *Store) reservePushedPaths(name string, unpack bool, targets ...string) 
 	for i, a := range paths {
 		for _, b := range paths[i+1:] {
 			if isNestedPath(a, b) || isNestedPath(b, a) {
-				return fmt.Errorf("%s: overlaps %s: %w", name, b, ErrDuplicateName)
+				return nil, fmt.Errorf("%s: overlaps %s: %w", name, b, ErrDuplicateName)
 			}
 		}
 	}
+	var added []string
 	for _, target := range paths {
+		if _, ok := s.pushedPaths[target]; !ok {
+			added = append(added, target)
+			s.pushedPaths[target] = unpack
+		}
 		for path, dir := target, filepath.Dir(target); dir != path; path, dir = dir, filepath.Dir(dir) {
 			s.pushedParents[dir] = true
 		}
-		s.pushedPaths[target] = unpack
 	}
-	return nil
+	s.pushedNames[originalTarget] = struct{}{}
+	return added, nil
 }
 
 // checkPushedPathOverlap reports an overlap between target and the paths
@@ -555,11 +581,14 @@ func (s *Store) checkPushedPathOverlap(name, target string, unpack bool) error {
 	return nil
 }
 
-// releasePushedPaths removes the reservations of a push that failed.
-func (s *Store) releasePushedPaths(targets ...string) {
+// releasePushedPaths removes the name and path reservations of a push that
+// failed. targets are only the paths that push added, so a shared reservation
+// from an earlier push is kept.
+func (s *Store) releasePushedPaths(originalTarget string, targets ...string) {
 	s.pushedMu.Lock()
 	defer s.pushedMu.Unlock()
 
+	delete(s.pushedNames, originalTarget)
 	for _, target := range targets {
 		delete(s.pushedPaths, target)
 	}
