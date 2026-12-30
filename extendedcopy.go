@@ -154,8 +154,13 @@ func pushNodeWithReference(ctx context.Context, src content.ReadOnlyStorage, dst
 	}
 	defer rc.Close()
 
-	if err := dst.PushReference(ctx, node, rc, dstRef); err != nil && !errors.Is(err, errdef.ErrAlreadyExists) {
-		return newCopyError("PushReference", CopyErrorOriginDestination, node, err)
+	r, sr := wrapSourceReader(rc)
+	if err := dst.PushReference(ctx, node, r, dstRef); err != nil && !errors.Is(err, errdef.ErrAlreadyExists) {
+		origin := CopyErrorOriginDestination
+		if srcErr := sr.lastError(); srcErr != nil && errors.Is(err, srcErr) {
+			origin = CopyErrorOriginSource
+		}
+		return newCopyError("PushReference", origin, node, err)
 	}
 	return nil
 }

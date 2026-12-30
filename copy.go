@@ -468,6 +468,7 @@ func mountOrCopyNode(ctx context.Context, src content.ReadOnlyStorage, dst conte
 		// try mounting this source repository
 		var mountFailed bool
 		var contentErr error
+		var sr *sourceErrorReader
 		getContent := func() (io.ReadCloser, error) {
 			// the invocation of getContent indicates that mounting has failed
 			mountFailed = true
@@ -490,7 +491,9 @@ func mountOrCopyNode(ctx context.Context, src content.ReadOnlyStorage, dst conte
 				contentErr = newCopyError("Fetch", CopyErrorOriginSource, desc, err)
 				return nil, err
 			}
-			return rc, nil
+			var wrapped io.ReadCloser
+			wrapped, sr = wrapSourceReader(rc)
+			return wrapped, nil
 		}
 
 		// Mount or copy
@@ -515,8 +518,15 @@ func mountOrCopyNode(ctx context.Context, src content.ReadOnlyStorage, dst conte
 			}
 			if mountFailed {
 				// Mounting was declined and getContent succeeded, so the error
-				// came from uploading the content to the destination.
-				return newCopyError("Push", CopyErrorOriginDestination, desc, err)
+				// came from uploading the content to the destination, unless
+				// reading the source failed while doing so.
+				origin := CopyErrorOriginDestination
+				if sr != nil {
+					if srcErr := sr.lastError(); srcErr != nil && errors.Is(err, srcErr) {
+						origin = CopyErrorOriginSource
+					}
+				}
+				return newCopyError("Push", origin, desc, err)
 			}
 			return newCopyError("Mount", CopyErrorOriginDestination, desc, err)
 		}
@@ -549,9 +559,14 @@ func doCopyNode(ctx context.Context, src content.ReadOnlyStorage, dst content.St
 		return newCopyError("Fetch", CopyErrorOriginSource, desc, err)
 	}
 	defer rc.Close()
-	err = dst.Push(ctx, desc, rc)
+	r, sr := wrapSourceReader(rc)
+	err = dst.Push(ctx, desc, r)
 	if err != nil && !errors.Is(err, errdef.ErrAlreadyExists) {
-		return newCopyError("Push", CopyErrorOriginDestination, desc, err)
+		origin := CopyErrorOriginDestination
+		if srcErr := sr.lastError(); srcErr != nil && errors.Is(err, srcErr) {
+			origin = CopyErrorOriginSource
+		}
+		return newCopyError("Push", origin, desc, err)
 	}
 	return nil
 }
@@ -587,9 +602,14 @@ func copyCachedNodeWithReference(ctx context.Context, src *cas.Proxy, dst regist
 	}
 	defer rc.Close()
 
-	err = dst.PushReference(ctx, desc, rc, dstRef)
+	r, sr := wrapSourceReader(rc)
+	err = dst.PushReference(ctx, desc, r, dstRef)
 	if err != nil && !errors.Is(err, errdef.ErrAlreadyExists) {
-		return newCopyError("PushReference", CopyErrorOriginDestination, desc, err)
+		origin := CopyErrorOriginDestination
+		if srcErr := sr.lastError(); srcErr != nil && errors.Is(err, srcErr) {
+			origin = CopyErrorOriginSource
+		}
+		return newCopyError("PushReference", origin, desc, err)
 	}
 	return nil
 }
