@@ -308,7 +308,9 @@ func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.
 		// Create content
 		var existed bool // the path was there before this directory entry
 		switch header.Typeflag {
-		case tar.TypeReg:
+		case tar.TypeReg, tar.TypeGNUSparse:
+			// GNU tar --sparse gives a regular file with holes its own type
+			// flag. The tar reader fills in the holes.
 			err = writeFileIn(root, name, tr, header.FileInfo().Mode(), buf)
 		case tar.TypeDir:
 			_, statErr := root.Lstat(name)
@@ -377,7 +379,7 @@ func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.
 		// Restore full mode bits. header.Mode holds POSIX mode bits, so it is
 		// converted through header.FileInfo().Mode() rather than cast, the same
 		// way the entry was created above.
-		if preservePermissions && (header.Typeflag == tar.TypeReg || header.Typeflag == tar.TypeDir) {
+		if preservePermissions && (header.Typeflag == tar.TypeReg || header.Typeflag == tar.TypeGNUSparse || header.Typeflag == tar.TypeDir) {
 			if err := root.Chmod(name, header.FileInfo().Mode()); err != nil {
 				return err
 			}

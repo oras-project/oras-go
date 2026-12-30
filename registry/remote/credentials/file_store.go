@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/configfile"
@@ -38,8 +39,11 @@ type FileStore struct {
 	// credentials, as used by containers-auth.json (Podman/Buildah). When
 	// false (default), exact hostname matching is used, as in Docker
 	// config.json. Put and Delete always use the exact server address as the
-	// key, except that deleting the Docker Hub credential also removes the
-	// "docker.io" entry that Get falls back to.
+	// key, except for Docker Hub.
+	//
+	// The Docker Hub server address "https://index.docker.io/v1/" also stands
+	// for the "docker.io" key that Podman uses: Get prefers "docker.io", Put
+	// saves the credential under "docker.io" only, and Delete removes both.
 	Hierarchical bool
 
 	config ConfigFile
@@ -72,15 +76,34 @@ func newFileStore(cfg ConfigFile) *FileStore {
 
 // Get retrieves credentials from the store for the given server address.
 func (fs *FileStore) Get(_ context.Context, serverAddress string) (Credential, error) {
-	getAuthConfig := fs.config.GetAuthConfig
-	if fs.Hierarchical {
-		getAuthConfig = fs.config.GetAuthConfigHierarchical
+	for _, key := range fs.authKeys(serverAddress) {
+		getAuthConfig := fs.config.GetAuthConfig
+		if fs.Hierarchical && key == serverAddress {
+			// Any other key is an alias, which has no parent namespace.
+			getAuthConfig = fs.config.GetAuthConfigHierarchical
+		}
+		authCfg, err := getAuthConfig(key)
+		if err != nil {
+			return EmptyCredential, err
+		}
+		cred, err := NewCredential(authCfg)
+		if err != nil {
+			return EmptyCredential, err
+		}
+		if cred != EmptyCredential {
+			return cred, nil
+		}
 	}
-	authCfg, err := getAuthConfig(serverAddress)
-	if err != nil {
-		return EmptyCredential, err
+	return EmptyCredential, nil
+}
+
+// authKeys returns the auths keys that may hold the credential for
+// serverAddress, in order of preference. The first one is the key to write.
+func (fs *FileStore) authKeys(serverAddress string) []string {
+	if fs.Hierarchical && dockerhub.IsServerAddress(serverAddress) {
+		return []string{dockerhub.Registry, serverAddress}
 	}
-	return NewCredential(authCfg)
+	return []string{serverAddress}
 }
 
 // MatchesNamespace reports whether Get performs most-specific-first namespace
@@ -108,20 +131,30 @@ func (fs *FileStore) Put(_ context.Context, serverAddress string, cred Credentia
 		cred.AccessToken,
 	)
 
-	return fs.config.PutAuthConfig(serverAddress, authCfg)
+	// Save the preferred key before removing the others. If a removal fails,
+	// Get already returns the new credential.
+	keys := fs.authKeys(serverAddress)
+	if err := fs.config.PutAuthConfig(keys[0], authCfg); err != nil {
+		return err
+	}
+	for _, key := range keys[1:] {
+		if err := fs.config.DeleteAuthConfig(key); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Delete removes credentials from the store for the given server address.
 func (fs *FileStore) Delete(_ context.Context, serverAddress string) error {
-	if fs.Hierarchical && dockerhub.IsServerAddress(serverAddress) {
-		// Remove the entry that Get falls back to first. If only one of the
-		// two can be removed, Get keeps returning the same credential instead
-		// of switching to the other one.
-		if err := fs.config.DeleteAuthConfig(dockerhub.Registry); err != nil {
+	// Remove the preferred key last. If a removal fails, Get keeps returning
+	// the same credential instead of switching to another one.
+	for _, key := range slices.Backward(fs.authKeys(serverAddress)) {
+		if err := fs.config.DeleteAuthConfig(key); err != nil {
 			return err
 		}
 	}
-	return fs.config.DeleteAuthConfig(serverAddress)
+	return nil
 }
 
 // validateCredentialFormat validates the format of cred.
