@@ -3198,6 +3198,72 @@ func TestCopy_CopyError_Descriptor(t *testing.T) {
 	})
 }
 
+func TestCopy_TrailingData(t *testing.T) {
+	config := []byte("{}")
+	configDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeEmptyJSON, config)
+	manifest, err := json.Marshal(ocispec.Manifest{
+		Versioned: specs.Versioned{SchemaVersion: 2},
+		MediaType: ocispec.MediaTypeImageManifest,
+		Config:    configDesc,
+		Layers:    []ocispec.Descriptor{},
+	})
+	if err != nil {
+		t.Fatal("failed to marshal manifest:", err)
+	}
+	manifestDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, manifest)
+	const tag = "v1"
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/test/manifests/" + tag, "/v2/test/manifests/" + manifestDesc.Digest.String():
+			w.Header().Set("Content-Type", manifestDesc.MediaType)
+			w.Header().Set("Docker-Content-Digest", manifestDesc.Digest.String())
+			if r.Method == http.MethodHead {
+				w.Header().Set("Content-Length", strconv.FormatInt(manifestDesc.Size, 10))
+				return
+			}
+			// Send one more byte than the manifest has, without a Content-Length
+			// that would give it away.
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			if _, err := w.Write(append(bytes.Clone(manifest), '\n')); err != nil {
+				t.Errorf("failed to write %q: %v", r.URL, err)
+			}
+		default:
+			t.Errorf("unexpected access: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+	uri, err := url.Parse(ts.URL)
+	if err != nil {
+		t.Fatalf("invalid test http server: %v", err)
+	}
+
+	for _, srcRef := range []string{tag, manifestDesc.Digest.String()} {
+		t.Run(srcRef, func(t *testing.T) {
+			src, err := remote.NewRepository(uri.Host + "/test")
+			if err != nil {
+				t.Fatalf("NewRepository() error = %v", err)
+			}
+			src.Registry.PlainHTTP = true
+			dst := memory.New()
+
+			_, err = oras.Copy(t.Context(), src, srcRef, dst, "", oras.DefaultCopyOptions)
+			if !errors.Is(err, content.ErrTrailingData) {
+				t.Errorf("Copy() error = %v, want %v", err, content.ErrTrailingData)
+			}
+			exists, err := dst.Exists(t.Context(), manifestDesc)
+			if err != nil {
+				t.Fatal("Exists() error =", err)
+			}
+			if exists {
+				t.Error("Copy() stored a manifest with trailing data")
+			}
+		})
+	}
+}
+
 func TestCopyGraph_CopyError(t *testing.T) {
 	t.Run("src target is nil", func(t *testing.T) {
 		ctx := context.Background()

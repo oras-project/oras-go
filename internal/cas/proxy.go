@@ -17,14 +17,10 @@ package cas
 
 import (
 	"context"
-	"errors"
 	"io"
-	"sync"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3/content"
-	"github.com/oras-project/oras-go/v3/errdef"
-	"github.com/oras-project/oras-go/v3/internal/ioutil"
 )
 
 // Proxy is a caching proxy for the storage.
@@ -71,43 +67,7 @@ func (p *Proxy) Fetch(ctx context.Context, target ocispec.Descriptor) (io.ReadCl
 	if err != nil {
 		return nil, err
 	}
-	pr, pw := io.Pipe()
-	var wg sync.WaitGroup
-	wg.Add(1)
-	var pushErr error
-	go func() {
-		defer wg.Done()
-		pushErr = p.Cache.Push(ctx, target, pr)
-		if errors.Is(pushErr, errdef.ErrAlreadyExists) {
-			// A concurrent fetch of the same content has already cached it.
-			// Keep draining the pipe so that the caller can still read the
-			// content from the source.
-			_, _ = io.Copy(io.Discard, pr)
-			pushErr = nil
-		}
-		if pushErr != nil {
-			pr.CloseWithError(pushErr)
-		}
-	}()
-	closer := ioutil.CloserFunc(func() error {
-		rcErr := rc.Close()
-		if err := pw.Close(); err != nil {
-			return err
-		}
-		wg.Wait()
-		if pushErr != nil {
-			return pushErr
-		}
-		return rcErr
-	})
-
-	return struct {
-		io.Reader
-		io.Closer
-	}{
-		Reader: io.TeeReader(rc, pw),
-		Closer: closer,
-	}, nil
+	return CacheReadCloser(ctx, rc, target, p.Cache), nil
 }
 
 // FetchCached fetches the content identified by the descriptor.

@@ -18,15 +18,12 @@ package cache
 
 import (
 	"context"
-	"errors"
 	"io"
-	"sync"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3"
 	"github.com/oras-project/oras-go/v3/content"
-	"github.com/oras-project/oras-go/v3/errdef"
-	"github.com/oras-project/oras-go/v3/internal/ioutil"
+	"github.com/oras-project/oras-go/v3/internal/cas"
 	"github.com/oras-project/oras-go/v3/registry"
 )
 
@@ -102,49 +99,7 @@ func (t *target) Fetch(ctx context.Context, desc ocispec.Descriptor) (io.ReadClo
 		return nil, err
 	}
 
-	return t.cacheReadCloser(ctx, rc, desc), nil
-}
-
-// cacheReadCloser wraps the reader to cache content while reading.
-func (t *target) cacheReadCloser(ctx context.Context, rc io.ReadCloser, desc ocispec.Descriptor) io.ReadCloser {
-	pr, pw := io.Pipe()
-	var wg sync.WaitGroup
-	wg.Add(1)
-	var pushErr error
-	go func() {
-		defer wg.Done()
-		pushErr = t.cache.Push(ctx, desc, pr)
-		if errors.Is(pushErr, errdef.ErrAlreadyExists) {
-			// A concurrent fetch of the same content has already cached it.
-			// Keep draining the pipe so that the caller can still read the
-			// content from the source.
-			_, _ = io.Copy(io.Discard, pr)
-			pushErr = nil
-		}
-		if pushErr != nil {
-			pr.CloseWithError(pushErr)
-		}
-	}()
-
-	closer := ioutil.CloserFunc(func() error {
-		rcErr := rc.Close()
-		if err := pw.Close(); err != nil {
-			return err
-		}
-		wg.Wait()
-		if pushErr != nil {
-			return pushErr
-		}
-		return rcErr
-	})
-
-	return struct {
-		io.Reader
-		io.Closer
-	}{
-		Reader: io.TeeReader(rc, pw),
-		Closer: closer,
-	}
+	return cas.CacheReadCloser(ctx, rc, desc, t.cache), nil
 }
 
 // Exists returns true if the described content exists.
@@ -190,7 +145,7 @@ func (t *referenceTarget) FetchReference(ctx context.Context, reference string) 
 	if err != nil {
 		return ocispec.Descriptor{}, nil, err
 	}
-	return fetchedDesc, t.cacheReadCloser(ctx, rc, fetchedDesc), nil
+	return fetchedDesc, cas.CacheReadCloser(ctx, rc, fetchedDesc, t.cache), nil
 }
 
 // The types below add the optional interfaces that CacheReadOnlyTarget passes
