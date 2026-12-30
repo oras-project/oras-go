@@ -79,7 +79,8 @@ type BlobUpload struct {
 //
 // It uses [Repository.MaxChunkSize] (or [Registry.MaxChunkSize]), defaulting to
 // 8 MiB when non-positive, raised to any registry-advertised OCI-Chunk-Min-Length
-// up to 32 MiB.
+// up to 32 MiB. If the advertised minimum is above both 32 MiB and the effective
+// MaxChunkSize, NewBlobUpload fails; set MaxChunkSize to at least that minimum.
 //
 // Reference: https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#pushing-a-blob-in-chunks
 func (r *Repository) NewBlobUpload(ctx context.Context) (*BlobUpload, error) {
@@ -103,7 +104,7 @@ func (r *Repository) NewBlobUpload(ctx context.Context) (*BlobUpload, error) {
 	ctx = urlutil.WithRegistryOrigin(ctx, up.origin)
 	if up.chunk > chunkSize && up.chunk > maxChunkMinLength {
 		s.cancelUpload(ctx, up.location)
-		return nil, fmt.Errorf("chunked blob upload: advertised minimum chunk size %d exceeds limit %d", up.chunk, maxChunkMinLength)
+		return nil, fmt.Errorf("chunked blob upload: advertised minimum chunk size %d exceeds limit %d: set MaxChunkSize to at least %d to push in chunks", up.chunk, maxChunkMinLength, up.chunk)
 	}
 	if !sameUploadHost(up.location, up.origin) {
 		up.uploadAuth, up.uploadHost = s.uploadHostAuthorization(ctx, up.location), up.location
