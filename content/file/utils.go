@@ -19,6 +19,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -792,14 +793,33 @@ func removeSymlinkIn(root *os.Root, name string) error {
 // createNoFollowIn creates or truncates the file name inside root for writing
 // with the given permission, failing instead of writing through a symlink at
 // its final component.
+func createNoFollowIn(root *os.Root, name string, perm os.FileMode) (*os.File, error) {
+	fp, err := openNoFollowIn(root, name, perm)
+	if err != nil {
+		return nil, err
+	}
+	if err := fp.Truncate(0); err != nil {
+		fp.Close()
+		return nil, err
+	}
+	return fp, nil
+}
+
+// openNoFollowIn opens the file name inside root for writing without truncating
+// it, creating it with the given permission if needed, and failing instead of
+// following a symlink at its final component.
+//
+// The file is opened with O_CREATE even if it is known to exist, since Linux
+// only refuses to open a file that another user planted in a shared directory
+// such as /tmp when that flag is set (fs.protected_regular).
 //
 // root refuses a symlink that resolves outside it, but follows one that stays
 // inside, even with O_NOFOLLOW, so the write could still land on another file
-// in the working directory. The file is therefore opened without truncating,
-// and only truncated once name is confirmed to be the opened regular file. A
-// symlink planted after the open no longer matters, as the write goes to the
-// opened file. (GHSA-2hhj-vj64-hx3j)
-func createNoFollowIn(root *os.Root, name string, perm os.FileMode) (fp *os.File, err error) {
+// in the working directory. The file must therefore only be truncated once name
+// is confirmed to be the opened regular file. A symlink planted after the open
+// no longer matters, as the write goes to the opened file.
+// (GHSA-2hhj-vj64-hx3j)
+func openNoFollowIn(root *os.Root, name string, perm os.FileMode) (fp *os.File, err error) {
 	fp, err = root.OpenFile(name, os.O_WRONLY|os.O_CREATE, perm)
 	if err != nil {
 		return nil, err
@@ -821,10 +841,71 @@ func createNoFollowIn(root *os.Root, name string, perm os.FileMode) (fp *os.File
 	if !lfi.Mode().IsRegular() || !os.SameFile(fi, lfi) {
 		return nil, fmt.Errorf("%s is not a regular file: %w", name, ErrPathTraversalDisallowed)
 	}
-	if err := fp.Truncate(0); err != nil {
-		return nil, err
-	}
 	return fp, nil
+}
+
+// createTempIn creates a temporary file inside root and returns it with its
+// name. The caller removes it.
+func createTempIn(root *os.Root) (*os.File, string, error) {
+	name := ".oras_file_" + rand.Text()
+	fp, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return nil, "", err
+	}
+	return fp, name, nil
+}
+
+// overwriteFile replaces the content of fp, the file name inside root described
+// by fi, with the content of tmp, which has the given size, and closes fp.
+// tmpName is the name of tmp inside root, or empty if tmp is elsewhere.
+func overwriteFile(root *os.Root, name string, fi os.FileInfo, fp, tmp *os.File, tmpName string, size int64, buf []byte) error {
+	// Write what exceeds the old size first. If the disk is full, that can be
+	// undone, and the rest needs no more space.
+	oldSize := fi.Size()
+	err := copyRange(fp, tmp, oldSize, size, buf)
+	kept := err != nil && fp.Truncate(oldSize) == nil
+	if err == nil {
+		// The old content is lost from here on.
+		err = copyRange(fp, tmp, 0, min(oldSize, size), buf)
+	}
+	if err == nil {
+		err = fp.Truncate(size)
+	}
+	// Some file systems only report a failed write, such as an exceeded quota,
+	// on close.
+	if closeErr := fp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		return nil
+	}
+
+	// The disk may be full. Moving tmp needs no space. The setuid and setgid
+	// bits are not kept, as the owner may differ.
+	if tmpName != "" && tmp.Chmod(fi.Mode().Perm()) == nil && root.Rename(tmpName, name) == nil {
+		return nil
+	}
+	if kept {
+		return err
+	}
+	// Do not leave a partly written file, which looks like a pulled one.
+	if removeErr := root.Remove(name); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		return errors.Join(err, fmt.Errorf("failed to remove %s: %w", name, removeErr))
+	}
+	return err
+}
+
+// copyRange copies the bytes of src from offset start to end to the same
+// offset of dst. It does nothing if start is not before end.
+func copyRange(dst, src *os.File, start, end int64, buf []byte) error {
+	if start >= end {
+		return nil
+	}
+	n, err := ioutil.CopyWithBuffer(io.NewOffsetWriter(dst, start), io.NewSectionReader(src, start, end-start), buf)
+	if err == nil && n < end-start {
+		return io.ErrUnexpectedEOF
+	}
+	return err
 }
 
 // writeFileIn writes content to the file name inside root.

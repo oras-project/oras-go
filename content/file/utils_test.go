@@ -21,6 +21,7 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -1000,5 +1001,143 @@ func Test_tarDirectory_modTime_reproducible(t *testing.T) {
 
 	if !bytes.Equal(tarDir(dir1), tarDir(dir2)) {
 		t.Error("tarballs of identical content with different timestamps are not byte-identical")
+	}
+}
+
+func Test_overwriteFile_CopyFails(t *testing.T) {
+	const name, tmpName, old = "test.txt", ".tmp", "my own copy"
+	tests := []struct {
+		name     string
+		blob     string
+		tmpName  string
+		wantErr  bool
+		wantKept bool
+	}{
+		{name: "moves the temporary file", blob: "hello", tmpName: tmpName},
+		{name: "moves the larger temporary file", blob: "hello big world", tmpName: tmpName},
+		{name: "temporary file is elsewhere", blob: "hello", wantErr: true},
+		{name: "temporary file cannot be moved", blob: "hello", tmpName: "missing", wantErr: true},
+		{name: "larger temporary file is elsewhere", blob: "hello big world", wantErr: true, wantKept: true},
+		{name: "larger temporary file cannot be moved", blob: "hello big world", tmpName: "missing", wantErr: true, wantKept: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, name)
+			if err := os.WriteFile(path, []byte(old), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, 0755|os.ModeSetuid); err != nil {
+				t.Fatal(err)
+			}
+			fi, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			root, err := os.OpenRoot(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			fp, err := openNoFollowIn(root, name, 0666)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fp.Close()
+			// the copy fails because tmp is not readable
+			tmp, err := root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tmp.Close()
+			if _, err := tmp.WriteString(tt.blob); err != nil {
+				t.Fatal(err)
+			}
+
+			err = overwriteFile(root, name, fi, fp, tmp, tt.tmpName, int64(len(tt.blob)), make([]byte, 1024))
+			if tt.wantErr {
+				if err == nil {
+					t.Error("overwriteFile() error = nil, want an error")
+				}
+				got, err := os.ReadFile(path)
+				if tt.wantKept {
+					if string(got) != old {
+						t.Errorf("content = %q, %v, want %q", got, err, old)
+					}
+				} else if !os.IsNotExist(err) {
+					t.Errorf("ReadFile() error = %v, want the file to be removed", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal("overwriteFile() error =", err)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tt.blob {
+				t.Errorf("content = %q, want %q", got, tt.blob)
+			}
+			after, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.Mode() != fi.Mode().Perm() {
+				t.Errorf("mode = %v, want %v", after.Mode(), fi.Mode().Perm())
+			}
+		})
+	}
+}
+
+func Test_overwriteFile_Sizes(t *testing.T) {
+	const name = "test.txt"
+	for _, tt := range []struct{ old, blob string }{
+		{"old", "much longer than before"},
+		{"much longer than before", "new"},
+		{"same", "size"},
+		{"", "new"},
+		{"old", ""},
+	} {
+		t.Run(fmt.Sprintf("%d to %d bytes", len(tt.old), len(tt.blob)), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, name)
+			if err := os.WriteFile(path, []byte(tt.old), 0644); err != nil {
+				t.Fatal(err)
+			}
+			fi, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			root, err := os.OpenRoot(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			fp, err := openNoFollowIn(root, name, 0666)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fp.Close()
+			tmp, tmpName, err := createTempIn(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tmp.Close()
+			if _, err := tmp.WriteString(tt.blob); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := overwriteFile(root, name, fi, fp, tmp, tmpName, int64(len(tt.blob)), make([]byte, 2)); err != nil {
+				t.Fatal("overwriteFile() error =", err)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tt.blob {
+				t.Errorf("content = %q, want %q", got, tt.blob)
+			}
+		})
 	}
 }
