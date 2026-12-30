@@ -93,19 +93,19 @@ func (s *ReadOnlyStore) Resolve(ctx context.Context, reference string) (ocispec.
 		return ocispec.Descriptor{}, errdef.ErrMissingReference
 	}
 
-	return resolveReference(ctx, s.tagResolver, s.fsys, reference)
+	return resolveReference(ctx, s.tagResolver, s.graph, s.fsys, reference)
 }
 
 // resolveReference resolves reference against tagResolver, falling back to the
 // blobs in fsys. A digest reference only ever resolves to a descriptor with
 // that digest, so a tag that looks like a digest cannot shadow content.
-func resolveReference(ctx context.Context, tagResolver *resolver.Memory, fsys fs.FS, reference string) (ocispec.Descriptor, error) {
+func resolveReference(ctx context.Context, tagResolver *resolver.Memory, graph *graph.Memory, fsys fs.FS, reference string) (ocispec.Descriptor, error) {
 	// attempt resolving manifest
 	desc, err := tagResolver.Resolve(ctx, reference)
 	if err != nil {
 		if errors.Is(err, errdef.ErrNotFound) {
 			// attempt resolving blob
-			return resolveBlob(fsys, reference)
+			return resolveBlob(graph, fsys, reference)
 		}
 		return ocispec.Descriptor{}, err
 	}
@@ -115,7 +115,7 @@ func resolveReference(ctx context.Context, tagResolver *resolver.Memory, fsys fs
 	}
 	if isDigest(reference) {
 		// a reference name that is a different digest is never honored
-		return resolveBlob(fsys, reference)
+		return resolveBlob(graph, fsys, reference)
 	}
 
 	return desc, nil
@@ -211,7 +211,10 @@ func isMismatchedDigest(ref string, desc ocispec.Descriptor) bool {
 }
 
 // resolveBlob returns a descriptor describing the blob identified by dgst.
-func resolveBlob(fsys fs.FS, dgst string) (ocispec.Descriptor, error) {
+// index.json may list only the top-level index, so a manifest nested in it is
+// known to graph but not to the tag resolver. Such a manifest keeps its media
+// type; any other blob is described with the default one.
+func resolveBlob(graph *graph.Memory, fsys fs.FS, dgst string) (ocispec.Descriptor, error) {
 	path, err := blobPath(digest.Digest(dgst))
 	if err != nil {
 		if errors.Is(err, errdef.ErrInvalidDigest) {
@@ -227,8 +230,12 @@ func resolveBlob(fsys fs.FS, dgst string) (ocispec.Descriptor, error) {
 		return ocispec.Descriptor{}, err
 	}
 
+	mediaType := descriptor.DefaultMediaType
+	if node, ok := graph.Node(digest.Digest(dgst)); ok && descriptor.IsManifest(node) {
+		mediaType = node.MediaType
+	}
 	return ocispec.Descriptor{
-		MediaType: descriptor.DefaultMediaType,
+		MediaType: mediaType,
 		Size:      fi.Size(),
 		Digest:    digest.Digest(dgst),
 	}, nil
