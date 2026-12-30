@@ -180,6 +180,21 @@ func TestNewReference(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "invalid - port-only registry",
+			input:   ":5000/minikube/iso:v1",
+			wantErr: true,
+		},
+		{
+			name:    "invalid - port-only registry with digest",
+			input:   ":5000/repo@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+			wantErr: true,
+		},
+		{
+			name:    "invalid - empty host with colon",
+			input:   ":/repo:v1",
+			wantErr: true,
+		},
+		{
 			name:    "invalid - unbracketed IPv6 registry",
 			input:   "::1/repo:tag",
 			wantErr: true,
