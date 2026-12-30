@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 // roundTripFunc is an http.RoundTripper backed by a function.
@@ -446,6 +447,29 @@ func TestFormatResponseBody_BodyRestored(t *testing.T) {
 	got, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatalf("ReadAll after formatResponseBody: %v", err)
+	}
+	if string(got) != payload {
+		t.Errorf("body after logging = %q, want %q", got, payload)
+	}
+}
+
+func TestFormatResponseBody_BodyRestoredOnReadError(t *testing.T) {
+	payload := `{"foo":"bar"}`
+	resp := &http.Response{
+		Header: http.Header{"Content-Type": {"application/json"}},
+		Body: io.NopCloser(io.MultiReader(
+			strings.NewReader(payload),
+			iotest.ErrReader(io.ErrUnexpectedEOF),
+		)),
+	}
+	if out := formatResponseBody(resp); !strings.Contains(out, "Error reading response body") {
+		t.Errorf("formatResponseBody() = %q, want a read error", out)
+	}
+
+	// The caller must see the same bytes and error as without logging.
+	got, err := io.ReadAll(resp.Body)
+	if err != io.ErrUnexpectedEOF {
+		t.Errorf("ReadAll() error = %v, want %v", err, io.ErrUnexpectedEOF)
 	}
 	if string(got) != payload {
 		t.Errorf("body after logging = %q, want %q", got, payload)

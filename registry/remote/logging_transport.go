@@ -212,11 +212,10 @@ func formatResponseBody(resp *http.Response) string {
 	// Read up to the limit into buf, then restore resp.Body by prepending
 	// the already-read bytes ahead of the remaining body.
 	var buf bytes.Buffer
-	if _, err := io.CopyN(&buf, resp.Body, loggingPayloadSizeLimit+1); err != nil && err != io.EOF {
-		return fmt.Sprintf("   Error reading response body: %v", err)
-	}
+	_, err := io.CopyN(&buf, resp.Body, loggingPayloadSizeLimit+1)
 
-	// Restore: callers see buf contents followed by any unread remainder.
+	// Restore, even after a read error: callers see buf contents followed by any
+	// unread remainder.
 	remaining := resp.Body
 	resp.Body = struct {
 		io.Reader
@@ -224,6 +223,9 @@ func formatResponseBody(resp *http.Response) string {
 	}{
 		Reader: io.MultiReader(bytes.NewReader(buf.Bytes()), remaining),
 		Closer: remaining,
+	}
+	if err != nil && err != io.EOF {
+		return fmt.Sprintf("   Error reading response body: %v", err)
 	}
 
 	body := buf.String()
