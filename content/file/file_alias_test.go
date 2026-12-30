@@ -106,12 +106,6 @@ func TestStore_Push_SymlinkAliasDanglingBeforeTarget(t *testing.T) {
 	if err := s.Push(t.Context(), firstDesc, bytes.NewReader(first)); err != nil {
 		t.Fatalf("Push(alias/file.txt) error = %v", err)
 	}
-	// Add compares names as written; pushing through the alias does not mark
-	// the canonical name as taken.
-	if _, err := s.Add(t.Context(), "real/file.txt", "", filepath.Join(workingDir, "real", "file.txt")); err != nil {
-		t.Errorf("Add(real/file.txt) after Push(alias/file.txt) error = %v", err)
-	}
-
 	second := []byte("second")
 	secondDesc := ocispec.Descriptor{
 		MediaType:   "test",
@@ -129,6 +123,12 @@ func TestStore_Push_SymlinkAliasDanglingBeforeTarget(t *testing.T) {
 	}
 	if !bytes.Equal(got, first) {
 		t.Errorf("real/file.txt = %q, want %q", got, first)
+	}
+
+	// Add compares names as written; pushing through the alias does not mark
+	// the canonical name as taken.
+	if _, err := s.Add(t.Context(), "real/file.txt", "", filepath.Join(workingDir, "real", "file.txt")); err != nil {
+		t.Errorf("Add(real/file.txt) after Push(alias/file.txt) error = %v", err)
 	}
 }
 
