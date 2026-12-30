@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -6841,6 +6842,213 @@ func Test_ManifestStore_Delete_ReferrersAPIUnavailable_InconsistentIndex(t *test
 	}
 	if state := repo.loadReferrersState(); state != properties.ReferrersAPIUnsupported {
 		t.Errorf("Repository.loadReferrersState() = %v, want %v", state, properties.ReferrersAPIUnsupported)
+	}
+}
+
+// Test_ManifestStore_Delete_ReferrersAPIUnavailable_DeleteFails tests that a
+// manifest whose deletion failed is still listed as a referrer.
+func Test_ManifestStore_Delete_ReferrersAPIUnavailable_DeleteFails(t *testing.T) {
+	const (
+		sbomType = "application/vnd.test.sbom"
+		sigType  = "application/vnd.test.signature"
+	)
+	refuse := func(w http.ResponseWriter, _ func()) { w.WriteHeader(http.StatusMethodNotAllowed) }
+	accept := func(w http.ResponseWriter, remove func()) {
+		remove()
+		w.WriteHeader(http.StatusAccepted)
+	}
+	tests := []struct {
+		name            string
+		referrers       []string // artifact types, the first one is deleted
+		skipReferrersGC bool
+		// deleteManifest and deleteIndex answer a DELETE request. Calling remove
+		// removes the target from the registry.
+		deleteManifest func(w http.ResponseWriter, remove func())
+		deleteIndex    func(w http.ResponseWriter, remove func())
+		headStatus     int      // answers HEAD requests if set
+		want           []string // artifact types listed afterwards
+		wantErr        string   // part of the error of the deletion
+	}{
+		{
+			name:           "registry does not support deletion",
+			referrers:      []string{sbomType, sigType},
+			deleteManifest: refuse,
+			deleteIndex:    refuse,
+			want:           []string{sbomType, sigType},
+		},
+		{
+			name:            "registry does not support deletion, skip referrers GC",
+			referrers:       []string{sbomType, sigType},
+			skipReferrersGC: true,
+			deleteManifest:  refuse,
+			deleteIndex:     refuse,
+			want:            []string{sbomType, sigType},
+		},
+		{
+			name:            "last referrer, skip referrers GC",
+			referrers:       []string{sbomType},
+			skipReferrersGC: true,
+			deleteManifest:  refuse,
+			deleteIndex:     refuse,
+			want:            []string{sbomType},
+		},
+		{
+			name:      "only the manifest is protected",
+			referrers: []string{sbomType, sigType},
+			deleteManifest: func(w http.ResponseWriter, _ func()) {
+				w.WriteHeader(http.StatusForbidden)
+			},
+			deleteIndex: accept,
+			want:        []string{sbomType, sigType},
+		},
+		{
+			name:      "last referrer, only the manifest is protected",
+			referrers: []string{sbomType},
+			deleteManifest: func(w http.ResponseWriter, _ func()) {
+				w.WriteHeader(http.StatusForbidden)
+			},
+			deleteIndex: accept,
+			want:        []string{sbomType},
+		},
+		{
+			name:      "manifest is deleted but the registry reports an error",
+			referrers: []string{sbomType, sigType},
+			deleteManifest: func(w http.ResponseWriter, remove func()) {
+				remove()
+				w.WriteHeader(http.StatusBadRequest)
+			},
+			deleteIndex: accept,
+			want:        []string{sigType},
+		},
+		{
+			name:           "referrer cannot be restored",
+			referrers:      []string{sbomType, sigType},
+			deleteManifest: refuse,
+			deleteIndex:    refuse,
+			headStatus:     http.StatusForbidden,
+			want:           []string{sigType},
+			wantErr:        "in the referrers index",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// a registry without the Referrers API
+			var mu sync.Mutex
+			manifests := make(map[string][]byte)
+			mediaTypes := make(map[string]string)
+			tags := make(map[string]string)
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				ref, ok := strings.CutPrefix(r.URL.Path, "/v2/test/manifests/")
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if r.Method == http.MethodHead && tt.headStatus != 0 {
+					w.WriteHeader(tt.headStatus)
+					return
+				}
+				if r.Method == http.MethodPut {
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Errorf("failed to read request body: %v", err)
+					}
+					dgst := digest.FromBytes(body).String()
+					manifests[dgst] = body
+					mediaTypes[dgst] = r.Header.Get("Content-Type")
+					if ref != dgst {
+						tags[ref] = dgst
+					}
+					w.Header().Set("Docker-Content-Digest", dgst)
+					w.WriteHeader(http.StatusCreated)
+					return
+				}
+				dgst := ref
+				if tagged, ok := tags[ref]; ok {
+					dgst = tagged
+				}
+				body, ok := manifests[dgst]
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if r.Method == http.MethodDelete {
+					remove := func() {
+						delete(manifests, dgst)
+						maps.DeleteFunc(tags, func(_, v string) bool { return v == dgst })
+					}
+					if mediaTypes[dgst] == ocispec.MediaTypeImageIndex {
+						tt.deleteIndex(w, remove)
+					} else {
+						tt.deleteManifest(w, remove)
+					}
+					return
+				}
+				w.Header().Set("Content-Type", mediaTypes[dgst])
+				w.Header().Set("Docker-Content-Digest", dgst)
+				w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+				if r.Method == http.MethodGet {
+					if _, err := w.Write(body); err != nil {
+						t.Errorf("failed to write %q: %v", r.URL, err)
+					}
+				}
+			}))
+			defer ts.Close()
+
+			newRepo := func() *Repository {
+				repo, err := NewRepository(strings.TrimPrefix(ts.URL, "http://") + "/test")
+				if err != nil {
+					t.Fatalf("NewRepository() error = %v", err)
+				}
+				repo.Registry.PlainHTTP = true
+				repo.SkipReferrersGC = tt.skipReferrersGC
+				return repo
+			}
+			ctx := context.Background()
+			subjectDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, []byte(`{"layers":[]}`))
+
+			var descs []ocispec.Descriptor
+			for _, artifactType := range tt.referrers {
+				manifestJSON, err := json.Marshal(ocispec.Manifest{
+					MediaType:    ocispec.MediaTypeImageManifest,
+					ArtifactType: artifactType,
+					Subject:      &subjectDesc,
+					Annotations:  map[string]string{"test.type": artifactType},
+				})
+				if err != nil {
+					t.Fatalf("failed to marshal manifest: %v", err)
+				}
+				desc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, manifestJSON)
+				err = newRepo().Push(ctx, desc, bytes.NewReader(manifestJSON))
+				var referrersErr *ReferrersError
+				if err != nil && !(errors.As(err, &referrersErr) && referrersErr.IsReferrersIndexDelete()) {
+					t.Fatalf("Repository.Push() error = %v", err)
+				}
+				descs = append(descs, desc)
+			}
+
+			if err := newRepo().Manifests().Delete(ctx, descs[0]); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("Manifests.Delete() error = %v, want an error containing %q", err, tt.wantErr)
+			}
+
+			got := make(map[string]string)
+			if err := newRepo().Referrers(ctx, subjectDesc, "", func(referrers []ocispec.Descriptor) error {
+				for _, r := range referrers {
+					got[r.ArtifactType] = r.Annotations["test.type"]
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("Repository.Referrers() error = %v", err)
+			}
+			want := make(map[string]string)
+			for _, artifactType := range tt.want {
+				want[artifactType] = artifactType
+			}
+			if !maps.Equal(got, want) {
+				t.Errorf("Repository.Referrers() listed %v, want %v", got, want)
+			}
+		})
 	}
 }
 
