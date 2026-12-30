@@ -48,7 +48,7 @@ func ValidateUnsafePush(expected ocispec.Descriptor, limit int64) error {
 		alg = expected.Digest.Algorithm()
 	}
 	if !descriptor.IsSupportedAlgorithm(alg) || !alg.Available() {
-		return fmt.Errorf("%s: %s: digest algorithm %q: %w", expected.Digest, expected.MediaType, alg, errdef.ErrUnsupported)
+		return fmt.Errorf("%s: digest algorithm %q: %w", UnsafePushName(expected), alg, errdef.ErrUnsupported)
 	}
 	if limit < 0 || expected.Size > limit {
 		return unsafePushLimitError(expected, limit)
@@ -74,21 +74,21 @@ func CopyUnsafe(dst io.Writer, src io.Reader, buf []byte, expected ocispec.Descr
 	}
 	n, err := CopyWithBuffer(io.MultiWriter(dst, digester.Hash()), io.LimitReader(src, bound), buf)
 	if err != nil {
-		return ocispec.Descriptor{}, fmt.Errorf("%s: %s: copy failed: %w", expected.Digest, expected.MediaType, err)
+		return ocispec.Descriptor{}, fmt.Errorf("%s: copy failed: %w", UnsafePushName(expected), err)
 	}
 	if expected.Size >= 0 && n < expected.Size {
-		return ocispec.Descriptor{}, fmt.Errorf("%s: %s: %w", expected.Digest, expected.MediaType, io.ErrUnexpectedEOF)
+		return ocispec.Descriptor{}, fmt.Errorf("%s: %w", UnsafePushName(expected), io.ErrUnexpectedEOF)
 	}
 	// Probe separately instead of adding one to bound, which may be MaxInt64.
 	if n == bound {
 		var peek [1]byte
 		if _, err := io.ReadFull(src, peek[:]); err == nil {
 			if expected.Size >= 0 {
-				return ocispec.Descriptor{}, fmt.Errorf("%s: %s: %w", expected.Digest, expected.MediaType, content.ErrTrailingData)
+				return ocispec.Descriptor{}, fmt.Errorf("%s: %w", UnsafePushName(expected), content.ErrTrailingData)
 			}
 			return ocispec.Descriptor{}, unsafePushLimitError(expected, limit)
 		} else if err != io.EOF {
-			return ocispec.Descriptor{}, fmt.Errorf("%s: %s: read failed: %w", expected.Digest, expected.MediaType, err)
+			return ocispec.Descriptor{}, fmt.Errorf("%s: read failed: %w", UnsafePushName(expected), err)
 		}
 	}
 	actual := digester.Digest()
@@ -100,6 +100,21 @@ func CopyUnsafe(dst io.Writer, src io.Reader, buf []byte, expected ocispec.Descr
 	return expected, nil
 }
 
+// UnsafePushName identifies the content of an UnsafePush in error messages. It
+// leaves out the digest or media type if it is not known.
+func UnsafePushName(expected ocispec.Descriptor) string {
+	switch {
+	case expected.Digest == "" && expected.MediaType == "":
+		return "unknown content"
+	case expected.Digest == "":
+		return expected.MediaType
+	case expected.MediaType == "":
+		return expected.Digest.String()
+	default:
+		return expected.Digest.String() + ": " + expected.MediaType
+	}
+}
+
 func unsafePushLimitError(expected ocispec.Descriptor, limit int64) error {
-	return fmt.Errorf("%s: %s: content size exceeds unsafe push size limit %d: %w", expected.Digest, expected.MediaType, limit, errdef.ErrSizeExceedsLimit)
+	return fmt.Errorf("%s: content size exceeds unsafe push size limit %d: %w", UnsafePushName(expected), limit, errdef.ErrSizeExceedsLimit)
 }
