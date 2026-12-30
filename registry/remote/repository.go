@@ -31,6 +31,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	specs "github.com/opencontainers/image-spec/specs-go"
@@ -1924,42 +1925,86 @@ func (s *manifestStore) deleteWithIndexing(ctx context.Context, target ocispec.D
 		if err != nil {
 			return err
 		}
-		if err := s.indexReferrersForDelete(ctx, target, manifestJSON); err != nil {
-			return err
+		indexed, err := s.indexReferrersForDelete(ctx, target, manifestJSON)
+		if err == nil {
+			err = s.repo.delete(ctx, target, true)
 		}
+		if err != nil && indexed {
+			// the referrers index no longer lists a manifest that may still be
+			// in the registry
+			if restoreErr := s.restoreReferrer(ctx, target, manifestJSON); restoreErr != nil {
+				return fmt.Errorf("%w; failed to restore %s in the referrers index: %w", err, target.Digest, restoreErr)
+			}
+		}
+		return err
 	}
 
 	return s.repo.delete(ctx, target, true)
 }
 
+// restoreReferrer adds desc back to the referrers index of its subject after
+// the deletion of desc failed, unless the registry no longer has desc.
+//
+// The referrers index is updated before the manifest is deleted, so that it
+// never lists a missing manifest. If the registry then refuses the deletion,
+// for example since deletion is disabled or not permitted, the manifest would
+// be left out of the referrers of its subject although it was not deleted.
+func (s *manifestStore) restoreReferrer(ctx context.Context, desc ocispec.Descriptor, manifestJSON []byte) error {
+	// Detach from ctx: cancellation or deadline expiry is a common reason for
+	// the deletion to fail.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+
+	exists, err := s.exists(ctx, desc)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		// the manifest is gone, for example since only the response was lost
+		return nil
+	}
+	subject, referrer, err := parseReferrer(desc, manifestJSON)
+	if err != nil || subject == nil {
+		return err
+	}
+	err = s.updateReferrersIndex(ctx, *subject, referrerChange{referrer, referrerOperationAdd})
+	if isReferrersIndexDeleteError(err) {
+		// the referrer is restored, and only the replaced index is left over
+		return nil
+	}
+	return err
+}
+
 // indexReferrersForDelete indexes referrers for manifests with a subject field
-// on manifest delete.
+// on manifest delete. It reports whether the updated referrers index is in
+// place, which is also the case if only the replaced index was not deleted.
 //
 // References:
 //   - Latest spec: https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#deleting-manifests
 //   - Compatible spec: https://github.com/opencontainers/distribution-spec/blob/v1.1.0-rc1/spec.md#deleting-manifests
-func (s *manifestStore) indexReferrersForDelete(ctx context.Context, desc ocispec.Descriptor, manifestJSON []byte) error {
+func (s *manifestStore) indexReferrersForDelete(ctx context.Context, desc ocispec.Descriptor, manifestJSON []byte) (bool, error) {
 	var manifest struct {
 		Subject *ocispec.Descriptor `json:"subject"`
 	}
 	if err := json.Unmarshal(manifestJSON, &manifest); err != nil {
-		return fmt.Errorf("failed to decode manifest: %s: %s: %w", desc.Digest, desc.MediaType, err)
+		return false, fmt.Errorf("failed to decode manifest: %s: %s: %w", desc.Digest, desc.MediaType, err)
 	}
 	if manifest.Subject == nil {
 		// no subject, no indexing needed
-		return nil
+		return false, nil
 	}
 
 	subject := *manifest.Subject
 	ok, err := s.repo.pingReferrers(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if ok {
 		// referrers API is available, no client-side indexing needed
-		return nil
+		return false, nil
 	}
-	return s.updateReferrersIndex(ctx, subject, referrerChange{desc, referrerOperationRemove})
+	err = s.updateReferrersIndex(ctx, subject, referrerChange{desc, referrerOperationRemove})
+	return err == nil || isReferrersIndexDeleteError(err), err
 }
 
 // Resolve resolves a reference to a descriptor.
@@ -2328,30 +2373,41 @@ func (s *manifestStore) pushWithIndexing(ctx context.Context, expected ocispec.D
 //   - Latest spec: https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#pushing-manifests-with-subject
 //   - Compatible spec: https://github.com/opencontainers/distribution-spec/blob/v1.1.0-rc1/spec.md#pushing-manifests-with-subject
 func (s *manifestStore) indexReferrersForPush(ctx context.Context, desc ocispec.Descriptor, manifestJSON []byte) error {
-	var subject ocispec.Descriptor
+	subject, referrer, err := parseReferrer(desc, manifestJSON)
+	if err != nil {
+		return err
+	}
+	if subject == nil {
+		// no subject, no indexing needed
+		return nil
+	}
+
+	// if the manifest has a subject but the remote registry does not process it,
+	// it means that the Referrers API is not supported by the registry.
+	s.repo.SetReferrersCapability(false)
+	return s.updateReferrersIndex(ctx, *subject, referrerChange{referrer, referrerOperationAdd})
+}
+
+// parseReferrer returns the subject of the manifest identified by desc, and
+// desc with the artifact type and the annotations it has in a referrers index.
+// The subject is nil if the manifest has none.
+func parseReferrer(desc ocispec.Descriptor, manifestJSON []byte) (*ocispec.Descriptor, ocispec.Descriptor, error) {
+	var subject *ocispec.Descriptor
 	switch desc.MediaType {
 	case spec.MediaTypeArtifactManifest:
 		var manifest spec.Artifact
 		if err := json.Unmarshal(manifestJSON, &manifest); err != nil {
-			return fmt.Errorf("failed to decode manifest: %s: %s: %w", desc.Digest, desc.MediaType, err)
+			return nil, ocispec.Descriptor{}, fmt.Errorf("failed to decode manifest: %s: %s: %w", desc.Digest, desc.MediaType, err)
 		}
-		if manifest.Subject == nil {
-			// no subject, no indexing needed
-			return nil
-		}
-		subject = *manifest.Subject
+		subject = manifest.Subject
 		desc.ArtifactType = manifest.ArtifactType
 		desc.Annotations = manifest.Annotations
 	case ocispec.MediaTypeImageManifest:
 		var manifest ocispec.Manifest
 		if err := json.Unmarshal(manifestJSON, &manifest); err != nil {
-			return fmt.Errorf("failed to decode manifest: %s: %s: %w", desc.Digest, desc.MediaType, err)
+			return nil, ocispec.Descriptor{}, fmt.Errorf("failed to decode manifest: %s: %s: %w", desc.Digest, desc.MediaType, err)
 		}
-		if manifest.Subject == nil {
-			// no subject, no indexing needed
-			return nil
-		}
-		subject = *manifest.Subject
+		subject = manifest.Subject
 		desc.ArtifactType = manifest.ArtifactType
 		if desc.ArtifactType == "" {
 			desc.ArtifactType = manifest.Config.MediaType
@@ -2360,23 +2416,13 @@ func (s *manifestStore) indexReferrersForPush(ctx context.Context, desc ocispec.
 	case ocispec.MediaTypeImageIndex:
 		var manifest ocispec.Index
 		if err := json.Unmarshal(manifestJSON, &manifest); err != nil {
-			return fmt.Errorf("failed to decode manifest: %s: %s: %w", desc.Digest, desc.MediaType, err)
+			return nil, ocispec.Descriptor{}, fmt.Errorf("failed to decode manifest: %s: %s: %w", desc.Digest, desc.MediaType, err)
 		}
-		if manifest.Subject == nil {
-			// no subject, no indexing needed
-			return nil
-		}
-		subject = *manifest.Subject
+		subject = manifest.Subject
 		desc.ArtifactType = manifest.ArtifactType
 		desc.Annotations = manifest.Annotations
-	default:
-		return nil
 	}
-
-	// if the manifest has a subject but the remote registry does not process it,
-	// it means that the Referrers API is not supported by the registry.
-	s.repo.SetReferrersCapability(false)
-	return s.updateReferrersIndex(ctx, subject, referrerChange{desc, referrerOperationAdd})
+	return subject, desc, nil
 }
 
 // updateReferrersIndex updates the referrers index for desc referencing subject

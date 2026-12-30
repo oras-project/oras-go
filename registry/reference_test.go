@@ -136,6 +136,18 @@ func TestParseReferenceUglies(t *testing.T) {
 			raw:  "localhost:v1/hello-world",
 		},
 		{
+			name: "port-only registry",
+			raw:  ":5000/minikube/iso:v1",
+		},
+		{
+			name: "port-only registry with digest",
+			raw:  fmt.Sprintf(":5000/repo@%s", ValidDigest),
+		},
+		{
+			name: "empty host with colon",
+			raw:  ":/repo:v1",
+		},
+		{
 			name: "invalid digest",
 			raw:  fmt.Sprintf("registry.example.com/foobar@%s", InvalidDigest),
 		},
@@ -813,6 +825,8 @@ func TestReference_ValidateErrors(t *testing.T) {
 		{"registry with port", Reference{Registry: "localhost:5000"}.ValidateRegistry, ""},
 		{"registry invalid", Reference{Registry: "invalid registry"}.ValidateRegistry, `invalid reference: invalid registry "invalid registry"`},
 		{"registry empty", Reference{}.ValidateRegistry, `invalid reference: invalid registry ""`},
+		{"registry port without host", Reference{Registry: ":5000"}.ValidateRegistry, `invalid reference: invalid registry ":5000"`},
+		{"registry colon only", Reference{Registry: ":"}.ValidateRegistry, `invalid reference: invalid registry ":"`},
 		{"registry unbracketed IPv6", Reference{Registry: "::1"}.ValidateRegistry, `invalid reference: invalid registry "::1"`},
 		{"registry unbracketed IPv6 with port", Reference{Registry: "::1:5000"}.ValidateRegistry, `invalid reference: invalid registry "::1:5000"`},
 		{"registry unbracketed IPv6 literal", Reference{Registry: "2001:db8::1"}.ValidateRegistry, `invalid reference: invalid registry "2001:db8::1"`},
