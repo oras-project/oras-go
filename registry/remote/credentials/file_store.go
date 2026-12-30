@@ -23,11 +23,8 @@ import (
 	"strings"
 
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/configfile"
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/dockerhub"
 )
-
-// dockerHubRegistry is the auths key that containers-auth.json uses for Docker
-// Hub, where Docker uses [configfile.DockerHubServerAddress].
-const dockerHubRegistry = "docker.io"
 
 // FileStore implements a credentials store using the docker configuration file
 // to keep the credentials in plain-text.
@@ -103,8 +100,8 @@ func (fs *FileStore) Get(_ context.Context, serverAddress string) (Credential, e
 // authKeys returns the auths keys that may hold the credential for
 // serverAddress, in order of preference. The first one is the key to write.
 func (fs *FileStore) authKeys(serverAddress string) []string {
-	if fs.Hierarchical && serverAddress == configfile.DockerHubServerAddress {
-		return []string{dockerHubRegistry, serverAddress}
+	if fs.Hierarchical && dockerhub.IsServerAddress(serverAddress) {
+		return []string{dockerhub.Registry, serverAddress}
 	}
 	return []string{serverAddress}
 }

@@ -1208,6 +1208,12 @@ func Test_isNamespaced(t *testing.T) {
 		{"http://localhost:5000/repo", true},
 		{"https://index.docker.io/v1/library/ubuntu", true},
 		{"index.docker.io/v1/library/ubuntu", true},
+		// only the exact spelling of the Docker Hub key is a host-level key
+		{"https://INDEX.DOCKER.IO/v1/", true},
+		{"https://index.docker.io/v1//", true},
+		{"https://index.docker.io/v2/", true},
+		{"index.docker.io", false},
+		{"docker.io/library", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.address, func(t *testing.T) {
@@ -1791,5 +1797,74 @@ func Test_inheritedHelperStore_Put_helperError(t *testing.T) {
 	store := inheritedHelperStore{&nativeStore{&testExecuter{}}}
 	if err := store.Put(context.Background(), "localhost:500/unknown", Credential{}); err == nil {
 		t.Error("inheritedHelperStore.Put() error = nil, want error")
+	}
+}
+
+func Test_FileStore_Get_dockerHubForms(t *testing.T) {
+	ctx := context.Background()
+	alias := Credential{Username: "podman", Password: "pass"}
+	tests := []struct {
+		serverAddress string
+		want          Credential
+	}{
+		{"https://index.docker.io/v1/", alias},
+		// only the exact key also reads docker.io
+		{"https://index.docker.io/v1", EmptyCredential},
+		{"http://index.docker.io/v1/", EmptyCredential},
+		{"index.docker.io/v1/", EmptyCredential},
+		{"https://INDEX.DOCKER.IO/v1/", EmptyCredential},
+		{"registry-1.docker.io", EmptyCredential},
+	}
+	for _, tt := range tests {
+		t.Run(tt.serverAddress, func(t *testing.T) {
+			fs := newFileStore(configfile.NewConfig())
+			fs.Hierarchical = true
+			if err := fs.Put(ctx, "docker.io", alias); err != nil {
+				t.Fatal("FileStore.Put() error =", err)
+			}
+			got, err := fs.Get(ctx, tt.serverAddress)
+			if err != nil {
+				t.Fatal("FileStore.Get() error =", err)
+			}
+			if got != tt.want {
+				t.Errorf("FileStore.Get() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func Test_FileStore_Delete_dockerHubForms(t *testing.T) {
+	ctx := context.Background()
+	want := Credential{Username: "podman", Password: "pass"}
+	tests := []struct {
+		serverAddress string
+		deleted       bool
+	}{
+		{"https://index.docker.io/v1/", true},
+		// only the exact key also deletes docker.io
+		{"https://index.docker.io/v1", false},
+		{"http://index.docker.io/v1/", false},
+		{"index.docker.io/v1/", false},
+		{"https://INDEX.DOCKER.IO/v1/", false},
+		{"registry-1.docker.io", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.serverAddress, func(t *testing.T) {
+			fs := newFileStore(configfile.NewConfig())
+			fs.Hierarchical = true
+			if err := fs.Put(ctx, "docker.io", want); err != nil {
+				t.Fatal("FileStore.Put() error =", err)
+			}
+			if err := fs.Delete(ctx, tt.serverAddress); err != nil {
+				t.Fatal("FileStore.Delete() error =", err)
+			}
+			got, err := fs.Get(ctx, "docker.io")
+			if err != nil {
+				t.Fatal("FileStore.Get() error =", err)
+			}
+			if deleted := got == EmptyCredential; deleted != tt.deleted {
+				t.Errorf("docker.io deleted = %v, want %v", deleted, tt.deleted)
+			}
+		})
 	}
 }

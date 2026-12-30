@@ -126,3 +126,32 @@ func (err *ErrorResponse) Unwrap() error {
 	}
 	return err.Errors
 }
+
+// RequestError records the request during which Err occurred, for an error
+// that is not a registry error response (see [ErrorResponse]), such as a
+// missing credential or an invalid token response. Use [errors.As] to get the
+// method and URL of the request, and [errors.Is] or [errors.As] on Err for the
+// cause.
+type RequestError struct {
+	Method string
+	URL    *url.URL
+	Err    error
+}
+
+// Error returns the request line followed by Err, with any password in the
+// URL redacted.
+func (err *RequestError) Error() string {
+	var u string
+	if err.URL != nil {
+		u = err.URL.Redacted()
+	}
+	if err.Err == nil {
+		return fmt.Sprintf("%s %q", err.Method, u)
+	}
+	return fmt.Sprintf("%s %q: %v", err.Method, u, err.Err)
+}
+
+// Unwrap returns the error that occurred during the request.
+func (err *RequestError) Unwrap() error {
+	return err.Err
+}

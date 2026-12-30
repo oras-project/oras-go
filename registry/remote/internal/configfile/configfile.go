@@ -41,9 +41,6 @@ const (
 	configFieldCredentialHelpers = "credHelpers"
 )
 
-// DockerHubServerAddress is the auths key that Docker uses for Docker Hub.
-const DockerHubServerAddress = "https://index.docker.io/v1/"
-
 // ErrInvalidConfigFormat is returned when the config format is invalid.
 var ErrInvalidConfigFormat = errors.New("invalid config format")
 

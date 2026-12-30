@@ -23,6 +23,7 @@ import (
 
 	"github.com/opencontainers/go-digest"
 	"github.com/oras-project/oras-go/v3/errdef"
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/dockerhub"
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/scheme"
 )
 
@@ -321,10 +322,7 @@ func (r Reference) ValidateDigest() error {
 // Host returns the host name of the registry.
 // For docker.io, it returns registry-1.docker.io.
 func (r Reference) Host() string {
-	if r.Registry == "docker.io" {
-		return "registry-1.docker.io"
-	}
-	return r.Registry
+	return dockerhub.HostFromRegistry(r.Registry)
 }
 
 // Resource returns the registry resource addressed by r, dropping any tag or

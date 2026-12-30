@@ -33,6 +33,7 @@ import (
 
 	"github.com/oras-project/oras-go/v3/registry/remote/auth"
 	"github.com/oras-project/oras-go/v3/registry/remote/credentials"
+	"github.com/oras-project/oras-go/v3/registry/remote/internal/dockerhub"
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/urlutil"
 	"github.com/oras-project/oras-go/v3/registry/remote/policy"
 	"github.com/oras-project/oras-go/v3/registry/remote/properties"
@@ -737,7 +738,7 @@ func (b *ClientBuilder) buildCredentialFunc(props *properties.Registry) credenti
 		scheme, defaultPort = "http", "80"
 	}
 	registry := urlutil.CanonicalRegistry(urlutil.StripDefaultPort(props.Reference.Registry, scheme))
-	if strings.EqualFold(props.Reference.Registry, "docker.io:"+defaultPort) {
+	if strings.EqualFold(props.Reference.Registry, dockerhub.Registry+":"+defaultPort) {
 		// A port-qualified "docker.io:443" is not the Docker Hub alias
 		// (Host() leaves it unchanged), so it must not match "docker.io".
 		registry = strings.ToLower(props.Reference.Registry)

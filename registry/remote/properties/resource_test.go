@@ -161,3 +161,18 @@ func TestResourceString(t *testing.T) {
 		})
 	}
 }
+
+func TestResource_Host_forms(t *testing.T) {
+	for registry, want := range map[string]string{
+		"docker.io":            "registry-1.docker.io",
+		"registry-1.docker.io": "registry-1.docker.io",
+		"DOCKER.IO":            "DOCKER.IO",
+		"docker.io:443":        "docker.io:443",
+		"index.docker.io":      "index.docker.io",
+		"":                     "",
+	} {
+		if got := (Resource{Registry: registry}).Host(); got != want {
+			t.Errorf("Resource{Registry: %q}.Host() = %q, want %q", registry, got, want)
+		}
+	}
+}
