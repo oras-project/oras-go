@@ -101,6 +101,13 @@ func (e *ReferrersError) IsReferrersIndexDelete() bool {
 	return e.Op == opDeleteReferrersIndex
 }
 
+// isReferrersIndexDeleteError reports whether err only says that a replaced
+// referrers index could not be deleted.
+func isReferrersIndexDeleteError(err error) bool {
+	var referrersErr *ReferrersError
+	return errors.As(err, &referrersErr) && referrersErr.IsReferrersIndexDelete()
+}
+
 // buildReferrersTag builds the referrers tag for the given manifest descriptor.
 // Format: <algorithm>-<digest>
 // Reference: https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#unavailable-referrers-api
