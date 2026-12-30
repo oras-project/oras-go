@@ -18,12 +18,10 @@ package registryutil
 import (
 	"context"
 	"io"
-	"sync"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3/content"
 	"github.com/oras-project/oras-go/v3/internal/cas"
-	"github.com/oras-project/oras-go/v3/internal/ioutil"
 	"github.com/oras-project/oras-go/v3/registry"
 )
 
@@ -69,34 +67,5 @@ func (p *Proxy) FetchReference(ctx context.Context, reference string) (ocispec.D
 	}
 
 	// cache content while reading
-	pr, pw := io.Pipe()
-	var wg sync.WaitGroup
-	wg.Add(1)
-	var pushErr error
-	go func() {
-		defer wg.Done()
-		pushErr = p.Cache.Push(ctx, target, pr)
-		if pushErr != nil {
-			pr.CloseWithError(pushErr)
-		}
-	}()
-	closer := ioutil.CloserFunc(func() error {
-		rcErr := rc.Close()
-		if err := pw.Close(); err != nil {
-			return err
-		}
-		wg.Wait()
-		if pushErr != nil {
-			return pushErr
-		}
-		return rcErr
-	})
-
-	return target, struct {
-		io.Reader
-		io.Closer
-	}{
-		Reader: io.TeeReader(rc, pw),
-		Closer: closer,
-	}, nil
+	return target, cas.CacheReadCloser(ctx, rc, target, p.Cache), nil
 }
