@@ -1206,8 +1206,8 @@ func TestLoadConfigs_Default_DockerFirst(t *testing.T) {
 	if fileAuth(t, filepath.Join(tmp, ".config", "containers", "auth.json"), "put.example.com") != "" {
 		t.Error("default Put should not write auth.json")
 	}
-	if err := store.Delete(context.Background(), host); err != nil {
-		t.Fatal(err)
+	if err := store.Delete(context.Background(), host); !errors.Is(err, credentials.ErrCredentialsRemain) {
+		t.Errorf("default Delete error = %v, want ErrCredentialsRemain", err)
 	}
 	if fileAuth(t, filepath.Join(tmp, "docker", "config.json"), host) != "" {
 		t.Error("default Delete should clear Docker")
@@ -2022,8 +2022,12 @@ func TestConfigs_CredentialStore_SourceOrder_PutDelete(t *testing.T) {
 			}
 
 			for _, key := range []string{host, host + "/demo"} {
-				if err := store.Delete(ctx, key); err != nil {
+				err := store.Delete(ctx, key)
+				if prefer && err != nil {
 					t.Fatal(err)
+				}
+				if !prefer && !errors.Is(err, credentials.ErrCredentialsRemain) {
+					t.Errorf("default Delete(%s) error = %v, want ErrCredentialsRemain", key, err)
 				}
 				inDocker, inAuth := fileAuth(t, dockerPath, key) != "", fileAuth(t, authPath, key) != ""
 				if inDocker {
