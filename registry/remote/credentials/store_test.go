@@ -838,11 +838,11 @@ func Test_FileStore_Delete_dockerHub_error(t *testing.T) {
 			cfg := configfile.NewConfig()
 			fs := newFileStore(cfg)
 			fs.Hierarchical = true
-			if err := fs.Put(ctx, "docker.io", Credential{Username: "podman", Password: "pass"}); err != nil {
-				t.Fatal("FileStore.Put() error =", err)
+			if err := cfg.PutAuthConfig(serverAddr, NewAuthConfig("podman", "pass", "", "")); err != nil {
+				t.Fatal("PutAuthConfig() error =", err)
 			}
-			if err := fs.Put(ctx, serverAddr, want); err != nil {
-				t.Fatal("FileStore.Put() error =", err)
+			if err := cfg.PutAuthConfig("docker.io", NewAuthConfig(want.Username, want.Password, "", "")); err != nil {
+				t.Fatal("PutAuthConfig() error =", err)
 			}
 
 			wantErr := errors.New("save failed")
@@ -854,6 +854,196 @@ func Test_FileStore_Delete_dockerHub_error(t *testing.T) {
 				t.Errorf("FileStore.Get() = %v, %v, want %v", got, err, want)
 			}
 		})
+	}
+}
+
+func Test_FileStore_Get_dockerHub(t *testing.T) {
+	const serverAddr = "https://index.docker.io/v1/"
+	address := NewAuthConfig("address", "pass", "", "")
+	alias := NewAuthConfig("alias", "pass", "", "")
+	addressCred := Credential{Username: "address", Password: "pass"}
+	aliasCred := Credential{Username: "alias", Password: "pass"}
+	tests := []struct {
+		name  string
+		auths map[string]configfile.AuthConfig
+		// want is the credential with Hierarchical set, wantExact without.
+		want      Credential
+		wantExact Credential
+	}{
+		{
+			name:  "docker.io",
+			auths: map[string]configfile.AuthConfig{"docker.io": alias},
+			want:  aliasCred,
+		},
+		{
+			name:  "docker.io with a scheme",
+			auths: map[string]configfile.AuthConfig{"https://docker.io/": alias},
+			want:  aliasCred,
+		},
+		{
+			name:      "server address",
+			auths:     map[string]configfile.AuthConfig{serverAddr: address},
+			want:      addressCred,
+			wantExact: addressCred,
+		},
+		{
+			name:      "docker.io wins over server address",
+			auths:     map[string]configfile.AuthConfig{serverAddr: address, "docker.io": alias},
+			want:      aliasCred,
+			wantExact: addressCred,
+		},
+		{
+			name:      "empty docker.io falls back to server address",
+			auths:     map[string]configfile.AuthConfig{serverAddr: address, "docker.io": {}},
+			want:      addressCred,
+			wantExact: addressCred,
+		},
+		{
+			name:  "parent of the server address",
+			auths: map[string]configfile.AuthConfig{"https://index.docker.io": address},
+			want:  addressCred,
+		},
+		{
+			name:  "docker.io namespace does not match",
+			auths: map[string]configfile.AuthConfig{"docker.io/library": alias},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := configfile.NewConfig()
+			for addr, authCfg := range tt.auths {
+				if err := cfg.SetAuthConfig(addr, authCfg); err != nil {
+					t.Fatal("SetAuthConfig() error =", err)
+				}
+			}
+			fs := newFileStore(cfg)
+			for hierarchical, want := range map[bool]Credential{true: tt.want, false: tt.wantExact} {
+				fs.Hierarchical = hierarchical
+				got, err := fs.Get(context.Background(), serverAddr)
+				if err != nil {
+					t.Fatalf("FileStore.Get() with Hierarchical = %v error = %v", hierarchical, err)
+				}
+				if got != want {
+					t.Errorf("FileStore.Get() with Hierarchical = %v = %v, want %v", hierarchical, got, want)
+				}
+			}
+		})
+	}
+}
+
+func Test_FileStore_Get_dockerHub_error(t *testing.T) {
+	for _, entry := range []string{`"not an object"`, `{"auth":"not base64"}`} {
+		configPath := filepath.Join(t.TempDir(), "auth.json")
+		content := `{"auths":{"docker.io":` + entry + `,"https://index.docker.io/v1/":{"auth":"dXNlcjpwYXNz"}}}`
+		if err := os.WriteFile(configPath, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		fs, err := NewFileStore(configPath)
+		if err != nil {
+			t.Fatal("NewFileStore() error =", err)
+		}
+		fs.Hierarchical = true
+		if got, err := fs.Get(context.Background(), "https://index.docker.io/v1/"); err == nil {
+			t.Errorf("FileStore.Get() with docker.io entry %s = %v, want an error", entry, got)
+		}
+	}
+}
+
+func Test_FileStore_Put_dockerHub(t *testing.T) {
+	const serverAddr = "https://index.docker.io/v1/"
+	ctx := context.Background()
+	oldAuth := configtest.AuthConfig{Auth: "b2xkOnBhc3M="} // old:pass
+	newAuth := configtest.AuthConfig{Auth: "bmV3OnBhc3M="} // new:pass
+	newCred := Credential{Username: "new", Password: "pass"}
+	tests := []struct {
+		name         string
+		hierarchical bool
+		auths        map[string]configtest.AuthConfig
+		wantAuths    map[string]configtest.AuthConfig
+	}{
+		{
+			name:         "hierarchical, no entry",
+			hierarchical: true,
+			wantAuths:    map[string]configtest.AuthConfig{"docker.io": newAuth},
+		},
+		{
+			name:         "hierarchical, server address",
+			hierarchical: true,
+			auths:        map[string]configtest.AuthConfig{serverAddr: oldAuth},
+			wantAuths:    map[string]configtest.AuthConfig{"docker.io": newAuth},
+		},
+		{
+			name:         "hierarchical, docker.io",
+			hierarchical: true,
+			auths:        map[string]configtest.AuthConfig{"docker.io": oldAuth},
+			wantAuths:    map[string]configtest.AuthConfig{"docker.io": newAuth},
+		},
+		{
+			name:         "hierarchical, both keys and others",
+			hierarchical: true,
+			auths:        map[string]configtest.AuthConfig{serverAddr: oldAuth, "docker.io": oldAuth, "docker.io/library": oldAuth, "quay.io": oldAuth},
+			wantAuths:    map[string]configtest.AuthConfig{"docker.io": newAuth, "docker.io/library": oldAuth, "quay.io": oldAuth},
+		},
+		{
+			name:      "not hierarchical, both keys",
+			auths:     map[string]configtest.AuthConfig{serverAddr: oldAuth, "docker.io": oldAuth},
+			wantAuths: map[string]configtest.AuthConfig{serverAddr: newAuth, "docker.io": oldAuth},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "auth.json")
+			jsonBytes, err := json.Marshal(configtest.Config{AuthConfigs: tt.auths})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(configPath, jsonBytes, 0600); err != nil {
+				t.Fatal(err)
+			}
+			fs, err := NewFileStore(configPath)
+			if err != nil {
+				t.Fatal("NewFileStore() error =", err)
+			}
+			fs.Hierarchical = tt.hierarchical
+
+			if err := fs.Put(ctx, serverAddr, newCred); err != nil {
+				t.Fatal("FileStore.Put() error =", err)
+			}
+			if got, err := fs.Get(ctx, serverAddr); err != nil || got != newCred {
+				t.Errorf("FileStore.Get() = %v, %v, want %v", got, err, newCred)
+			}
+			gotBytes, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var gotCfg configtest.Config
+			if err := json.Unmarshal(gotBytes, &gotCfg); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(gotCfg.AuthConfigs, tt.wantAuths) {
+				t.Errorf("auths = %v, want %v", gotCfg.AuthConfigs, tt.wantAuths)
+			}
+		})
+	}
+}
+
+func Test_FileStore_Put_dockerHub_error(t *testing.T) {
+	const serverAddr = "https://index.docker.io/v1/"
+	ctx := context.Background()
+	cfg := configfile.NewConfig()
+	if err := cfg.PutAuthConfig(serverAddr, NewAuthConfig("old", "pass", "", "")); err != nil {
+		t.Fatal("PutAuthConfig() error =", err)
+	}
+	wantErr := errors.New("save failed")
+	fs := newFileStore(&failingDeleteConfig{ConfigFile: cfg, err: wantErr})
+	fs.Hierarchical = true
+
+	want := Credential{Username: "new", Password: "pass"}
+	if err := fs.Put(ctx, serverAddr, want); !errors.Is(err, wantErr) {
+		t.Errorf("FileStore.Put() error = %v, want %v", err, wantErr)
+	}
+	if got, err := fs.Get(ctx, serverAddr); err != nil || got != want {
+		t.Errorf("FileStore.Get() = %v, %v, want %v", got, err, want)
 	}
 }
 
@@ -1607,6 +1797,39 @@ func Test_inheritedHelperStore_Put_helperError(t *testing.T) {
 	store := inheritedHelperStore{&nativeStore{&testExecuter{}}}
 	if err := store.Put(context.Background(), "localhost:500/unknown", Credential{}); err == nil {
 		t.Error("inheritedHelperStore.Put() error = nil, want error")
+	}
+}
+
+func Test_FileStore_Get_dockerHubForms(t *testing.T) {
+	ctx := context.Background()
+	alias := Credential{Username: "podman", Password: "pass"}
+	tests := []struct {
+		serverAddress string
+		want          Credential
+	}{
+		{"https://index.docker.io/v1/", alias},
+		// only the exact key also reads docker.io
+		{"https://index.docker.io/v1", EmptyCredential},
+		{"http://index.docker.io/v1/", EmptyCredential},
+		{"index.docker.io/v1/", EmptyCredential},
+		{"https://INDEX.DOCKER.IO/v1/", EmptyCredential},
+		{"registry-1.docker.io", EmptyCredential},
+	}
+	for _, tt := range tests {
+		t.Run(tt.serverAddress, func(t *testing.T) {
+			fs := newFileStore(configfile.NewConfig())
+			fs.Hierarchical = true
+			if err := fs.Put(ctx, "docker.io", alias); err != nil {
+				t.Fatal("FileStore.Put() error =", err)
+			}
+			got, err := fs.Get(ctx, tt.serverAddress)
+			if err != nil {
+				t.Fatal("FileStore.Get() error =", err)
+			}
+			if got != tt.want {
+				t.Errorf("FileStore.Get() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 

@@ -130,13 +130,16 @@ type StoreOptions struct {
 	// containers-auth.json (Podman/Buildah). When false (default), exact
 	// hostname matching is used, as in Docker config.json.
 	//
-	// This only affects credential lookup in the plaintext file store. A
-	// credential helper is always selected by nearest configured parent, and
-	// the selected helper and native stores are always keyed by the exact
-	// server address, regardless of this option.
+	// Except for Docker Hub, this only affects credential lookup in the
+	// plaintext file store. A credential helper is always selected by nearest
+	// configured parent, and the selected helper and native stores are always
+	// keyed by the exact server address, regardless of this option.
 	//
-	// For Docker Hub, the lookup falls back to the "docker.io" entry, so
-	// deleting the Docker Hub credential removes that entry as well.
+	// For Docker Hub, the plaintext file store uses the "docker.io" key, as
+	// Podman does. An entry under "https://index.docker.io/v1/" is still read
+	// if there is no "docker.io" credential. Saving the Docker Hub credential
+	// replaces both entries with a single "docker.io" one, and deleting it
+	// removes both.
 	//
 	// It also makes the store authoritative for namespace matching, reported
 	// through [NamespaceMatcher]: a key that is present but holds no

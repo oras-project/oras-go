@@ -1916,7 +1916,7 @@ func TestConfigs_CredentialStore_SourceOrder(t *testing.T) {
 		{"auth.json docker.io key, prefer", map[string]string{"other.example.com": "docker"}, map[string]string{"docker.io": "authjson"}, true, dockerHub, "authjson"},
 		{"auth.json docker.io key, Docker server address, default", map[string]string{dockerHubKey: "docker"}, map[string]string{"docker.io": "authjson"}, false, dockerHub, "docker"},
 		{"auth.json docker.io key, Docker server address, prefer", map[string]string{dockerHubKey: "docker"}, map[string]string{"docker.io": "authjson"}, true, dockerHub, "authjson"},
-		{"auth.json both Docker Hub keys", nil, map[string]string{dockerHubKey: "address", "docker.io": "alias"}, false, dockerHub, "address"},
+		{"auth.json both Docker Hub keys", nil, map[string]string{dockerHubKey: "address", "docker.io": "alias"}, false, dockerHub, "alias"},
 		{"auth.json empty docker.io key", nil, map[string]string{"docker.io": ""}, false, dockerHub, ""},
 		{"Docker docker.io key", map[string]string{"docker.io": "docker"}, nil, false, dockerHub, ""},
 		{"ipv6 host in both, default, repository", map[string]string{"[::1]:5000": "docker"}, map[string]string{"[::1]:5000/demo": "authns"}, false, properties.Resource{Registry: "[::1]:5000", Path: "demo/private"}, "docker"},
