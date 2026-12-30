@@ -17,6 +17,8 @@ package config
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -726,5 +728,44 @@ func TestNewRegistryProperties_RejectsMultipleURLSchemes(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A table with only a wildcard location matches subdomains, but gives no host
+// to rewrite them to. Its other settings and its mirrors still apply.
+func TestNewRegistryProperties_WildcardLocationOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registries.conf")
+	conf := `[[registry]]
+location = "*.example.com"
+insecure = true
+
+[[registry.mirror]]
+location = "mirror.example.org/cache"
+`
+	if err := os.WriteFile(path, []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	regConfig, err := LoadRegistriesConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	props, err := NewRegistryProperties("app.example.com/team/app:v1", regConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := props.Reference.Registry, "app.example.com"; got != want {
+		t.Errorf("Reference.Registry = %q, want %q", got, want)
+	}
+	if got, want := props.Reference.Repository, "team/app"; got != want {
+		t.Errorf("Reference.Repository = %q, want %q", got, want)
+	}
+	if !props.Transport.Insecure {
+		t.Error("Transport.Insecure = false, want true")
+	}
+	if len(props.Mirrors) != 1 {
+		t.Fatalf("len(Mirrors) = %d, want 1", len(props.Mirrors))
+	}
+	if got, want := props.Mirrors[0].Location+"/"+props.Mirrors[0].Repository, "mirror.example.org/cache/team/app"; got != want {
+		t.Errorf("mirror = %q, want %q", got, want)
 	}
 }
