@@ -26,6 +26,7 @@ import (
 
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/oras-project/oras-go/v3/internal/registryutil"
 	"github.com/oras-project/oras-go/v3/registry/remote/auth"
 	"github.com/oras-project/oras-go/v3/registry/remote/credentials"
 	"github.com/oras-project/oras-go/v3/registry/remote/properties"
@@ -74,6 +75,55 @@ func Test_Repository_Exists_mirrorMissing_fallsToPrimary(t *testing.T) {
 	}
 	if !ok {
 		t.Error("content exists on the primary but Exists reported false after the mirror missed")
+	}
+}
+
+// Test_Repository_Exists_pushTarget covers the check before a push. The push
+// goes to the primary, so content that only a mirror has must be reported as
+// missing, while a plain Exists still finds it on the mirror.
+func Test_Repository_Exists_pushTarget(t *testing.T) {
+	content := []byte("only on the mirror")
+	target := ocispec.Descriptor{
+		MediaType: "application/octet-stream",
+		Digest:    digest.FromBytes(content),
+		Size:      int64(len(content)),
+	}
+
+	mirrorServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", target.MediaType)
+		w.Header().Set("Docker-Content-Digest", target.Digest.String())
+		w.Header().Set("Content-Length", fmt.Sprint(target.Size))
+	}))
+	defer mirrorServer.Close()
+
+	primaryServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer primaryServer.Close()
+
+	primary := repoFromServer(t, primaryServer)
+	primary.mirrors = []mirrorRepository{
+		{Repository: repoFromServer(t, mirrorServer), pullFromMirror: PullFromMirrorAll},
+	}
+
+	tests := []struct {
+		name string
+		ctx  context.Context
+		want bool
+	}{
+		{name: "read", ctx: t.Context(), want: true},
+		{name: "push target", ctx: registryutil.WithPushTarget(t.Context()), want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := primary.Exists(tt.ctx, target)
+			if err != nil {
+				t.Fatalf("Exists() error = %v", err)
+			}
+			if got != tt.want {
+				t.Errorf("Exists() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 

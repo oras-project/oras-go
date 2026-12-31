@@ -31,6 +31,7 @@ import (
 	"github.com/oras-project/oras-go/v3/content"
 	"github.com/oras-project/oras-go/v3/errdef"
 	"github.com/oras-project/oras-go/v3/internal/descriptor"
+	"github.com/oras-project/oras-go/v3/internal/registryutil"
 	"github.com/oras-project/oras-go/v3/internal/spec"
 )
 
@@ -524,7 +525,7 @@ func emptyJSONDescriptor(alg digest.Algorithm) ocispec.Descriptor {
 // target.
 func pushIfNotExist(ctx context.Context, pusher content.Pusher, desc ocispec.Descriptor, data []byte) error {
 	if ros, ok := pusher.(content.ReadOnlyStorage); ok {
-		exists, err := ros.Exists(ctx, desc)
+		exists, err := ros.Exists(registryutil.WithPushTarget(ctx), desc)
 		if err != nil {
 			return fmt.Errorf("failed to check existence: %s: %s: %w", desc.Digest.String(), desc.MediaType, err)
 		}
