@@ -210,6 +210,21 @@ func TestNewReference(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "invalid - registry port out of range",
+			input:   "localhost:99999/repo:tag",
+			wantErr: true,
+		},
+		{
+			name:    "invalid - registry port zero",
+			input:   "localhost:0/repo:tag",
+			wantErr: true,
+		},
+		{
+			name:    "invalid - bracketed IPv6 registry port out of range",
+			input:   "[::1]:65536/repo:tag",
+			wantErr: true,
+		},
+		{
 			name:     "bracketed IPv6 registry",
 			input:    "[::1]/repo:tag",
 			wantReg:  "[::1]",

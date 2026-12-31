@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/opencontainers/go-digest"
@@ -291,6 +292,14 @@ func (r Reference) ValidateRegistry() error {
 	}
 	if strings.Contains(uri.Hostname(), ":") && !strings.HasPrefix(r.Registry, "[") {
 		return fmt.Errorf("%w: invalid registry %q", errdef.ErrInvalidReference, r.Registry)
+	}
+	// url.ParseRequestURI only checks that the port is numeric; reject
+	// ports no TCP connection could ever use instead of failing later
+	// at dial time.
+	if port := uri.Port(); port != "" {
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("%w: invalid registry %q", errdef.ErrInvalidReference, r.Registry)
+		}
 	}
 	return nil
 }
