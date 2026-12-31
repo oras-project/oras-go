@@ -148,3 +148,18 @@ func TestRequestError_Unwrap_errorResponse(t *testing.T) {
 		t.Errorf("errors.As(%v, Error) did not reach the error code", err)
 	}
 }
+
+func TestErrorResponse_Error_redactsPasswordAndHandlesNilURL(t *testing.T) {
+	err := &ErrorResponse{
+		Method:     "GET",
+		URL:        mustParseURL(t, "https://user:secret@registry.example/v2/"),
+		StatusCode: 401,
+	}
+	if got := err.Error(); strings.Contains(got, "secret") || !strings.Contains(got, "user:xxxxx@registry.example") {
+		t.Errorf("ErrorResponse.Error() = %q, want password redacted", got)
+	}
+	nilURL := &ErrorResponse{Method: "GET", StatusCode: 500}
+	if got, want := nilURL.Error(), `GET "": response status code 500: Internal Server Error`; got != want {
+		t.Errorf("ErrorResponse.Error() with nil URL = %q, want %q", got, want)
+	}
+}
