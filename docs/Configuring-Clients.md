@@ -40,7 +40,7 @@ Mirrors come from `registries.conf` and are applied by `ClientBuilder.NewReposit
 - `digest-only` accepts only digest references.
 - `tag-only` accepts only tag references.
 
-A context cancellation or deadline error stops the operation immediately instead of trying another mirror. Writes always go to the primary registry. Each mirror gets its own client. Credentials are resolved for the mirror's host through the credential store rather than copied from the primary. The mirror's transport takes only `insecure` from `registries.conf`; `containers-certs.d` TLS settings are applied to the primary host only.
+A context cancellation or deadline error stops the operation immediately instead of trying another mirror. Writes always go to the primary registry, and copy and pack operations check only the primary for content that is already there. Each mirror gets its own client. Credentials are resolved for the mirror's host through the credential store rather than copied from the primary. The mirror's transport takes only `insecure` from `registries.conf`; `containers-certs.d` TLS settings are applied to the primary host only.
 
 ## Policy and signatures
 

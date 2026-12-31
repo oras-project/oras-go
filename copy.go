@@ -322,7 +322,7 @@ func copyGraph(ctx context.Context, src content.ReadOnlyStorage, dst content.Sto
 
 		if !findSuccessorsFirst || len(successors) != 0 {
 			// skip if a rooted sub-DAG exists
-			exists, err := dst.Exists(ctx, desc)
+			exists, err := dst.Exists(registryutil.WithPushTarget(ctx), desc)
 			if err != nil {
 				return newCopyError("Exists", CopyErrorOriginDestination, desc, err)
 			}
