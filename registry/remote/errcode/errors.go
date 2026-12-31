@@ -108,7 +108,8 @@ type ErrorResponse struct {
 	Errors     Errors
 }
 
-// Error returns a error string describing the error.
+// Error returns a error string describing the error, with any password in
+// the URL redacted, matching [RequestError.Error].
 func (err *ErrorResponse) Error() string {
 	var errmsg string
 	if len(err.Errors) > 0 {
@@ -116,7 +117,11 @@ func (err *ErrorResponse) Error() string {
 	} else {
 		errmsg = http.StatusText(err.StatusCode)
 	}
-	return fmt.Sprintf("%s %q: response status code %d: %s", err.Method, err.URL, err.StatusCode, errmsg)
+	var u string
+	if err.URL != nil {
+		u = err.URL.Redacted()
+	}
+	return fmt.Sprintf("%s %q: response status code %d: %s", err.Method, u, err.StatusCode, errmsg)
 }
 
 // Unwrap returns the internal errors of err if any.

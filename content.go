@@ -99,6 +99,8 @@ type TagNOptions struct {
 }
 
 // TagN tags the descriptor identified by srcReference with dstReferences.
+// If target is a repository with mirrors, srcReference is read from the primary
+// registry.
 func TagN(ctx context.Context, target Target, srcReference string, dstReferences []string, opts TagNOptions) (ocispec.Descriptor, error) {
 	switch len(dstReferences) {
 	case 0:
@@ -125,7 +127,7 @@ func TagN(ctx context.Context, target Target, srcReference string, dstReferences
 			ctx = auth.AppendRepositoryScope(ctx, ref, auth.ActionPull, auth.ActionPush)
 		}
 
-		desc, contentBytes, err := FetchBytes(ctx, target, srcReference, FetchBytesOptions{
+		desc, contentBytes, err := FetchBytes(ctx, tagSource(target), srcReference, FetchBytesOptions{
 			MaxBytes: opts.MaxMetadataBytes,
 		})
 		if err != nil {
@@ -169,9 +171,21 @@ func TagN(ctx context.Context, target Target, srcReference string, dstReferences
 	return desc, nil
 }
 
+// tagSource returns the storage that Tag and TagN read the source reference
+// from. A repository may answer FetchReference from a mirror, where the tag can
+// point to older content than on the registry that receives the new tag. Its
+// manifest store always uses the registry that is written to.
+func tagSource(target Target) ReadOnlyTarget {
+	if repo, ok := target.(registry.Repository); ok {
+		return repo.Manifests()
+	}
+	return target
+}
+
 // Tag tags the descriptor identified by src with dst.
+// If target is a repository with mirrors, src is read from the primary registry.
 func Tag(ctx context.Context, target Target, src, dst string) (ocispec.Descriptor, error) {
-	refFetcher, okFetch := target.(registry.ReferenceFetcher)
+	refFetcher, okFetch := tagSource(target).(registry.ReferenceFetcher)
 	refPusher, okPush := target.(registry.ReferencePusher)
 	if okFetch && okPush {
 		if ref, ok, err := parseReferenceForScope(target, src); ok {
