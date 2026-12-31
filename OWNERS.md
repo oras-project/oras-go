@@ -4,6 +4,7 @@ Owners:
   - Andrew Block (@sabre1041)
   - Manan Agarwal (@thisis-manan)
   - Shiwei Zhang (@shizhMSFT)
+  - Tanvir Ahmed Tian (@TanvirTian)
   - Terry Howe (@TerryHowe)
 
 Emeritus:
