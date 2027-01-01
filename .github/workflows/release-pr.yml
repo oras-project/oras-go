@@ -41,7 +41,8 @@ concurrency:
 jobs:
   release-pr:
     # Schedules only run from main, so main's copy of this file covers v2 too.
-    if: github.ref == 'refs/heads/main'
+    # Forks don't have the release App credentials, so the job is skipped there.
+    if: github.repository == 'oras-project/oras-go' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: release
     permissions:
