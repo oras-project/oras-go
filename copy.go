@@ -124,6 +124,17 @@ type CopyGraphOptions struct {
 	// Existing qualifying blobs are passed through PreCopy and PostCopy instead
 	// of OnCopySkipped. If MountFrom is set, a mount is attempted for them.
 	SkipExistsCheckBelowSize int64
+	// TraverseExisting makes CopyGraph visit the successors of manifests that
+	// already exist in the destination, copying any missing content in the
+	// sub-DAG. The existing manifest itself is not pushed again, and
+	// OnCopySkipped is called for it after its successors have been visited.
+	// Existing leaf blobs are still skipped as they are by default.
+	//
+	// An existing manifest is fetched from the source to find its successors,
+	// which means extra source requests for sub-DAGs that were previously
+	// pruned by the existence check. SkipExistsCheckBelowSize keeps its
+	// current behaviour.
+	TraverseExisting bool
 	// PreCopy handles the current descriptor before it is copied. PreCopy can
 	// return a SkipNode to signal that desc should be skipped when it already
 	// exists in the target.
@@ -276,6 +287,29 @@ func copyGraph(ctx context.Context, src content.ReadOnlyStorage, dst content.Sto
 			return nil
 		}
 
+		// visitSuccessors processes the successors and waits for them to complete.
+		visitSuccessors := func() error {
+			if len(successors) == 0 {
+				return nil
+			}
+			region.End()
+			if err := syncutil.Go(ctx, limiter, fn, successors...); err != nil {
+				return err
+			}
+			for _, node := range successors {
+				done, committed := tracker.TryCommit(node)
+				if committed {
+					return fmt.Errorf("%s: %s: successor not committed", desc.Digest, node.Digest)
+				}
+				select {
+				case <-done:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return region.Start()
+		}
+
 		// Find successors first for non-manifest nodes eligible for the
 		// small-blob optimization. Manifests keep the existence check first so an
 		// existing rooted sub-DAG is pruned without fetching it from the source.
@@ -288,11 +322,24 @@ func copyGraph(ctx context.Context, src content.ReadOnlyStorage, dst content.Sto
 
 		if !findSuccessorsFirst || len(successors) != 0 {
 			// skip if a rooted sub-DAG exists
-			exists, err := dst.Exists(ctx, desc)
+			exists, err := dst.Exists(registryutil.WithPushTarget(ctx), desc)
 			if err != nil {
 				return newCopyError("Exists", CopyErrorOriginDestination, desc, err)
 			}
 			if exists {
+				if opts.TraverseExisting && descriptor.IsManifest(desc) {
+					// Copy any missing content under the existing manifest. The
+					// manifest itself is neither pushed nor retried on push errors.
+					if err := findSuccessors(); err != nil {
+						return err
+					}
+					if err := visitSuccessors(); err != nil {
+						return err
+					}
+				}
+				// OnCopySkipped is called after successors are visited so that
+				// callbacks relying on the sub-DAG being complete observe the
+				// repaired state.
 				if opts.OnCopySkipped != nil {
 					if err := opts.OnCopySkipped(ctx, desc); err != nil {
 						return err
@@ -309,26 +356,9 @@ func copyGraph(ctx context.Context, src content.ReadOnlyStorage, dst content.Sto
 			}
 		}
 
-		if len(successors) != 0 {
-			// for non-leaf nodes, process successors and wait for them to complete
-			region.End()
-			if err := syncutil.Go(ctx, limiter, fn, successors...); err != nil {
-				return err
-			}
-			for _, node := range successors {
-				done, committed := tracker.TryCommit(node)
-				if committed {
-					return fmt.Errorf("%s: %s: successor not committed", desc.Digest, node.Digest)
-				}
-				select {
-				case <-done:
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-			if err := region.Start(); err != nil {
-				return err
-			}
+		// for non-leaf nodes, process successors and wait for them to complete
+		if err := visitSuccessors(); err != nil {
+			return err
 		}
 
 		exists, err := proxy.Cache.Exists(ctx, desc)

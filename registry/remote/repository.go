@@ -41,6 +41,7 @@ import (
 	"github.com/oras-project/oras-go/v3/internal/cas"
 	"github.com/oras-project/oras-go/v3/internal/httputil"
 	"github.com/oras-project/oras-go/v3/internal/ioutil"
+	"github.com/oras-project/oras-go/v3/internal/registryutil"
 	"github.com/oras-project/oras-go/v3/internal/spec"
 	"github.com/oras-project/oras-go/v3/internal/syncutil"
 	"github.com/oras-project/oras-go/v3/registry"
@@ -546,8 +547,9 @@ func (r *Repository) Push(ctx context.Context, expected ocispec.Descriptor, cont
 // is not configured) is pushed in chunks. Unlike Push, it cannot fall back to a
 // monolithic upload, so the push fails if the registry does not support chunked
 // uploads, or advertises an OCI-Chunk-Min-Length above both 32 MiB and the
-// effective MaxChunkSize. In the latter case, set MaxChunkSize to at least the
-// advertised minimum. Up to about twice the chunk size is held in memory.
+// effective MaxChunkSize. In the latter case, the error wraps a
+// [ChunkMinLengthError]; set MaxChunkSize to at least the advertised minimum. Up
+// to about twice the chunk size is held in memory.
 func (r *Repository) UnsafePush(ctx context.Context, expected ocispec.Descriptor, content io.Reader) (ocispec.Descriptor, error) {
 	if isManifest(r.manifestMediaTypes(), expected) {
 		return r.manifests().UnsafePush(ctx, expected, content)
@@ -573,10 +575,17 @@ func (r *Repository) Mount(ctx context.Context, desc ocispec.Descriptor, fromRep
 }
 
 // Exists returns true if the described content exists.
-// If mirrors are configured, they are tried in order before the primary.
+// If mirrors are configured, they are tried in order before the primary, so a
+// positive result does not mean that the primary has the content. To decide
+// whether to push, use the Exists method of [Repository.Blobs] or
+// [Repository.Manifests], which ask the primary only.
 func (r *Repository) Exists(ctx context.Context, target ocispec.Descriptor) (bool, error) {
 	if err := r.checkDescriptorWritePolicy(ctx, target); err != nil {
 		return false, err
+	}
+	if registryutil.IsPushTarget(ctx) {
+		// The caller pushes what is missing, and pushes go to the primary.
+		return r.exists(ctx, target)
 	}
 	exists := func(repo *Repository) (bool, error) {
 		return repo.exists(ctx, target)

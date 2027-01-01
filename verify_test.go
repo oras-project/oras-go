@@ -325,7 +325,7 @@ func TestVerifyGraph_FailureClass(t *testing.T) {
 			src:       &blobStorage{data: "foo"},
 			root:      negativeSize,
 			wantClass: oras.FailureInvalid,
-			wantErr:   content.ErrTrailingData,
+			wantErr:   content.ErrInvalidDescriptorSize,
 		},
 		{
 			name:      "invalid successor digest",
