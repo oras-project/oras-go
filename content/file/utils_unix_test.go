@@ -333,7 +333,7 @@ func Test_extractTarDirectory_ReadOnlyDirectorySymlink(t *testing.T) {
 	}
 }
 
-func Test_restoreDirModes(t *testing.T) {
+func Test_restoreDirMetadata(t *testing.T) {
 	tempDir := t.TempDir()
 	dirPath := filepath.Join(tempDir, "base")
 	outsideDir := filepath.Join(tempDir, "outside")
@@ -345,8 +345,20 @@ func Test_restoreDirModes(t *testing.T) {
 	if err := os.Symlink(outsideDir, filepath.Join(dirPath, "link")); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Symlink("sub", filepath.Join(dirPath, "inner")); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(dirPath, "file"), nil, 0600); err != nil {
 		t.Fatal(err)
+	}
+
+	// the directories that the symlinks lead to, none of which may change
+	targets := []string{outsideDir, filepath.Join(outsideDir, "sub"), filepath.Join(dirPath, "sub")}
+	oldTime := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, target := range targets {
+		if err := os.Chtimes(target, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	root, err := os.OpenRoot(tempDir)
@@ -361,24 +373,33 @@ func Test_restoreDirModes(t *testing.T) {
 		wantErr error
 	}{
 		{name: "missing path", path: "base/missing"},
+		{name: "replaced by a symlink", path: "base/inner"},
+		{name: "replaced by a symlink to the outside", path: "base/link"},
 		{name: "parent is a symlink", path: "base/link/sub", wantErr: ErrPathTraversalDisallowed},
 		{name: "parent is a file", path: "base/file/sub", wantErr: syscall.ENOTDIR},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := restoreDirModes(root, dirPath, []dirMode{{path: tt.path, mode: 0500}})
+			mode := os.FileMode(0500)
+			newTime := oldTime.AddDate(1, 0, 0)
+			err := restoreDirMetadata(root, dirPath, []dirMetadata{{path: tt.path, accessTime: newTime, modTime: newTime, mode: &mode}})
 			if !errors.Is(err, tt.wantErr) {
-				t.Errorf("restoreDirModes() error = %v, want %v", err, tt.wantErr)
+				t.Errorf("restoreDirMetadata() error = %v, want %v", err, tt.wantErr)
 			}
 		})
 	}
 
-	fi, err := os.Stat(filepath.Join(outsideDir, "sub"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := fi.Mode().Perm(); got != 0700 {
-		t.Errorf("mode of directory outside the extraction root changed to %v, want %v", got, os.FileMode(0700))
+	for _, target := range targets {
+		fi, err := os.Stat(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fi.Mode().Perm(); got != 0700 {
+			t.Errorf("mode of %s changed to %v, want %v", target, got, os.FileMode(0700))
+		}
+		if got := fi.ModTime(); !got.Equal(oldTime) {
+			t.Errorf("modification time of %s changed to %v, want %v", target, got.UTC(), oldTime)
+		}
 	}
 }
 
@@ -399,7 +420,7 @@ func Test_extractTarDirectory_PreservePermissions_SpecialBits(t *testing.T) {
 		// restored by the chmod that follows the switch
 		{name: "setuid.txt", tarMode: 0o4755, wantMode: os.ModeSetuid | 0755},
 		{name: "sticky-dir", tarMode: 0o1777, isDir: true, wantMode: os.ModeDir | os.ModeSticky | 0777},
-		// a directory its owner cannot write is deferred to restoreDirModes
+		// a directory its owner cannot write is deferred to restoreDirMetadata
 		{name: "setuid-dir", tarMode: 0o4555, isDir: true, wantMode: os.ModeDir | os.ModeSetuid | 0555},
 		// 0o4000000 is os.ModeSticky in the os.FileMode layout and means
 		// nothing as a POSIX mode, so it must not make the file sticky

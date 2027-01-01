@@ -256,7 +256,7 @@ func (l *unpackLimitReader) Read(p []byte) (int, error) {
 // refuses to leave the directory it was opened on.
 func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.Reader, buf []byte, preservePermissions bool, budget *unpackBudget, symlinks *[]extractedSymlink) error {
 	tr := tar.NewReader(r)
-	var dirModes []dirMode
+	var dirs []dirMetadata
 	var rechecked bool
 	defer func() {
 		if !rechecked && len(*symlinks) > 0 {
@@ -271,7 +271,7 @@ func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.
 				if err := recheckSymlinks(root, dirPath, *symlinks); err != nil {
 					return err
 				}
-				return restoreDirModes(root, dirPath, dirModes)
+				return restoreDirMetadata(root, dirPath, dirs)
 			}
 			return err
 		}
@@ -355,8 +355,14 @@ func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.
 			continue
 		}
 
-		// Change access time and modification time if possible (error ignored)
-		_ = root.Chtimes(name, header.AccessTime, header.ModTime)
+		// Change access time and modification time if possible (error ignored).
+		// Those of a directory are set after the last entry, since creating the
+		// entries below the directory changes them again.
+		if header.Typeflag == tar.TypeDir {
+			dirs = append(dirs, dirMetadata{path: name, accessTime: header.AccessTime, modTime: header.ModTime})
+		} else {
+			_ = root.Chtimes(name, header.AccessTime, header.ModTime)
+		}
 
 		// The entries below a directory that its owner cannot read, write or
 		// search would fail to extract. Give the owner access now and set the
@@ -371,7 +377,7 @@ func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.
 				if err := root.Chmod(name, fi.Mode()|0700); err != nil {
 					return err
 				}
-				dirModes = append(dirModes, dirMode{path: name, mode: mode})
+				dirs[len(dirs)-1].mode = &mode
 				continue
 			}
 		}
@@ -387,21 +393,25 @@ func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.
 	}
 }
 
-// dirMode is the mode to set on a directory once all entries are extracted.
-type dirMode struct {
-	path string // the path inside the root
-	mode os.FileMode
+// dirMetadata is the metadata to set on a directory once all entries are
+// extracted.
+type dirMetadata struct {
+	path       string // the path inside the root
+	accessTime time.Time
+	modTime    time.Time
+	mode       *os.FileMode // nil if the directory already has its mode
 }
 
-// restoreDirModes sets the modes of dirs, the last recorded directory first so
-// that a directory is set after the directories inside it. A path that is no
-// longer a directory is skipped, so a symlink is never followed.
-func restoreDirModes(root *os.Root, dirPath string, dirs []dirMode) error {
+// restoreDirMetadata sets the times and modes of dirs, the last recorded
+// directory first so that a directory is set after the directories inside it. A
+// path that is no longer a directory is skipped, so a symlink is never followed.
+func restoreDirMetadata(root *os.Root, dirPath string, dirs []dirMetadata) error {
 	for i := len(dirs) - 1; i >= 0; i-- {
-		if err := checkSymlinkEscape(dirPath, filepath.Join(root.Name(), dirs[i].path)); err != nil {
+		dir := dirs[i]
+		if err := checkSymlinkEscape(dirPath, filepath.Join(root.Name(), dir.path)); err != nil {
 			return err
 		}
-		fi, err := root.Lstat(dirs[i].path)
+		fi, err := root.Lstat(dir.path)
 		if err != nil {
 			if os.IsNotExist(err) {
 				continue
@@ -411,7 +421,12 @@ func restoreDirModes(root *os.Root, dirPath string, dirs []dirMode) error {
 		if !fi.IsDir() {
 			continue
 		}
-		if err := root.Chmod(dirs[i].path, dirs[i].mode); err != nil {
+		// as for files, an error is ignored
+		_ = root.Chtimes(dir.path, dir.accessTime, dir.modTime)
+		if dir.mode == nil {
+			continue
+		}
+		if err := root.Chmod(dir.path, *dir.mode); err != nil {
 			return err
 		}
 	}
