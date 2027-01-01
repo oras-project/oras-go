@@ -54,8 +54,11 @@ var (
 
 const (
 	// opDeleteReferrersIndex represents the operation for deleting a
-	// referrers index.
+	// dangling referrers index.
 	opDeleteReferrersIndex = "DeleteReferrersIndex"
+	// opRemoveReferrersIndex represents the operation for removing the current
+	// referrers index when there are no remaining referrers.
+	opRemoveReferrersIndex = "RemoveReferrersIndex"
 )
 
 // ReferrersError records an error and the operation and the subject descriptor.
@@ -78,8 +81,8 @@ func (e *ReferrersError) Unwrap() error {
 	return e.Err
 }
 
-// IsReferrersIndexDelete tells if e is kind of error related to referrers
-// index deletion.
+// IsReferrersIndexDelete reports whether e is an error deleting a dangling
+// referrers index.
 func (e *ReferrersError) IsReferrersIndexDelete() bool {
 	return e.Op == opDeleteReferrersIndex
 }

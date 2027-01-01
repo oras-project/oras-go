@@ -1926,12 +1926,17 @@ func (s *manifestStore) deleteWithIndexing(ctx context.Context, target ocispec.D
 			return err
 		}
 		indexed, err := s.indexReferrersForDelete(ctx, target, manifestJSON)
-		if err == nil {
-			err = s.repo.delete(ctx, target, true)
+		if err == nil || isReferrersIndexDeleteError(err) {
+			// the referrers index has been updated, even if cleanup failed
+			deleteErr := s.repo.delete(ctx, target, true)
+			if deleteErr == nil {
+				return err
+			}
+			err = deleteErr
 		}
 		if err != nil && indexed {
-			// the referrers index no longer lists a manifest that may still be
-			// in the registry
+			// the referrers index may no longer list a manifest that still
+			// exists in the registry
 			if restoreErr := s.restoreReferrer(ctx, target, manifestJSON); restoreErr != nil {
 				return fmt.Errorf("%w; failed to restore %s in the referrers index: %w", err, target.Digest, restoreErr)
 			}
@@ -1976,8 +1981,8 @@ func (s *manifestStore) restoreReferrer(ctx context.Context, desc ocispec.Descri
 }
 
 // indexReferrersForDelete indexes referrers for manifests with a subject field
-// on manifest delete. It reports whether the updated referrers index is in
-// place, which is also the case if only the replaced index was not deleted.
+// on manifest delete. It reports whether the referrers index may have been
+// updated and needs to be restored if manifest deletion fails.
 //
 // References:
 //   - Latest spec: https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#deleting-manifests
@@ -2004,7 +2009,9 @@ func (s *manifestStore) indexReferrersForDelete(ctx context.Context, desc ocispe
 		return false, nil
 	}
 	err = s.updateReferrersIndex(ctx, subject, referrerChange{desc, referrerOperationRemove})
-	return err == nil || isReferrersIndexDeleteError(err), err
+	var referrersErr *ReferrersError
+	return err == nil || errors.As(err, &referrersErr) &&
+		(referrersErr.IsReferrersIndexDelete() || referrersErr.Op == opRemoveReferrersIndex), err
 }
 
 // Resolve resolves a reference to a descriptor.
@@ -2483,6 +2490,15 @@ func (s *manifestStore) updateReferrersIndex(ctx context.Context, subject ocispe
 			return nil
 		}
 		if err := s.repo.delete(ctx, *oldIndexDesc, true); err != nil {
+			if len(updatedReferrers) == 0 {
+				// no replacement was pushed, so removing the current index is
+				// the referrers update itself
+				return &ReferrersError{
+					Op:      opRemoveReferrersIndex,
+					Err:     fmt.Errorf("failed to remove referrers index %s for referrers tag %s: %w", oldIndexDesc.Digest.String(), referrersTag, err),
+					Subject: subject,
+				}
+			}
 			return &ReferrersError{
 				Op:      opDeleteReferrersIndex,
 				Err:     fmt.Errorf("failed to delete dangling referrers index %s for referrers tag %s: %w", oldIndexDesc.Digest.String(), referrersTag, err),
