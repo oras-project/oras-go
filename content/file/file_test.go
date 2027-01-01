@@ -3036,7 +3036,10 @@ func TestStore_File_Push_DisableOverwrite(t *testing.T) {
 	ctx := context.Background()
 	err = s.Push(ctx, desc, bytes.NewReader(content))
 	if !errors.Is(err, ErrOverwriteDisallowed) {
-		t.Errorf("Store.Push() error = %v, want %v", err, ErrOverwriteDisallowed)
+		t.Fatalf("Store.Push() error = %v, want %v", err, ErrOverwriteDisallowed)
+	}
+	if !strings.Contains(err.Error(), name) {
+		t.Errorf("Store.Push() error = %v, want it to name %q", err, name)
 	}
 }
 
@@ -3119,7 +3122,10 @@ func TestStore_File_Push_DisallowPathTraversal(t *testing.T) {
 	ctx := context.Background()
 	err = s.Push(ctx, desc, bytes.NewReader(content))
 	if !errors.Is(err, ErrPathTraversalDisallowed) {
-		t.Errorf("Store.Push() error = %v, want %v", err, ErrPathTraversalDisallowed)
+		t.Fatalf("Store.Push() error = %v, want %v", err, ErrPathTraversalDisallowed)
+	}
+	if !strings.Contains(err.Error(), name) {
+		t.Errorf("Store.Push() error = %v, want it to name %q", err, name)
 	}
 }
 
