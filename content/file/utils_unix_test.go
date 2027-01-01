@@ -617,3 +617,159 @@ func Test_extractTarDirectory_SymlinkRecheckEscape(t *testing.T) {
 		}
 	})
 }
+
+// Test_extractTarDirectory_RestoresDirTimes checks that the modification time
+// of a directory entry survives the extraction of the entries inside it, which
+// would otherwise leave the directory with the time of the extraction. This
+// includes a directory whose mode is deferred because its owner cannot write
+// it, and the last entry for a directory wins.
+func Test_extractTarDirectory_RestoresDirTimes(t *testing.T) {
+	entryTime := time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC)
+	lastTime := time.Date(2023, 1, 2, 0, 0, 0, 0, time.UTC)
+	entries := []struct {
+		name string
+		dir  bool
+	}{
+		{name: "base", dir: true},
+		{name: "base/b"},
+		{name: "base/sub", dir: true},
+		{name: "base/sub/a"},
+		{name: "base/ro", dir: true},
+		{name: "base/ro/c"},
+	}
+	for _, preservePermissions := range []bool{false, true} {
+		t.Run(fmt.Sprintf("preservePermissions=%v", preservePermissions), func(t *testing.T) {
+			var buf bytes.Buffer
+			tw := tar.NewWriter(&buf)
+			for _, e := range entries {
+				hdr := &tar.Header{Name: e.name, Mode: 0o755, ModTime: entryTime, AccessTime: entryTime}
+				if e.dir {
+					if e.name == "base/ro" {
+						hdr.Mode = 0o555
+					}
+					hdr.Name += "/"
+					hdr.Typeflag = tar.TypeDir
+				} else {
+					hdr.Typeflag = tar.TypeReg
+					hdr.Size = 1
+				}
+				if err := tw.WriteHeader(hdr); err != nil {
+					t.Fatal(err)
+				}
+				if !e.dir {
+					if _, err := tw.Write([]byte("x")); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			// A later entry for base/ro/ sets the time of that directory.
+			if err := tw.WriteHeader(&tar.Header{Name: "base/ro/", Mode: 0o555, Typeflag: tar.TypeDir, ModTime: lastTime, AccessTime: lastTime}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tw.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			tempDir := t.TempDir()
+			t.Cleanup(func() {
+				_ = filepath.WalkDir(tempDir, func(path string, d fs.DirEntry, err error) error {
+					if d != nil && d.IsDir() {
+						_ = os.Chmod(path, 0o777)
+					}
+					return nil
+				})
+			})
+			dirPath := filepath.Join(tempDir, "base")
+			if err := os.Mkdir(dirPath, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := extractTarDirectory(dirPath, "base", bytes.NewReader(buf.Bytes()), make([]byte, 1024), preservePermissions); err != nil {
+				t.Fatalf("extractTarDirectory() error = %v", err)
+			}
+
+			for _, tc := range []struct {
+				path string
+				want time.Time
+			}{
+				{path: dirPath, want: entryTime},
+				{path: filepath.Join(dirPath, "sub"), want: entryTime},
+				{path: filepath.Join(dirPath, "sub", "a"), want: entryTime},
+				{path: filepath.Join(dirPath, "b"), want: entryTime},
+				{path: filepath.Join(dirPath, "ro"), want: lastTime},
+				{path: filepath.Join(dirPath, "ro", "c"), want: entryTime},
+			} {
+				fi, err := os.Lstat(tc.path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := fi.ModTime(); !got.Equal(tc.want) {
+					t.Errorf("ModTime of %s = %v, want %v", tc.path, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// Test_restoreDirTimes checks that restoreDirTimes never follows a symlink
+// (GHSA-jh75-xv39-vhvx) and skips paths that are no longer directories.
+func Test_restoreDirTimes(t *testing.T) {
+	tempDir := t.TempDir()
+	dirPath := filepath.Join(tempDir, "base")
+	outsideDir := filepath.Join(tempDir, "outside")
+	for _, dir := range []string{filepath.Join(dirPath, "sub"), outsideDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(dirPath, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirPath, "file"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outsideTime := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(outsideDir, outsideTime, outsideTime); err != nil {
+		t.Fatal(err)
+	}
+	wantTime := time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC)
+
+	root, err := os.OpenRoot(tempDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	for _, tc := range []struct {
+		name    string
+		path    string
+		wantErr error
+	}{
+		{name: "missing path", path: "base/missing"},
+		{name: "symlink", path: "base/link"},
+		{name: "parent is a symlink", path: "base/link/sub", wantErr: ErrPathTraversalDisallowed},
+		{name: "parent is a file", path: "base/file/sub", wantErr: syscall.ENOTDIR},
+		{name: "directory", path: "base/sub"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := restoreDirTimes(root, dirPath, []dirTime{{path: tc.path, atime: wantTime, mtime: wantTime}})
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("restoreDirTimes() error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+
+	fi, err := os.Stat(outsideDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.ModTime(); !got.Equal(outsideTime) {
+		t.Errorf("ModTime of the directory outside the extraction root = %v, want %v", got, outsideTime)
+	}
+	fi, err = os.Stat(filepath.Join(dirPath, "sub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.ModTime(); !got.Equal(wantTime) {
+		t.Errorf("ModTime of base/sub = %v, want %v", got, wantTime)
+	}
+}

@@ -257,6 +257,7 @@ func (l *unpackLimitReader) Read(p []byte) (int, error) {
 func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.Reader, buf []byte, preservePermissions bool, budget *unpackBudget, symlinks *[]extractedSymlink) error {
 	tr := tar.NewReader(r)
 	var dirModes []dirMode
+	var dirTimes []dirTime
 	var rechecked bool
 	defer func() {
 		if !rechecked && len(*symlinks) > 0 {
@@ -269,6 +270,12 @@ func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.
 			if err == io.EOF {
 				rechecked = true
 				if err := recheckSymlinks(root, dirPath, *symlinks); err != nil {
+					return err
+				}
+				// Restore directory times before the modes: Chtimes only needs
+				// ownership, but a directory set read-only first may not be
+				// updated on every platform. Modes do not change mtime.
+				if err := restoreDirTimes(root, dirPath, dirTimes); err != nil {
 					return err
 				}
 				return restoreDirModes(root, dirPath, dirModes)
@@ -355,8 +362,15 @@ func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.
 			continue
 		}
 
-		// Change access time and modification time if possible (error ignored)
-		_ = root.Chtimes(name, header.AccessTime, header.ModTime)
+		// Change access time and modification time if possible (error ignored).
+		// A directory's time changes again when the entries inside it, or a
+		// directory inside it, are written, so record it and restore the time
+		// of the last entry for each directory once extraction ends.
+		if header.Typeflag == tar.TypeDir {
+			dirTimes = append(dirTimes, dirTime{path: name, atime: header.AccessTime, mtime: header.ModTime})
+		} else {
+			_ = root.Chtimes(name, header.AccessTime, header.ModTime)
+		}
 
 		// The entries below a directory that its owner cannot read, write or
 		// search would fail to extract. Give the owner access now and set the
@@ -391,6 +405,45 @@ func extractTarDirectoryIn(root *os.Root, dirRel, dirPath, dirName string, r io.
 type dirMode struct {
 	path string // the path inside the root
 	mode os.FileMode
+}
+
+// dirTime is the times to set on a directory once all entries are extracted.
+type dirTime struct {
+	path  string // the path inside the root
+	atime time.Time
+	mtime time.Time
+}
+
+// restoreDirTimes sets the times of dirs, the last recorded directory first so
+// that a directory is set after the directories inside it, which would change
+// its mtime. Only the last entry recorded for a directory is applied, so a
+// directory named by several entries keeps the time of the last one. A path
+// that is no longer a directory is skipped, so a symlink is never followed
+// (GHSA-jh75-xv39-vhvx). Errors setting the times are ignored, like those of
+// the entries extracted above.
+func restoreDirTimes(root *os.Root, dirPath string, times []dirTime) error {
+	restored := make(map[string]struct{}, len(times))
+	for i := len(times) - 1; i >= 0; i-- {
+		if _, ok := restored[times[i].path]; ok {
+			continue
+		}
+		restored[times[i].path] = struct{}{}
+		if err := checkSymlinkEscape(dirPath, filepath.Join(root.Name(), times[i].path)); err != nil {
+			return err
+		}
+		fi, err := root.Lstat(times[i].path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		if !fi.IsDir() {
+			continue
+		}
+		_ = root.Chtimes(times[i].path, times[i].atime, times[i].mtime)
+	}
+	return nil
 }
 
 // restoreDirModes sets the modes of dirs, the last recorded directory first so
