@@ -877,40 +877,28 @@ func (r *Repository) Referrers(ctx context.Context, desc ocispec.Descriptor, art
 		return r.referrersByTagSchema(ctx, desc, artifactType, fn)
 	}
 
-	err := r.referrersByAPI(ctx, desc, artifactType, fn)
-	if state == properties.ReferrersAPISupported {
-		// The repository is known to support Referrers API, no fallback.
+	fallback, err := r.referrersByAPI(ctx, desc, artifactType, fn)
+	if state == properties.ReferrersAPISupported || !fallback {
 		return err
 	}
 
-	// The referrers state is unknown.
-	if err != nil {
-		if errors.Is(err, errdef.ErrUnsupported) {
-			// Referrers API is not supported, fallback to referrers tag schema.
-			r.SetReferrersCapability(false)
-			return r.referrersByTagSchema(ctx, desc, artifactType, fn)
-		}
-		if errutil.IsErrorCode(err, errcode.ErrorCodeNameUnknown) {
-			// The registry answered 404 NAME_UNKNOWN. The distribution spec
-			// requires a fallback to the referrers tag schema on any 404 from
-			// the Referrers API, but NAME_UNKNOWN may only mean that the
-			// repository does not exist yet, so the Referrers API capability
-			// stays unknown and is probed again next time.
-			// Reference: https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#unavailable-referrers-api
-			return r.referrersByTagSchema(ctx, desc, artifactType, fn)
-		}
-		return err
+	// The referrers state is unknown and the first response indicates that
+	// the API is unavailable. NAME_UNKNOWN may only mean that the repository
+	// does not exist yet, so in that case the capability stays unknown.
+	// Reference: https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#unavailable-referrers-api
+	if errors.Is(err, errdef.ErrUnsupported) {
+		r.SetReferrersCapability(false)
 	}
-
-	r.SetReferrersCapability(true)
-	return nil
+	return r.referrersByTagSchema(ctx, desc, artifactType, fn)
 }
 
 // referrersByAPI lists the descriptors of manifests directly referencing
 // the given manifest descriptor by requesting Referrers API.
 // fn is called for the referrers result. If artifactType is not empty,
 // only referrers of the same artifact type are fed to fn.
-func (r *Repository) referrersByAPI(ctx context.Context, desc ocispec.Descriptor, artifactType string, fn func(referrers []ocispec.Descriptor) error) error {
+// It reports whether the first response permits fallback to the referrers tag
+// schema.
+func (r *Repository) referrersByAPI(ctx context.Context, desc ocispec.Descriptor, artifactType string, fn func(referrers []ocispec.Descriptor) error) (bool, error) {
 	repoRef := r.reference()
 	ref := repoRef
 	ref.Digest = desc.Digest.String()
@@ -921,26 +909,29 @@ func (r *Repository) referrersByAPI(ctx context.Context, desc ocispec.Descriptor
 	maxPages := r.referrerListMaxPages()
 	for page := 0; err == nil; page++ {
 		if maxPages > 0 && page >= maxPages {
-			return fmt.Errorf("referrer listing exceeded %d pages: %w", maxPages, errdef.ErrTooManyPages)
+			return false, fmt.Errorf("referrer listing exceeded %d pages: %w", maxPages, errdef.ErrTooManyPages)
 		}
-		url, err = r.referrersPageByAPI(ctx, artifactType, fn, url)
+		var fallback bool
+		url, fallback, err = r.referrersPageByAPI(ctx, artifactType, fn, url)
+		if page == 0 && fallback {
+			return true, err
+		}
 	}
-	if err == errNoLink {
-		return nil
+	if err != errNoLink {
+		return false, err
 	}
-	return err
+	return false, nil
 }
 
 // referrersPageByAPI lists a single page of the descriptors of manifests
-// directly referencing the given manifest descriptor. fn is called for
-// a page of referrersPageByAPI result.
-// If artifactType is not empty, only referrersPageByAPI of the same
-// artifact type are fed to fn.
-// referrersPageByAPI returns the link url for the next page.
-func (r *Repository) referrersPageByAPI(ctx context.Context, artifactType string, fn func(referrers []ocispec.Descriptor) error, url string) (string, error) {
+// directly referencing the given manifest descriptor. If artifactType is not
+// empty, only referrers of the same artifact type are fed to fn.
+// It returns the link URL for the next page and whether the response indicates
+// that the API may be unavailable.
+func (r *Repository) referrersPageByAPI(ctx context.Context, artifactType string, fn func(referrers []ocispec.Descriptor) error, url string) (string, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	pageSize := r.referrerListPageSize()
 	if pageSize > 0 {
@@ -951,7 +942,7 @@ func (r *Repository) referrersPageByAPI(ctx context.Context, artifactType string
 
 	resp, err := r.do(req)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer resp.Body.Close()
 
@@ -959,25 +950,28 @@ func (r *Repository) referrersPageByAPI(ctx context.Context, artifactType string
 	case http.StatusOK:
 	case http.StatusNotFound:
 		if errResp := errutil.ParseErrorResponse(resp); errutil.IsErrorCode(errResp, errcode.ErrorCodeNameUnknown) {
-			// The repository is not found, Referrers API status is unknown
-			return "", errResp
+			// The repository is not found, Referrers API status is unknown.
+			return "", true, errResp
 		}
-		// Referrers API is not supported.
-		return "", fmt.Errorf("failed to query referrers API: %w", errdef.ErrUnsupported)
+		// A 404 on the first page indicates that the Referrers API is unavailable.
+		return "", true, fmt.Errorf("failed to query referrers API: %w", errdef.ErrUnsupported)
 	default:
-		return "", errutil.ParseErrorResponse(resp)
+		return "", false, errutil.ParseErrorResponse(resp)
 	}
 
 	// also check the content type
 	if ct := resp.Header.Get("Content-Type"); !isImageIndexContentType(ct) {
-		return "", fmt.Errorf("unknown content returned (%s), expecting image index: %w", ct, errdef.ErrUnsupported)
+		return "", true, fmt.Errorf("unknown content returned (%s), expecting image index: %w", ct, errdef.ErrUnsupported)
 	}
 
 	var index ocispec.Index
 	lr := limitReader(resp.Body, r.maxMetadataBytes())
 	if err := json.NewDecoder(lr).Decode(&index); err != nil {
-		return "", &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf("failed to decode response: %w", err)}
+		return "", false, &errcode.RequestError{Method: resp.Request.Method, URL: resp.Request.URL, Err: fmt.Errorf("failed to decode response: %w", err)}
 	}
+	// A valid response establishes API support, even if the callback or a
+	// later page fails.
+	r.SetReferrersCapability(true)
 
 	referrers := index.Manifests
 	if artifactType != "" {
@@ -995,10 +989,11 @@ func (r *Repository) referrersPageByAPI(ctx context.Context, artifactType string
 	}
 	if len(referrers) > 0 {
 		if err := fn(referrers); err != nil {
-			return "", err
+			return "", false, err
 		}
 	}
-	return parseLink(resp)
+	next, err := parseLink(resp)
+	return next, false, err
 }
 
 // referrersByTagSchema lists the descriptors of manifests directly
