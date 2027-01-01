@@ -414,7 +414,7 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 
 	originalTarget, err := s.resolveWritePathRaw(name)
 	if err != nil {
-		return fmt.Errorf("failed to resolve path for writing: %w", err)
+		return fmt.Errorf("%s: failed to resolve path for writing: %w", name, err)
 	}
 	// Resolve symlinks in the existing components of target before using it
 	// as the identity of the pushed name. The filesystem resolves "alias" to
@@ -423,7 +423,7 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 	// not let the second name overwrite the first.
 	target, err := s.canonicalWritePath(originalTarget)
 	if err != nil {
-		return fmt.Errorf("failed to resolve path for writing: %w", err)
+		return fmt.Errorf("%s: failed to resolve path for writing: %w", name, err)
 	}
 
 	unpack := dirAnnots.unpack && !s.SkipUnpack
@@ -470,7 +470,7 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 	// this store already pushed is a duplicate even when DisableOverwrite is
 	// set, and callers such as restoreDuplicates rely on ErrDuplicateName.
 	if err := s.checkOverwrite(originalTarget); err != nil {
-		return fmt.Errorf("failed to resolve path for writing: %w", err)
+		return fmt.Errorf("%s: failed to resolve path for writing: %w", name, err)
 	}
 
 	// Reserve both the name's own path and its canonical path. The canonical
