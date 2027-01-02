@@ -78,6 +78,13 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 			body, err := req.GetBody()
 			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					// canceled while rewinding, as opposed to a failed attempt
+					if respErr == nil {
+						resp.Body.Close()
+					}
+					return nil, ctxErr
+				}
 				// failed to rewind the body, so we can't retry
 				return resp, respErr
 			}
