@@ -258,6 +258,26 @@ func TestNewReference(t *testing.T) {
 	}
 }
 
+func TestNewReference_RegistryPortRange(t *testing.T) {
+	for _, tt := range []struct {
+		registry string
+		wantErr  error
+	}{
+		{"localhost:0", errdef.ErrInvalidReference},
+		{"localhost:1", nil},
+		{"localhost:65535", nil},
+		{"localhost:99999", errdef.ErrInvalidReference},
+		{"[::1]:65536", errdef.ErrInvalidReference},
+	} {
+		t.Run(tt.registry, func(t *testing.T) {
+			_, err := NewReference(tt.registry + "/repo:tag")
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("NewReference() error = %v, want %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestNewReference_EmptyComponents(t *testing.T) {
 	for _, input := range []string{
 		"ghcr.io/repo:",
