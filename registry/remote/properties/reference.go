@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/opencontainers/go-digest"
@@ -291,6 +292,11 @@ func (r Reference) ValidateRegistry() error {
 	}
 	if strings.Contains(uri.Hostname(), ":") && !strings.HasPrefix(r.Registry, "[") {
 		return fmt.Errorf("%w: invalid registry %q", errdef.ErrInvalidReference, r.Registry)
+	}
+	if port := uri.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return fmt.Errorf("%w: registry port %q must be between 1 and 65535", errdef.ErrInvalidReference, port)
+		}
 	}
 	return nil
 }
