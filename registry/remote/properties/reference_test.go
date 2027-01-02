@@ -210,6 +210,43 @@ func TestNewReference(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "invalid - registry with an exclamation mark",
+			input:   "reg!istry/repo:tag",
+			wantErr: true,
+		},
+		{
+			name:    "invalid - registry with parentheses",
+			input:   "a(b)/repo:tag",
+			wantErr: true,
+		},
+		{
+			name:    "invalid - registry with a comma",
+			input:   "a,b/repo:tag",
+			wantErr: true,
+		},
+		{
+			name:    "invalid - registry with a dollar sign",
+			input:   "a$b/repo:tag",
+			wantErr: true,
+		},
+		{
+			name:    "invalid - registry with an ampersand and a port",
+			input:   "a&b:5000/repo:tag",
+			wantErr: true,
+		},
+		{
+			name:    "invalid - registry with a tilde",
+			input:   "a~b/repo:tag",
+			wantErr: true,
+		},
+		{
+			name:     "registry with an underscore",
+			input:    "my_registry:5000/repo:tag",
+			wantReg:  "my_registry:5000",
+			wantRepo: "repo",
+			wantTag:  "tag",
+		},
+		{
 			name:     "bracketed IPv6 registry",
 			input:    "[::1]/repo:tag",
 			wantReg:  "[::1]",

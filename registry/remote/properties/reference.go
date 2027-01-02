@@ -45,6 +45,12 @@ var (
 	//
 	// Reference: https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#pulling-manifests
 	tagRegexp = regexp.MustCompile(`^[\w][\w.-]{0,127}$`)
+
+	// hostnameRegexp checks the host name of a registry that is not a
+	// bracketed IPv6 literal. url.ParseRequestURI also accepts the URI
+	// sub-delimiters, such as "!", "$", "(" and ",", which no DNS name or
+	// IPv4 address contains. Underscores are kept for container host names.
+	hostnameRegexp = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 )
 
 // Reference represents a reference to a remote registry artifact.
@@ -297,6 +303,9 @@ func (r Reference) ValidateRegistry() error {
 		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
 			return fmt.Errorf("%w: registry port %q must be between 1 and 65535", errdef.ErrInvalidReference, port)
 		}
+	}
+	if !strings.HasPrefix(r.Registry, "[") && !hostnameRegexp.MatchString(uri.Hostname()) {
+		return fmt.Errorf("%w: invalid registry %q", errdef.ErrInvalidReference, r.Registry)
 	}
 	return nil
 }
