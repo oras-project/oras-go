@@ -1168,6 +1168,27 @@ func TestVerify_FullVerify(t *testing.T) {
 	}
 }
 
+func TestVerifyGraph_EmptyIndex(t *testing.T) {
+	ctx := context.Background()
+	src := memory.New()
+	root, err := oras.PushBytes(ctx, src, ocispec.MediaTypeImageIndex, []byte(`{"schemaVersion":2,"manifests":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fetcher := &mockReferenceFetcher{ReadOnlyTarget: src}
+	report, err := oras.VerifyGraph(ctx, fetcher, root, oras.DefaultVerifyGraphOptions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.OK() || len(report.Verified) != 1 {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	if got, want := fetcher.fetch, int64(1); got != want {
+		t.Errorf("count(Fetch()) = %v, want %v", got, want)
+	}
+}
+
 // TestVerify_ReusesResolveRootFetch proves Verify shares resolveRoot's proxy
 // with the graph walk: for a source implementing registry.ReferenceFetcher,
 // the root manifest must be read exactly once, via FetchReference, and not
