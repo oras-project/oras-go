@@ -2015,6 +2015,127 @@ func TestRepository_Referrers_MaxPages(t *testing.T) {
 	}
 }
 
+func TestRepository_Referrers_LaterPageError(t *testing.T) {
+	subject := ocispec.Descriptor{Digest: digest.FromString("subject")}
+	referrers := []ocispec.Descriptor{{
+		MediaType: ocispec.MediaTypeImageManifest,
+		Digest:    digest.FromString("referrer"),
+		Size:      int64(len("referrer")),
+	}}
+	tests := []struct {
+		name      string
+		referrers []ocispec.Descriptor
+		status    int
+		body      string
+		wantErr   error
+	}{
+		{"not found", referrers, http.StatusNotFound, "", errdef.ErrUnsupported},
+		{"unexpected content type", referrers, http.StatusOK, "{}", errdef.ErrUnsupported},
+		{"repository not found", referrers, http.StatusNotFound, `{"errors":[{"code":"NAME_UNKNOWN"}]}`, errcode.Error{Code: errcode.ErrorCodeNameUnknown}},
+		{"empty first page", []ocispec.Descriptor{}, http.StatusNotFound, "", errdef.ErrUnsupported},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := "/v2/test/referrers/" + subject.Digest.String()
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != path {
+					t.Errorf("unexpected access: %s %q", r.Method, r.URL)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if r.URL.Query().Get("page") == "2" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tt.status)
+					w.Write([]byte(tt.body))
+					return
+				}
+				w.Header().Set("Content-Type", ocispec.MediaTypeImageIndex)
+				w.Header().Set("Link", fmt.Sprintf(`<%s?page=2>; rel="next"`, path))
+				if err := json.NewEncoder(w).Encode(ocispec.Index{
+					Versioned: specs.Versioned{SchemaVersion: 2},
+					MediaType: ocispec.MediaTypeImageIndex,
+					Manifests: tt.referrers,
+				}); err != nil {
+					t.Errorf("failed to write response: %v", err)
+				}
+			}))
+			defer ts.Close()
+			repo, err := NewRepository(strings.TrimPrefix(ts.URL, "http://") + "/test")
+			if err != nil {
+				t.Fatalf("NewRepository() error = %v", err)
+			}
+			repo.Registry.PlainHTTP = true
+			for i := range 2 {
+				got := []ocispec.Descriptor{}
+				err := repo.Referrers(context.Background(), subject, "", func(page []ocispec.Descriptor) error {
+					got = append(got, page...)
+					return nil
+				})
+				if !errors.Is(err, tt.wantErr) {
+					t.Errorf("Repository.Referrers() call %d error = %v, want %v", i, err, tt.wantErr)
+				}
+				if !reflect.DeepEqual(got, tt.referrers) {
+					t.Errorf("Repository.Referrers() call %d = %v, want %v", i, got, tt.referrers)
+				}
+				if state := repo.ReferrersCapability(); state != properties.ReferrersAPISupported {
+					t.Errorf("Repository.ReferrersCapability() = %v, want %v", state, properties.ReferrersAPISupported)
+				}
+			}
+		})
+	}
+}
+
+func TestRepository_Referrers_CallbackError(t *testing.T) {
+	subject := ocispec.Descriptor{Digest: digest.FromString("subject")}
+	referrers := []ocispec.Descriptor{{
+		MediaType: ocispec.MediaTypeImageManifest,
+		Digest:    digest.FromString("referrer"),
+		Size:      int64(len("referrer")),
+	}}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v2/test/referrers/"+subject.Digest.String() {
+			t.Errorf("unexpected access: %s %q", r.Method, r.URL)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", ocispec.MediaTypeImageIndex)
+		if err := json.NewEncoder(w).Encode(ocispec.Index{
+			Versioned: specs.Versioned{SchemaVersion: 2},
+			MediaType: ocispec.MediaTypeImageIndex,
+			Manifests: referrers,
+		}); err != nil {
+			t.Errorf("failed to write response: %v", err)
+		}
+	}))
+	defer ts.Close()
+
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{"unsupported", fmt.Errorf("callback failed: %w", errdef.ErrUnsupported)},
+		{"name unknown", fmt.Errorf("callback failed: %w", errcode.Error{Code: errcode.ErrorCodeNameUnknown})},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo, err := NewRepository(strings.TrimPrefix(ts.URL, "http://") + "/test")
+			if err != nil {
+				t.Fatalf("NewRepository() error = %v", err)
+			}
+			repo.Registry.PlainHTTP = true
+			err = repo.Referrers(context.Background(), subject, "", func([]ocispec.Descriptor) error {
+				return tt.err
+			})
+			if err != tt.err {
+				t.Errorf("Repository.Referrers() error = %v, want %v", err, tt.err)
+			}
+			if state := repo.ReferrersCapability(); state != properties.ReferrersAPISupported {
+				t.Errorf("Repository.ReferrersCapability() = %v, want %v", state, properties.ReferrersAPISupported)
+			}
+		})
+	}
+}
+
 func TestRepository_Referrers_TagSchemaFallback(t *testing.T) {
 	manifest := []byte(`{"layers":[]}`)
 	manifestDesc := ocispec.Descriptor{

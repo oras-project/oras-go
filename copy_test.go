@@ -29,6 +29,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -553,6 +554,309 @@ func TestCopyGraph_SkipExistsCheckBelowSize(t *testing.T) {
 	}
 	if got := findSuccessorsCount.Load(); got != 0 {
 		t.Errorf("count(FindSuccessors()) = %d, want 0", got)
+	}
+}
+
+// TestCopyGraph_TraverseExisting verifies that an existing manifest is not
+// pushed again while missing content under it is copied, and that
+// OnCopySkipped is invoked after its successors have been visited.
+func TestCopyGraph_TraverseExisting(t *testing.T) {
+	ctx := context.Background()
+	src := cas.NewMemory()
+	dst := cas.NewMemory()
+
+	// graph: index -> manifest -> config + layer
+	configContent := []byte("config")
+	layerContent := []byte("layer")
+	configDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageConfig,
+		Digest:    digest.FromBytes(configContent),
+		Size:      int64(len(configContent)),
+	}
+	layerDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageLayer,
+		Digest:    digest.FromBytes(layerContent),
+		Size:      int64(len(layerContent)),
+	}
+	manifestJSON, err := json.Marshal(ocispec.Manifest{
+		MediaType: ocispec.MediaTypeImageManifest,
+		Config:    configDesc,
+		Layers:    []ocispec.Descriptor{layerDesc},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageManifest,
+		Digest:    digest.FromBytes(manifestJSON),
+		Size:      int64(len(manifestJSON)),
+	}
+	indexJSON, err := json.Marshal(ocispec.Index{
+		MediaType: ocispec.MediaTypeImageIndex,
+		Manifests: []ocispec.Descriptor{manifestDesc},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageIndex,
+		Digest:    digest.FromBytes(indexJSON),
+		Size:      int64(len(indexJSON)),
+	}
+
+	for _, item := range []struct {
+		desc    ocispec.Descriptor
+		content []byte
+	}{
+		{configDesc, configContent},
+		{layerDesc, layerContent},
+		{manifestDesc, manifestJSON},
+		{indexDesc, indexJSON},
+	} {
+		if err := src.Push(ctx, item.desc, bytes.NewReader(item.content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The index, its child manifest and the layer blob exist in the
+	// destination, but the manifest's config blob does not.
+	for _, item := range []struct {
+		desc    ocispec.Descriptor
+		content []byte
+	}{
+		{layerDesc, layerContent},
+		{manifestDesc, manifestJSON},
+		{indexDesc, indexJSON},
+	} {
+		if err := dst.Push(ctx, item.desc, bytes.NewReader(item.content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var skippedMu sync.Mutex
+	var skipped []ocispec.Descriptor
+	dstTracker := &storageTracker{Storage: dst}
+	opts := oras.CopyGraphOptions{
+		TraverseExisting: true,
+		OnCopySkipped: func(_ context.Context, desc ocispec.Descriptor) error {
+			skippedMu.Lock()
+			defer skippedMu.Unlock()
+			skipped = append(skipped, desc)
+			return nil
+		},
+	}
+	if err := oras.CopyGraph(ctx, src, dstTracker, indexDesc, opts); err != nil {
+		t.Fatalf("CopyGraph() error = %v", err)
+	}
+
+	// Only the missing config blob is pushed; the existing index and manifest
+	// are not pushed again.
+	if got, want := dstTracker.push, int64(1); got != want {
+		t.Errorf("count(dst.Push()) = %d, want %d", got, want)
+	}
+	if exists, err := dst.Exists(ctx, configDesc); err != nil || !exists {
+		t.Errorf("dst.Exists(config) = %v, %v; want true, nil", exists, err)
+	}
+	// OnCopySkipped fires for the existing index, its child manifest and the
+	// existing layer blob.
+	skippedMu.Lock()
+	gotSkipped := append([]ocispec.Descriptor(nil), skipped...)
+	skippedMu.Unlock()
+	if len(gotSkipped) != 3 {
+		t.Fatalf("OnCopySkipped called %d times, want 3: %v", len(gotSkipped), gotSkipped)
+	}
+	skippedDigests := make(map[digest.Digest]bool, len(gotSkipped))
+	for _, desc := range gotSkipped {
+		skippedDigests[desc.Digest] = true
+	}
+	for _, want := range []ocispec.Descriptor{indexDesc, manifestDesc, layerDesc} {
+		if !skippedDigests[want.Digest] {
+			t.Errorf("OnCopySkipped was not called for %s", want.Digest)
+		}
+	}
+	// The child manifest is visited before its parent index is reported
+	// skipped, so the index comes last.
+	if !content.Equal(gotSkipped[len(gotSkipped)-1], indexDesc) {
+		t.Errorf("last OnCopySkipped = %v, want index %v", gotSkipped[len(gotSkipped)-1], indexDesc)
+	}
+
+	// Everything exists: nothing is pushed again.
+	dstTracker = &storageTracker{Storage: dst}
+	if err := oras.CopyGraph(ctx, src, dstTracker, indexDesc, opts); err != nil {
+		t.Fatalf("CopyGraph() error = %v", err)
+	}
+	if got := dstTracker.push; got != 0 {
+		t.Errorf("count(dst.Push()) = %d, want 0", got)
+	}
+}
+
+// TestCopyGraph_TraverseExisting_DefaultUnchanged verifies that with
+// TraverseExisting unset, an existing manifest still prunes its sub-DAG.
+func TestCopyGraph_TraverseExisting_DefaultUnchanged(t *testing.T) {
+	ctx := context.Background()
+	src := cas.NewMemory()
+	dst := cas.NewMemory()
+
+	layerContent := []byte("layer")
+	layerDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageLayer,
+		Digest:    digest.FromBytes(layerContent),
+		Size:      int64(len(layerContent)),
+	}
+	configContent := []byte("config")
+	configDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageConfig,
+		Digest:    digest.FromBytes(configContent),
+		Size:      int64(len(configContent)),
+	}
+	manifestJSON, err := json.Marshal(ocispec.Manifest{
+		MediaType: ocispec.MediaTypeImageManifest,
+		Config:    configDesc,
+		Layers:    []ocispec.Descriptor{layerDesc},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageManifest,
+		Digest:    digest.FromBytes(manifestJSON),
+		Size:      int64(len(manifestJSON)),
+	}
+	for _, item := range []struct {
+		desc    ocispec.Descriptor
+		content []byte
+	}{
+		{layerDesc, layerContent},
+		{configDesc, configContent},
+		{manifestDesc, manifestJSON},
+	} {
+		if err := src.Push(ctx, item.desc, bytes.NewReader(item.content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The manifest exists but its blobs do not.
+	if err := dst.Push(ctx, manifestDesc, bytes.NewReader(manifestJSON)); err != nil {
+		t.Fatal(err)
+	}
+
+	dstTracker := &storageTracker{Storage: dst}
+	if err := oras.CopyGraph(ctx, src, dstTracker, manifestDesc, oras.CopyGraphOptions{}); err != nil {
+		t.Fatalf("CopyGraph() error = %v", err)
+	}
+	if got := dstTracker.push; got != 0 {
+		t.Errorf("count(dst.Push()) = %d, want 0", got)
+	}
+	if exists, err := dst.Exists(ctx, configDesc); err != nil || exists {
+		t.Errorf("dst.Exists(config) = %v, %v; want false, nil", exists, err)
+	}
+}
+
+// TestCopy_TraverseExisting_TagsRootAfterRepair verifies that Copy with an
+// existing root tags it only after missing children have been copied.
+func TestCopy_TraverseExisting_TagsRootAfterRepair(t *testing.T) {
+	ctx := context.Background()
+	src := memory.New()
+	dst := memory.New()
+
+	layerContent := []byte("layer")
+	layerDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageLayer,
+		Digest:    digest.FromBytes(layerContent),
+		Size:      int64(len(layerContent)),
+	}
+	configContent := []byte("config")
+	configDesc := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageConfig,
+		Digest:    digest.FromBytes(configContent),
+		Size:      int64(len(configContent)),
+	}
+	manifestJSON, err := json.Marshal(ocispec.Manifest{
+		MediaType: ocispec.MediaTypeImageManifest,
+		Config:    configDesc,
+		Layers:    []ocispec.Descriptor{layerDesc},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageManifest,
+		Digest:    digest.FromBytes(manifestJSON),
+		Size:      int64(len(manifestJSON)),
+	}
+	for _, item := range []struct {
+		desc    ocispec.Descriptor
+		content []byte
+	}{
+		{layerDesc, layerContent},
+		{configDesc, configContent},
+		{root, manifestJSON},
+	} {
+		if err := src.Push(ctx, item.desc, bytes.NewReader(item.content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := src.Tag(ctx, root, "src"); err != nil {
+		t.Fatal(err)
+	}
+	// The root manifest exists in the destination without a tag, and its
+	// blobs are missing.
+	if err := dst.Push(ctx, root, bytes.NewReader(manifestJSON)); err != nil {
+		t.Fatal(err)
+	}
+
+	// OnCopySkipped must observe the repaired sub-DAG, i.e. the blobs already
+	// present in the destination, because the tag is derived from it.
+	var sawRepaired bool
+	var tagStatus int
+	copyOpts := oras.CopyOptions{
+		CopyGraphOptions: oras.CopyGraphOptions{
+			TraverseExisting: true,
+			OnCopySkipped: func(ctx context.Context, desc ocispec.Descriptor) error {
+				if !content.Equal(desc, root) {
+					return nil
+				}
+				for _, child := range []ocispec.Descriptor{configDesc, layerDesc} {
+					exists, err := dst.Exists(ctx, child)
+					if err != nil {
+						return err
+					}
+					if !exists {
+						return nil
+					}
+				}
+				sawRepaired = true
+				if _, err := dst.Resolve(ctx, "dst"); err == nil {
+					tagStatus = 1
+				}
+				return nil
+			},
+		},
+	}
+	gotDesc, err := oras.Copy(ctx, src, "src", dst, "dst", copyOpts)
+	if err != nil {
+		t.Fatalf("Copy() error = %v", err)
+	}
+	if !content.Equal(gotDesc, root) {
+		t.Errorf("Copy() = %v, want %v", gotDesc, root)
+	}
+	if !sawRepaired {
+		t.Error("OnCopySkipped for root did not observe the repaired sub-DAG")
+	}
+	if tagStatus != 0 {
+		t.Error("destination tag was applied before OnCopySkipped for the existing root")
+	}
+	gotTagged, err := dst.Resolve(ctx, "dst")
+	if err != nil {
+		t.Fatalf("dst.Resolve() error = %v", err)
+	}
+	if !content.Equal(gotTagged, root) {
+		t.Errorf("dst.Resolve() = %v, want %v", gotTagged, root)
+	}
+	for _, child := range []ocispec.Descriptor{configDesc, layerDesc} {
+		exists, err := dst.Exists(ctx, child)
+		if err != nil || !exists {
+			t.Errorf("dst.Exists(%v) = %v, %v; want true, nil", child.Digest, exists, err)
+		}
 	}
 }
 

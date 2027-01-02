@@ -1115,6 +1115,13 @@ func TestRepository_BlobUpload_PolicyAndValidation(t *testing.T) {
 	if want := fmt.Sprintf("set MaxChunkSize to at least %d", maxChunkMinLength+1); !strings.Contains(err.Error(), want) {
 		t.Errorf("NewBlobUpload() error = %q, want it to contain %q", err, want)
 	}
+	assertChunkMinLengthError(t, err, maxChunkMinLength+1, maxChunkMinLength)
+
+	// A MaxChunkSize above maxChunkMinLength raises the limit.
+	repo2.MaxChunkSize = maxChunkMinLength + 1
+	reg.minChunkLength = maxChunkMinLength + 2
+	_, err = repo2.NewBlobUpload(ctx)
+	assertChunkMinLengthError(t, err, maxChunkMinLength+2, maxChunkMinLength+1)
 	if !reg.cancelled {
 		t.Error("expected session cancel when advertised minimum chunk size exceeds ceiling")
 	}

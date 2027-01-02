@@ -246,16 +246,17 @@ func TestVerify_UnsupportedAlgorithm_SHA1(t *testing.T) {
 }
 
 func TestVerify_NegativeDescriptorSize(t *testing.T) {
-	content := []byte("example content")
-	desc := ocispec.Descriptor{
-		MediaType: ocispec.MediaTypeImageLayer,
-		Digest:    digest.FromBytes(content),
-		Size:      -1,
-	}
-	fetcher, _ := fetcherOf(bytes.NewReader(content))
+	for _, content := range [][]byte{nil, []byte("example content")} {
+		desc := ocispec.Descriptor{
+			MediaType: ocispec.MediaTypeImageLayer,
+			Digest:    digest.FromBytes(content),
+			Size:      -1,
+		}
+		fetcher, _ := fetcherOf(bytes.NewReader(content))
 
-	if err := Verify(context.Background(), fetcher, desc); !errors.Is(err, ErrTrailingData) {
-		t.Errorf("Verify() error = %v, want %v", err, ErrTrailingData)
+		if err := Verify(context.Background(), fetcher, desc); !errors.Is(err, ErrInvalidDescriptorSize) {
+			t.Errorf("Verify(%q) error = %v, want %v", content, err, ErrInvalidDescriptorSize)
+		}
 	}
 }
 
