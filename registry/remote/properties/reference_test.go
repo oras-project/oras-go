@@ -240,6 +240,13 @@ func TestNewReference(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:     "registry with an internationalized domain name",
+			input:    "münchen.example/repo:tag",
+			wantReg:  "münchen.example",
+			wantRepo: "repo",
+			wantTag:  "tag",
+		},
+		{
 			name:     "registry with an underscore",
 			input:    "my_registry:5000/repo:tag",
 			wantReg:  "my_registry:5000",

@@ -49,8 +49,10 @@ var (
 	// hostnameRegexp checks the host name of a registry that is not a
 	// bracketed IPv6 literal. url.ParseRequestURI also accepts the URI
 	// sub-delimiters, such as "!", "$", "(" and ",", which no DNS name or
-	// IPv4 address contains. Underscores are kept for container host names.
-	hostnameRegexp = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	// IPv4 address contains. Underscores are kept for container host names,
+	// and non-ASCII characters for internationalized domain names, which the
+	// HTTP client converts to their ASCII (punycode) form.
+	hostnameRegexp = regexp.MustCompile(`^[A-Za-z0-9._\x{80}-\x{10FFFF}-]+$`)
 )
 
 // Reference represents a reference to a remote registry artifact.
