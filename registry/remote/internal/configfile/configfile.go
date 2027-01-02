@@ -317,6 +317,8 @@ func (cfg *Config) SetAuthConfig(serverAddress string, authCfg AuthConfig) error
 
 // PutAuthConfig puts authCfg for serverAddress and saves to file if a path is configured.
 // If an equivalent auth entry already exists, it updates that entry instead of creating a new key.
+// If saving fails, the previous auth entries are kept in memory so that
+// in-memory state stays consistent with the file.
 func (cfg *Config) PutAuthConfig(serverAddress string, authCfg AuthConfig) error {
 	cfg.rwLock.Lock()
 	defer cfg.rwLock.Unlock()
@@ -324,6 +326,10 @@ func (cfg *Config) PutAuthConfig(serverAddress string, authCfg AuthConfig) error
 	authCfgBytes, err := json.Marshal(authCfg)
 	if err != nil {
 		return fmt.Errorf("failed to marshal auth field: %w", err)
+	}
+	var oldAuths map[string]json.RawMessage
+	if cfg.path != "" {
+		oldAuths = maps.Clone(cfg.authsCache)
 	}
 	addr := serverAddress
 	if matchedKeys := matchingAuthKeys(cfg.authsCache, serverAddress); len(matchedKeys) > 0 {
@@ -341,7 +347,10 @@ func (cfg *Config) PutAuthConfig(serverAddress string, authCfg AuthConfig) error
 	cfg.authsCache[addr] = authCfgBytes
 
 	if cfg.path != "" {
-		return cfg.saveFile()
+		if err := cfg.saveFile(); err != nil {
+			cfg.authsCache = oldAuths
+			return err
+		}
 	}
 	return nil
 }
