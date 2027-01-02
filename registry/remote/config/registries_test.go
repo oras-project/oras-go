@@ -263,6 +263,44 @@ func TestLoadRegistriesConfig_FileNotFound(t *testing.T) {
 	}
 }
 
+func TestLoadRegistriesConfig_TrailingSlash(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registries.conf")
+	content := `unqualified-search-registries = ["search.example.com/"]
+
+[[registry]]
+prefix = "blocked.example.com/"
+blocked = true
+
+[[registry]]
+prefix = "docker.io"
+location = "internal.example.com/"
+
+[[registry]]
+prefix = "example.com"
+[[registry.mirror]]
+location = "mirror.example.com/"
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config, err := LoadRegistriesConfig(path)
+	if err != nil {
+		t.Fatalf("LoadRegistriesConfig() error = %v", err)
+	}
+	if !config.IsBlocked("blocked.example.com/repo:v1") {
+		t.Error("IsBlocked() = false for a prefix with a trailing slash, want true")
+	}
+	if got, want := config.RewriteReference("docker.io/nginx:latest"), "internal.example.com/nginx:latest"; got != want {
+		t.Errorf("RewriteReference() = %q, want %q", got, want)
+	}
+	if mirrors := config.GetMirrors("example.com/app:v1"); len(mirrors) != 1 || mirrors[0].Location != "mirror.example.com" {
+		t.Errorf("GetMirrors() = %+v, want one mirror at mirror.example.com", mirrors)
+	}
+	if got := config.UnqualifiedSearchRegistries; len(got) != 1 || got[0] != "search.example.com" {
+		t.Errorf("UnqualifiedSearchRegistries = %v, want [search.example.com]", got)
+	}
+}
+
 func TestRegistriesConfig_FindRegistry(t *testing.T) {
 	config := &RegistriesConfig{
 		Registries: []Registry{

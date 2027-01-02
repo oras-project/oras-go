@@ -125,6 +125,19 @@ func LoadRegistriesConfig(path string) (*RegistriesConfig, error) {
 		config.Aliases = make(map[string]string)
 	}
 
+	// Trailing slashes are not significant; trim them as containers/image does.
+	for i := range config.UnqualifiedSearchRegistries {
+		config.UnqualifiedSearchRegistries[i] = strings.TrimRight(config.UnqualifiedSearchRegistries[i], "/")
+	}
+	for i := range config.Registries {
+		reg := &config.Registries[i]
+		reg.Prefix = strings.TrimRight(reg.Prefix, "/")
+		reg.Location = strings.TrimRight(reg.Location, "/")
+		for j := range reg.Mirrors {
+			reg.Mirrors[j].Location = strings.TrimRight(reg.Mirrors[j].Location, "/")
+		}
+	}
+
 	// A [[registry]] table without a prefix applies to its location.
 	for i := range config.Registries {
 		if config.Registries[i].Prefix == "" {
