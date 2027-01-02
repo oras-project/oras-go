@@ -128,7 +128,7 @@ func (s *LookasideStore) GetSignatures(ctx context.Context, ref string, dgst dig
 	basePath := signaturePath(readURL, ref, dgst)
 	var signatures [][]byte
 
-	for i := 1; i <= maxSignatures; i++ {
+	for i := 1; ; i++ {
 		sigURL := fmt.Sprintf("%s/signature-%d", basePath, i)
 
 		data, err := s.fetch(ctx, sigURL)
@@ -142,12 +142,13 @@ func (s *LookasideStore) GetSignatures(ctx context.Context, ref string, dgst dig
 		if len(data) == 0 {
 			return signatures, nil
 		}
+		if i > maxSignatures {
+			// Reached the ceiling without the store saying it was done. Fail loudly
+			// rather than silently verifying against an arbitrary prefix.
+			return nil, fmt.Errorf("%w for %s@%s", ErrTooManySignatures, ref, dgst)
+		}
 		signatures = append(signatures, data)
 	}
-
-	// Reached the ceiling without the store saying it was done. Fail loudly
-	// rather than silently verifying against an arbitrary prefix.
-	return nil, fmt.Errorf("%w for %s@%s", ErrTooManySignatures, ref, dgst)
 }
 
 // PutSignature stores a signature for the given image reference and digest.

@@ -742,3 +742,47 @@ func TestParseURL_LocalPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestGetSignatures_ExactMaxSignatures(t *testing.T) {
+	tmpDir := t.TempDir()
+	store := NewLookasideStore(fileURL(tmpDir), fileURL(tmpDir))
+	ctx := context.Background()
+	ref := "registry.example.com/repo"
+	dgst := digest.FromString("exact-max")
+
+	for i := 1; i <= maxSignatures; i++ {
+		if err := store.PutSignature(ctx, ref, dgst, []byte(fmt.Sprintf("sig-%d", i))); err != nil {
+			t.Fatalf("PutSignature(%d) error: %v", i, err)
+		}
+	}
+
+	sigs, err := store.GetSignatures(ctx, ref, dgst)
+	if err != nil {
+		t.Fatalf("GetSignatures() with %d signatures failed: %v", maxSignatures, err)
+	}
+	if len(sigs) != maxSignatures {
+		t.Fatalf("GetSignatures() returned %d signatures, want %d", len(sigs), maxSignatures)
+	}
+}
+
+func TestGetSignatures_OverMaxSignatures(t *testing.T) {
+	tmpDir := t.TempDir()
+	ref := "registry.example.com/repo"
+	dgst := digest.FromString("over-max")
+
+	sigDir := filepath.Join(tmpDir, "repo@"+string(dgst.Algorithm())+"="+dgst.Hex())
+	if err := os.MkdirAll(sigDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= maxSignatures+1; i++ {
+		if err := os.WriteFile(filepath.Join(sigDir, fmt.Sprintf("signature-%d", i)), []byte(fmt.Sprintf("sig-%d", i)), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	store := NewLookasideStore(fileURL(tmpDir), fileURL(tmpDir))
+	_, err := store.GetSignatures(context.Background(), ref, dgst)
+	if !errors.Is(err, ErrTooManySignatures) {
+		t.Fatalf("GetSignatures() with %d signatures error = %v, want ErrTooManySignatures", maxSignatures+1, err)
+	}
+}
