@@ -221,6 +221,10 @@ act workflow_dispatch -e .github/act/release-pr-dispatch.json -W .github/workflo
 The schedule fixture expands the matrix to `main` and `v2`; the dispatch
 fixture runs only `v2` with `dry_run` set.
 
+The job is skipped in forks, and `act` takes the repository from the `origin`
+remote. If `origin` is your fork, add `--remote-name upstream`, where `upstream`
+is the remote for oras-project/oras-go.
+
 ## Updating the documentation site
 
 After a release, update [oras-www](https://github.com/oras-project/oras-www)

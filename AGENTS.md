@@ -42,6 +42,16 @@ CI enforces this with `amannn/action-semantic-pull-request`.
 
 PRs are squash-merged with the PR title as the commit subject, so the title drives release notes and version bumps.
 
+## Commit Sign-off (DCO)
+
+Every commit must be signed off under the [Developer Certificate of Origin](https://developercertificate.org/).
+The [DCO app](https://probot.github.io/apps/dco/) checks each commit in a PR and fails the PR if any commit lacks a sign-off.
+
+- Commit with `git commit -s`, which adds a `Signed-off-by: Name <email>` trailer.
+- The name and email must match the commit author.
+- To fix commits that are missing a sign-off, run `git rebase --signoff <base>` and force-push.
+- Don't add a `Signed-off-by` line for anyone but the commit author.
+
 ## Patterns
 
 - **Targets:** Abstract storage backends (registry/file/memory)
