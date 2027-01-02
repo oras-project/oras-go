@@ -523,7 +523,9 @@ func verifyGraph(ctx context.Context, src content.ReadOnlyStorage, root ocispec.
 		if verifyErr != nil {
 			verifyErr = fmt.Errorf("failed to read %s: %w", desc.Digest, verifyErr)
 		} else if len(successors) == 0 {
-			if err := content.Verify(ctx, src, desc); err != nil {
+			// An empty index may already be cached by FindSuccessors.
+			// FetchCached streams uncached leaves without adding them to the cache.
+			if err := content.Verify(ctx, content.FetcherFunc(proxy.FetchCached), desc); err != nil {
 				verifyErr = fmt.Errorf("failed to read %s: %w", desc.Digest, err)
 			}
 		}
