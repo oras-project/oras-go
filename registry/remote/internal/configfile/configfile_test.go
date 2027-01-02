@@ -907,6 +907,59 @@ func TestConfig_PutAuthConfig_prefersExactMatch(t *testing.T) {
 	}
 }
 
+func TestConfig_PutAuthConfig_saveError(t *testing.T) {
+	const addr = "registry.example.com"
+	newAuth := AuthConfig{Auth: "bmV3OnBhc3M="}
+
+	// the config file cannot be saved, since its directory is a file
+	notDir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notDir, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	badPath := filepath.Join(notDir, "config.json")
+
+	t.Run("new entry rolled back", func(t *testing.T) {
+		cfg := NewConfigWithPath(badPath)
+
+		if err := cfg.PutAuthConfig(addr, newAuth); err == nil {
+			t.Fatal("PutAuthConfig() error = nil, want an error")
+		}
+		if got, err := cfg.GetAuthConfig(addr); err != nil || got != (AuthConfig{}) {
+			t.Errorf("GetAuthConfig() after failed put = %v, %v, want empty", got, err)
+		}
+		if cfg.IsAuthConfigured() {
+			t.Error("IsAuthConfigured() after failed put = true, want false")
+		}
+	})
+
+	t.Run("existing entry and variants preserved", func(t *testing.T) {
+		oldAuth := AuthConfig{Auth: "b2xkOnBhc3M="}
+		variantAuth := AuthConfig{Auth: "dmFyaWFudDpwYXNz"}
+		oldRaw, err := json.Marshal(oldAuth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		variantRaw, err := json.Marshal(variantAuth)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := NewConfigWithPath(badPath)
+		cfg.authsCache[addr] = oldRaw
+		cfg.authsCache["REGISTRY.EXAMPLE.COM"] = variantRaw
+
+		if err := cfg.PutAuthConfig(addr, newAuth); err == nil {
+			t.Fatal("PutAuthConfig() error = nil, want an error")
+		}
+		if got, err := cfg.GetAuthConfig(addr); err != nil || got != oldAuth {
+			t.Errorf("GetAuthConfig() after failed update = %v, %v, want %v", got, err, oldAuth)
+		}
+		if _, ok := cfg.authsCache["REGISTRY.EXAMPLE.COM"]; !ok {
+			t.Error("case-variant auth entry was removed despite save failure")
+		}
+	})
+}
+
 func TestConfig_DeleteAuthConfig(t *testing.T) {
 	tempDir := t.TempDir()
 	configPath := filepath.Join(tempDir, "config.json")
