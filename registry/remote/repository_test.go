@@ -6966,8 +6966,8 @@ func Test_ManifestStore_Delete_ReferrersAPIUnavailable_InconsistentIndex(t *test
 	}
 }
 
-// Test_ManifestStore_Delete_ReferrersAPIUnavailable_DeleteFails tests that a
-// manifest whose deletion failed is still listed as a referrer.
+// Test_ManifestStore_Delete_ReferrersAPIUnavailable_DeleteFails tests that
+// referrers remain consistent when manifest or index deletion fails.
 func Test_ManifestStore_Delete_ReferrersAPIUnavailable_DeleteFails(t *testing.T) {
 	const (
 		sbomType = "application/vnd.test.sbom"
@@ -6984,11 +6984,14 @@ func Test_ManifestStore_Delete_ReferrersAPIUnavailable_DeleteFails(t *testing.T)
 		skipReferrersGC bool
 		// deleteManifest and deleteIndex answer a DELETE request. Calling remove
 		// removes the target from the registry.
-		deleteManifest func(w http.ResponseWriter, remove func())
-		deleteIndex    func(w http.ResponseWriter, remove func())
-		headStatus     int      // answers HEAD requests if set
-		want           []string // artifact types listed afterwards
-		wantErr        string   // part of the error of the deletion
+		deleteManifest      func(w http.ResponseWriter, remove func())
+		deleteIndex         func(w http.ResponseWriter, remove func())
+		headStatus          int      // answers HEAD requests if set
+		want                []string // artifact types listed afterwards
+		wantErr             string   // part of the error of the deletion
+		wantGCError         bool
+		wantManifestDeleted bool
+		skipManifestDelete  bool
 	}{
 		{
 			name:           "registry does not support deletion",
@@ -6996,6 +6999,34 @@ func Test_ManifestStore_Delete_ReferrersAPIUnavailable_DeleteFails(t *testing.T)
 			deleteManifest: refuse,
 			deleteIndex:    refuse,
 			want:           []string{sbomType, sigType},
+		},
+		{
+			name:                "only the dangling index is protected",
+			referrers:           []string{sbomType, sigType},
+			deleteManifest:      accept,
+			deleteIndex:         refuse,
+			want:                []string{sigType},
+			wantGCError:         true,
+			wantManifestDeleted: true,
+		},
+		{
+			name:               "last referrer, the index is protected",
+			referrers:          []string{sbomType},
+			deleteManifest:     accept,
+			deleteIndex:        refuse,
+			want:               []string{sbomType},
+			skipManifestDelete: true,
+		},
+		{
+			name:           "last referrer, index is deleted but the registry reports an error",
+			referrers:      []string{sbomType},
+			deleteManifest: accept,
+			deleteIndex: func(w http.ResponseWriter, remove func()) {
+				remove()
+				w.WriteHeader(http.StatusBadRequest)
+			},
+			want:               []string{sbomType},
+			skipManifestDelete: true,
 		},
 		{
 			name:            "registry does not support deletion, skip referrers GC",
@@ -7038,8 +7069,9 @@ func Test_ManifestStore_Delete_ReferrersAPIUnavailable_DeleteFails(t *testing.T)
 				remove()
 				w.WriteHeader(http.StatusBadRequest)
 			},
-			deleteIndex: accept,
-			want:        []string{sigType},
+			deleteIndex:         accept,
+			want:                []string{sigType},
+			wantManifestDeleted: true,
 		},
 		{
 			name:           "referrer cannot be restored",
@@ -7055,6 +7087,7 @@ func Test_ManifestStore_Delete_ReferrersAPIUnavailable_DeleteFails(t *testing.T)
 		t.Run(tt.name, func(t *testing.T) {
 			// a registry without the Referrers API
 			var mu sync.Mutex
+			var manifestDeleteAttempted bool
 			manifests := make(map[string][]byte)
 			mediaTypes := make(map[string]string)
 			tags := make(map[string]string)
@@ -7102,6 +7135,7 @@ func Test_ManifestStore_Delete_ReferrersAPIUnavailable_DeleteFails(t *testing.T)
 					if mediaTypes[dgst] == ocispec.MediaTypeImageIndex {
 						tt.deleteIndex(w, remove)
 					} else {
+						manifestDeleteAttempted = true
 						tt.deleteManifest(w, remove)
 					}
 					return
@@ -7149,8 +7183,22 @@ func Test_ManifestStore_Delete_ReferrersAPIUnavailable_DeleteFails(t *testing.T)
 				descs = append(descs, desc)
 			}
 
-			if err := newRepo().Manifests().Delete(ctx, descs[0]); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+			err := newRepo().Manifests().Delete(ctx, descs[0])
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("Manifests.Delete() error = %v, want an error containing %q", err, tt.wantErr)
+			}
+			if got := isReferrersIndexDeleteError(err); got != tt.wantGCError {
+				t.Errorf("isReferrersIndexDeleteError(%v) = %v, want %v", err, got, tt.wantGCError)
+			}
+			mu.Lock()
+			attempted := manifestDeleteAttempted
+			_, exists := manifests[descs[0].Digest.String()]
+			mu.Unlock()
+			if attempted == tt.skipManifestDelete {
+				t.Errorf("manifest deletion attempted = %v, want %v", attempted, !tt.skipManifestDelete)
+			}
+			if exists == tt.wantManifestDeleted {
+				t.Errorf("manifest exists = %v, want %v", exists, !tt.wantManifestDeleted)
 			}
 
 			got := make(map[string]string)
