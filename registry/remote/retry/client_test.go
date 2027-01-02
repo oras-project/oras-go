@@ -17,6 +17,9 @@ package retry
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -215,5 +218,50 @@ func Test_Client_RetryNoBody(t *testing.T) {
 	}
 	if count != 2 {
 		t.Errorf("expected attempts 2, got %d", count)
+	}
+}
+
+// Test_Client_RewindError checks that a request canceled while its body is
+// rewound fails as canceled, and that any other rewind error keeps the response.
+func Test_Client_RewindError(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer ts.Close()
+	errRewind := errors.New("rewind error")
+
+	for _, tt := range []struct {
+		name    string
+		cancel  bool
+		wantErr error
+	}{
+		{name: "canceled", cancel: true, wantErr: context.Canceled},
+		{name: "not canceled"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPut, ts.URL, bytes.NewReader([]byte("test")))
+			if err != nil {
+				t.Fatalf("failed to create test request: %v", err)
+			}
+			req.GetBody = func() (io.ReadCloser, error) {
+				if tt.cancel {
+					cancel()
+				}
+				return nil, errRewind
+			}
+			resp, err := NewTransport(nil).RoundTrip(req)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("RoundTrip() error = %v, want %v", err, tt.wantErr)
+			}
+			if tt.wantErr != nil {
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusInternalServerError {
+				t.Errorf("status code = %d, want %d", resp.StatusCode, http.StatusInternalServerError)
+			}
+		})
 	}
 }

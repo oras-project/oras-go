@@ -4647,3 +4647,67 @@ func TestStore_tarModTime(t *testing.T) {
 		})
 	}
 }
+
+// Creating the entries of a directory changes its modification time, so the
+// time from the archive must be set after them.
+func TestStore_Dir_RestoreModTime(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	modTimes := map[string]time.Time{
+		"dir":              time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
+		"dir/sub":          time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC),
+		"dir/sub/file.txt": time.Date(2024, 1, 3, 0, 0, 0, 0, time.UTC),
+		"dir/empty":        time.Date(2024, 1, 4, 0, 0, 0, 0, time.UTC),
+		"dir/file.txt":     time.Date(2024, 1, 5, 0, 0, 0, 0, time.UTC),
+	}
+	for _, name := range []string{"dir/sub", "dir/empty"} {
+		if err := os.MkdirAll(filepath.Join(srcDir, name), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"dir/sub/file.txt", "dir/file.txt"} {
+		if err := os.WriteFile(filepath.Join(srcDir, name), []byte(name), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"dir/sub/file.txt", "dir/file.txt", "dir/sub", "dir/empty", "dir"} {
+		if err := os.Chtimes(filepath.Join(srcDir, name), modTimes[name], modTimes[name]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	src, err := New(srcDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	desc, err := src.Add(ctx, "dir", "", "")
+	if err != nil {
+		t.Fatalf("Store.Add() error = %v", err)
+	}
+	rc, err := src.Fetch(ctx, desc)
+	if err != nil {
+		t.Fatalf("Store.Fetch() error = %v", err)
+	}
+	defer rc.Close()
+
+	dstDir := t.TempDir()
+	dst, err := New(dstDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if err := dst.Push(ctx, desc, rc); err != nil {
+		t.Fatalf("Store.Push() error = %v", err)
+	}
+
+	for name, want := range modTimes {
+		fi, err := os.Stat(filepath.Join(dstDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fi.ModTime(); !got.Equal(want) {
+			t.Errorf("modification time of %s = %v, want %v", name, got.UTC(), want)
+		}
+	}
+}

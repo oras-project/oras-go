@@ -1595,15 +1595,13 @@ func (s *blobStore) completePushAfterInitialPost(ctx context.Context, req *http.
 						return io.NopCloser(io.NewSectionReader(ra, start, expected.Size)), nil
 					}
 				} else {
-					// Non-ReaderAt seekable source: re-seek one shared reader. Shield
-					// it from the transport's per-attempt Body.Close so a replay can
-					// still seek it; the caller still owns closing content.
-					req.Body = io.NopCloser(unwrapped)
+					// Non-ReaderAt seekable source, such as a blob fetched from
+					// another registry: the attempts share one reader, which a
+					// replay takes over from the attempt before it.
+					body := newSeekBody(unwrapped.(io.ReadSeeker), start)
+					req.Body = body
 					req.GetBody = func() (io.ReadCloser, error) {
-						if _, err := seeker.Seek(start, io.SeekStart); err != nil {
-							return nil, err
-						}
-						return io.NopCloser(unwrapped), nil
+						return body.replay(ctx)
 					}
 				}
 			}
