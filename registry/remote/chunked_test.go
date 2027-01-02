@@ -31,6 +31,7 @@ import (
 
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/oras-project/oras-go/v3/content"
 	"github.com/oras-project/oras-go/v3/errdef"
 	"github.com/oras-project/oras-go/v3/registry/remote/auth"
 )
@@ -1701,5 +1702,55 @@ func TestRepository_Push_ChunkedReauthenticatesOnTokenRotation(t *testing.T) {
 	}
 	if reg.cancelled {
 		t.Error("session was cancelled; re-auth retry should have recovered the upload")
+	}
+}
+
+func TestRepository_Push_ChunkDigestMismatchWrapsErrMismatchedDigest(t *testing.T) {
+	reg := &chunkedUploadRegistry{t: t}
+	srv := httptest.NewServer(reg.handler())
+	defer srv.Close()
+
+	blob := []byte("hello")
+	desc := ocispec.Descriptor{
+		MediaType: "application/octet-stream",
+		Digest:    digest.FromBytes([]byte("other")),
+		Size:      int64(len(blob)),
+	}
+
+	repo := newChunkedTestRepo(t, srv, 2)
+	err := repo.Blobs().Push(context.Background(), desc, bytes.NewReader(blob))
+	if !errors.Is(err, content.ErrMismatchedDigest) {
+		t.Fatalf("Push() error = %v, want errors.Is(_, content.ErrMismatchedDigest)", err)
+	}
+	if !reg.cancelled {
+		t.Error("expected upload session to be cancelled on digest mismatch")
+	}
+}
+
+func TestRepository_Push_ChunkedShortReadReportsSizeMismatch(t *testing.T) {
+	reg := &chunkedUploadRegistry{t: t}
+	srv := httptest.NewServer(reg.handler())
+	defer srv.Close()
+
+	full := []byte("hello world")
+	desc := ocispec.Descriptor{
+		MediaType: "application/octet-stream",
+		Digest:    digest.FromBytes(full),
+		Size:      int64(len(full)),
+	}
+
+	repo := newChunkedTestRepo(t, srv, 2)
+	err := repo.Blobs().Push(context.Background(), desc, bytes.NewReader(full[:5]))
+	if err == nil {
+		t.Fatal("expected size mismatch error, got nil")
+	}
+	if !strings.Contains(err.Error(), "uploaded 5 bytes, expected 11") {
+		t.Fatalf("Push() error = %v, want uploaded 5 bytes, expected 11", err)
+	}
+	if errors.Is(err, content.ErrMismatchedDigest) {
+		t.Errorf("Push() error = %v, should not report ErrMismatchedDigest for a short read", err)
+	}
+	if !reg.cancelled {
+		t.Error("expected upload session to be cancelled on short read")
 	}
 }

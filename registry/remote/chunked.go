@@ -31,6 +31,7 @@ import (
 
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/oras-project/oras-go/v3/content"
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/errutil"
 	"github.com/oras-project/oras-go/v3/registry/remote/internal/urlutil"
 )
@@ -141,7 +142,7 @@ func (up *chunkedUpload) advance(next *url.URL, chunk []byte) {
 // best-effort cancel the session.
 //
 // Reference: https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#pushing-a-blob-in-chunks
-func (s *blobStore) pushChunked(ctx context.Context, expected ocispec.Descriptor, content io.Reader, chunkSize int64) error {
+func (s *blobStore) pushChunked(ctx context.Context, expected ocispec.Descriptor, r io.Reader, chunkSize int64) error {
 	up, err := s.openUploadSession(ctx, chunkSize)
 	if err != nil {
 		// The session never opened; no bytes consumed, fallback is safe.
@@ -186,17 +187,17 @@ func (s *blobStore) pushChunked(ctx context.Context, expected ocispec.Descriptor
 
 	// Bound the read at the declared size so an over-long reader cannot push
 	// more bytes than the descriptor claims.
-	if err := s.uploadChunks(ctx, up, io.LimitReader(content, expected.Size), true); err != nil {
+	if err := s.uploadChunks(ctx, up, io.LimitReader(r, expected.Size), true); err != nil {
 		return err
 	}
 
-	if computed := up.digester.Digest(); computed != expected.Digest {
-		s.cancelUpload(ctx, up.location)
-		return fmt.Errorf("chunked blob push: content digest %s does not match expected digest %s", computed, expected.Digest)
-	}
 	if up.offset != expected.Size {
 		s.cancelUpload(ctx, up.location)
 		return fmt.Errorf("chunked blob push: uploaded %d bytes, expected %d", up.offset, expected.Size)
+	}
+	if computed := up.digester.Digest(); computed != expected.Digest {
+		s.cancelUpload(ctx, up.location)
+		return fmt.Errorf("chunked blob push: content digest %s does not match expected digest %s: %w", computed, expected.Digest, content.ErrMismatchedDigest)
 	}
 
 	return s.closeUploadSession(ctx, up, expected.Digest, true)
