@@ -128,7 +128,7 @@ func (s *LookasideStore) GetSignatures(ctx context.Context, ref string, dgst dig
 	basePath := signaturePath(readURL, ref, dgst)
 	var signatures [][]byte
 
-	for i := 1; i <= maxSignatures+1; i++ {
+	for i := 1; ; i++ {
 		sigURL := fmt.Sprintf("%s/signature-%d", basePath, i)
 
 		data, err := s.fetch(ctx, sigURL)
@@ -149,8 +149,6 @@ func (s *LookasideStore) GetSignatures(ctx context.Context, ref string, dgst dig
 		}
 		signatures = append(signatures, data)
 	}
-
-	return signatures, nil
 }
 
 // PutSignature stores a signature for the given image reference and digest.
